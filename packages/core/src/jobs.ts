@@ -440,10 +440,39 @@ export class PersistentJobEngine {
     return res.changes;
   }
 
+  async pruneDuplicatePendingJobs(): Promise<number> {
+    const res = await this.runtime.db.execute(
+      `DELETE FROM jobs
+       WHERE status IN ('pending', 'retry_scheduled')
+         AND scope_key IS NOT NULL
+         AND scope_key != ''
+         AND id NOT IN (
+           SELECT MIN(id)
+           FROM jobs
+           WHERE status IN ('pending', 'retry_scheduled')
+             AND scope_key IS NOT NULL
+             AND scope_key != ''
+           GROUP BY job_type, scope_key
+         )`,
+    );
+    if (res.changes > 0) {
+      this.budget.recordDbWrite(1);
+      await this.systemLogs?.info('jobs', `Pruned ${res.changes} duplicate pending job(s)`, {
+        details: { pruned: res.changes },
+      });
+    }
+    return res.changes;
+  }
+
   async processBatch(maxJobs = 3): Promise<{ processed: number; recovered: number }> {
     const recovered = await this.recoverExpiredLeases();
     await this.budget.loadPersistedDbWrites();
     if (!this.budget.canRunBackgroundSync()) {
+      await this.systemLogs?.warn(
+        'jobs',
+        'Skipped background job batch because daily DB write budget reached 85% threshold',
+        { details: this.budget.getStats() },
+      );
       return { processed: 0, recovered };
     }
 
@@ -505,7 +534,23 @@ export class PersistentJobEngine {
              WHERE ${ACTIVE_LEASE}`,
             [JSON.stringify(result), job.id, leaseToken],
           );
-          if (completed.changes > 0) this.budget.recordDbWrite(1);
+          if (completed.changes > 0) {
+            this.budget.recordDbWrite(1);
+            if (
+              job.job_type === 'metrics_sync' ||
+              job.job_type === 'retention_cleanup' ||
+              job.job_type === 'image_check'
+            ) {
+              await this.systemLogs?.info('jobs', `Job "${job.job_type}" (${job.id}) succeeded`, {
+                accountId: payloadAccountId(job.payload_json),
+                details: {
+                  jobId: job.id,
+                  jobType: job.job_type,
+                  scopeKey: job.scope_key,
+                },
+              });
+            }
+          }
         } catch (err) {
           const rawMsg = err instanceof Error ? err.message : String(err);
           const msg = redactSensitiveText(rawMsg).slice(0, 500);

@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
 import { createCoreApp } from '../packages/core/src/index.js';
 import { runMigrations } from '../packages/database/src/index.js';
@@ -389,6 +390,181 @@ describe('App sync reconciliation, multi-account billing visibility, and system 
         await app.request('/api/v1/system/logs?category=api&level=warn', { headers: { Cookie: cookie } })
       ).json()) as { items: Array<{ message: string }> };
       expect(apiLogs.items.some((l) => l.message.includes('/api/v1/apps/does-not-exist'))).toBe(true);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('prunes duplicate pending jobs, excludes orphaned snapshots from overview, and logs maintenance/metrics jobs', async () => {
+    const db = new NodeSqliteProvider(':memory:');
+    try {
+      await runMigrations(db);
+      const transport: AccountTransport = {
+        supportedProtocols: ['direct'],
+        async request() {
+          return {
+            status: 200,
+            statusText: 'OK',
+            headers: {},
+            bodyText: JSON.stringify({ status: 'success', data: { result: [] } }),
+            latencyMs: 1,
+          };
+        },
+        async testProxy() {
+          return { ok: true, latencyMs: 1 };
+        },
+      };
+
+      const runtime = createTestRuntime(db, transport);
+      const { app, jobs } = createCoreApp(runtime);
+      const cookie = await setupAdminAndCookie(app);
+
+      const acc = (await (
+        await app.request('/api/v1/accounts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: cookie },
+          body: JSON.stringify({ name: 'Acc', token: 'fo1_tok', orgSlug: 'org-1' }),
+        })
+      ).json()) as { id: string };
+
+      const orgRow = await db.queryOne<{ id: string }>('SELECT id FROM organizations WHERE fly_org_slug = ?', ['org-1']);
+
+      // Valid app with 1 running machine + 1 volume
+      await db.execute(
+        `INSERT INTO apps_snapshot (id, account_id, organization_id, org_slug, app_name, status, machine_count, running_machine_count)
+         VALUES ('app_valid', ?, ?, 'org-1', 'valid-app', 'running', 1, 1)`,
+        [acc.id, orgRow!.id],
+      );
+      await db.execute(
+        `INSERT INTO machines_snapshot (id, app_snapshot_id, account_id, app_name, machine_id, state)
+         VALUES ('mch_valid', 'app_valid', ?, 'valid-app', 'm1', 'started')`,
+        [acc.id],
+      );
+      await db.execute(
+        `INSERT INTO volumes_snapshot (id, account_id, app_name, volume_id, name, size_gb)
+         VALUES ('vol_valid', ?, 'valid-app', 'v1', 'data', 2)`,
+        [acc.id],
+      );
+
+      // Orphaned machine & volume whose parent app no longer exists in apps_snapshot
+      await db.execRaw('PRAGMA foreign_keys = OFF;');
+      await db.execute(
+        `INSERT INTO machines_snapshot (id, app_snapshot_id, account_id, app_name, machine_id, state)
+         VALUES ('mch_orphan', 'app_deleted_missing', ?, 'deleted-app', 'm_orphan', 'started')`,
+        [acc.id],
+      );
+      await db.execute(
+        `INSERT INTO volumes_snapshot (id, account_id, app_name, volume_id, name, size_gb)
+         VALUES ('vol_orphan', ?, 'deleted-app', 'v_orphan', 'orphan_vol', 10)`,
+        [acc.id],
+      );
+      await db.execRaw('PRAGMA foreign_keys = ON;');
+
+      // Overview must exclude orphaned machine and volume snapshots
+      const overview = (await (
+        await app.request('/api/v1/overview', { headers: { Cookie: cookie } })
+      ).json()) as {
+        apps: { total: number };
+        machines: { total: number; started: number };
+        volumes: { total: number; totalGb: number };
+      };
+      expect(overview.apps.total).toBe(1);
+      expect(overview.machines.total).toBe(1);
+      expect(overview.machines.started).toBe(1);
+      expect(overview.volumes.total).toBe(1);
+      expect(overview.volumes.totalGb).toBe(2);
+
+      // Insert legacy duplicate pending jobs for the same (job_type, scope_key)
+      for (const id of ['job_dup_1', 'job_dup_2', 'job_dup_3']) {
+        await db.execute(
+          `INSERT INTO jobs (id, job_type, scope_key, priority, status, payload_json, created_at, updated_at)
+           VALUES (?, 'account_sync', ?, 50, 'pending', ?, '2026-12-13T10:00:00.000Z', '2026-12-13T10:00:00.000Z')`,
+          [id, `account:${acc.id}`, JSON.stringify({ accountId: acc.id })],
+        );
+      }
+
+      const pruned = await jobs.pruneDuplicatePendingJobs();
+      expect(pruned).toBe(2);
+      const remaining = await db.query<{ id: string }>(
+        "SELECT id FROM jobs WHERE job_type = 'account_sync' AND status = 'pending'",
+      );
+      expect(remaining).toHaveLength(1);
+
+      // Verify retention_cleanup & metrics_sync jobs write system logs upon success
+      await jobs.enqueue({
+        jobType: 'retention_cleanup',
+        scopeKey: 'system:retention',
+        priority: 1,
+        payload: {},
+      });
+      await jobs.enqueue({
+        jobType: 'metrics_sync',
+        scopeKey: 'metrics:org-1',
+        priority: 2,
+        payload: { accountId: acc.id, orgSlug: 'org-1', bucketMinutes: 15 },
+      });
+      await jobs.processBatch(2);
+
+      const jobLogs = (await (
+        await app.request('/api/v1/system/logs?category=jobs', { headers: { Cookie: cookie } })
+      ).json()) as { items: Array<{ message: string }> };
+      expect(jobLogs.items.some((l) => l.message.includes('Pruned 2 duplicate pending job(s)'))).toBe(true);
+      expect(jobLogs.items.some((l) => l.message.includes('Job "retention_cleanup"') && l.message.includes('succeeded'))).toBe(true);
+      expect(jobLogs.items.some((l) => l.message.includes('Job "metrics_sync"') && l.message.includes('succeeded'))).toBe(true);
+
+      // Verify /api/v1/jobs orders recently finished jobs ahead of older pending jobs
+      const jobsList = (await (
+        await app.request('/api/v1/jobs', { headers: { Cookie: cookie } })
+      ).json()) as { items: Array<{ job_type: string; status: string }> };
+      expect(['retention_cleanup', 'metrics_sync']).toContain(jobsList.items[0]?.job_type);
+      expect(jobsList.items[0]?.status).toBe('succeeded');
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('cleans up duplicate pending jobs and orphaned snapshots via migration 0007', async () => {
+    const db = new NodeSqliteProvider(':memory:');
+    try {
+      await runMigrations(db);
+      await db.execute("INSERT INTO accounts (id, name, token_enc) VALUES ('acc_1', 'Acc 1', 'enc')");
+      await db.execute(
+        `INSERT INTO apps_snapshot (id, account_id, org_slug, app_name, status)
+         VALUES ('app_keep', 'acc_1', 'org-1', 'keep-app', 'running')`,
+      );
+
+      await db.execRaw('PRAGMA foreign_keys = OFF;');
+      await db.execute(
+        `INSERT INTO machines_snapshot (id, app_snapshot_id, account_id, app_name, machine_id, state)
+         VALUES ('m_keep', 'app_keep', 'acc_1', 'keep-app', 'm1', 'started')`,
+      );
+      await db.execute(
+        `INSERT INTO machines_snapshot (id, app_snapshot_id, account_id, app_name, machine_id, state)
+         VALUES ('m_orphan', 'app_gone', 'acc_1', 'gone-app', 'm2', 'started')`,
+      );
+      await db.execute(
+        `INSERT INTO volumes_snapshot (id, account_id, app_name, volume_id, name, size_gb)
+         VALUES ('v_keep', 'acc_1', 'keep-app', 'v1', 'vol1', 1)`,
+      );
+      await db.execute(
+        `INSERT INTO volumes_snapshot (id, account_id, app_name, volume_id, name, size_gb)
+         VALUES ('v_orphan', 'acc_1', 'gone-app', 'v2', 'vol2', 5)`,
+      );
+      await db.execRaw('PRAGMA foreign_keys = ON;');
+
+      for (const id of ['j_1', 'j_2', 'j_3']) {
+        await db.execute(
+          `INSERT INTO jobs (id, job_type, scope_key, status) VALUES (?, 'metrics_sync', 'metrics:org-1', 'pending')`,
+          [id],
+        );
+      }
+
+      const sql = await readFile(new URL('../migrations/0007_cleanup_duplicate_jobs_and_orphans.sql', import.meta.url), 'utf8');
+      await db.execRaw(sql);
+
+      expect(await db.query('SELECT id FROM jobs')).toEqual([{ id: 'j_1' }]);
+      expect(await db.query('SELECT id FROM machines_snapshot')).toEqual([{ id: 'm_keep' }]);
+      expect(await db.query('SELECT id FROM volumes_snapshot')).toEqual([{ id: 'v_keep' }]);
     } finally {
       await db.close();
     }

@@ -6,7 +6,7 @@ export interface Migration {
   sql: string;
 }
 
-export const LATEST_SCHEMA_VERSION = '0006';
+export const LATEST_SCHEMA_VERSION = '0007';
 
 export const MIGRATIONS: Migration[] = [
   {
@@ -433,6 +433,28 @@ CREATE INDEX IF NOT EXISTS idx_login_rate_limits_minute ON login_rate_limits(min
   PRIMARY KEY (owner_id, upload_id, part_index)
 );
 CREATE INDEX IF NOT EXISTS idx_backup_restore_parts_created ON backup_restore_parts(created_at);`,
+  },
+  {
+    version: '0007',
+    name: 'cleanup_duplicate_jobs_and_orphans',
+    sql: `DELETE FROM jobs
+WHERE status IN ('pending', 'retry_scheduled')
+  AND scope_key IS NOT NULL
+  AND scope_key != ''
+  AND id NOT IN (
+    SELECT MIN(id)
+    FROM jobs
+    WHERE status IN ('pending', 'retry_scheduled')
+      AND scope_key IS NOT NULL
+      AND scope_key != ''
+    GROUP BY job_type, scope_key
+  );
+
+DELETE FROM machines_snapshot
+WHERE app_snapshot_id NOT IN (SELECT id FROM apps_snapshot);
+
+DELETE FROM volumes_snapshot
+WHERE app_name NOT IN (SELECT app_name FROM apps_snapshot);`,
   },
 ];
 

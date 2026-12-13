@@ -467,13 +467,13 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
            (SELECT COUNT(*) FROM accounts WHERE status IN ('error', 'unauthorized')) AS acc_error,
            (SELECT COUNT(*) FROM apps_snapshot) AS app_total,
            (SELECT COUNT(*) FROM apps_snapshot WHERE running_machine_count > 0) AS app_running,
-           (SELECT COUNT(*) FROM machines_snapshot) AS mch_total,
-           (SELECT COUNT(*) FROM machines_snapshot WHERE state = 'started') AS mch_started,
-           (SELECT COUNT(*) FROM machines_snapshot WHERE state = 'stopped') AS mch_stopped,
-           (SELECT COUNT(*) FROM machines_snapshot WHERE state = 'suspended') AS mch_suspended,
-           (SELECT COUNT(*) FROM machines_snapshot WHERE state = 'failed' OR (state = 'started' AND health_status = 'critical')) AS mch_unhealthy,
-           (SELECT COUNT(*) FROM volumes_snapshot) AS vol_total,
-           (SELECT COALESCE(SUM(size_gb), 0) FROM volumes_snapshot) AS vol_gb,
+           (SELECT COUNT(*) FROM machines_snapshot WHERE EXISTS (SELECT 1 FROM apps_snapshot a WHERE a.id = machines_snapshot.app_snapshot_id)) AS mch_total,
+           (SELECT COUNT(*) FROM machines_snapshot WHERE state = 'started' AND EXISTS (SELECT 1 FROM apps_snapshot a WHERE a.id = machines_snapshot.app_snapshot_id)) AS mch_started,
+           (SELECT COUNT(*) FROM machines_snapshot WHERE state = 'stopped' AND EXISTS (SELECT 1 FROM apps_snapshot a WHERE a.id = machines_snapshot.app_snapshot_id)) AS mch_stopped,
+           (SELECT COUNT(*) FROM machines_snapshot WHERE state = 'suspended' AND EXISTS (SELECT 1 FROM apps_snapshot a WHERE a.id = machines_snapshot.app_snapshot_id)) AS mch_suspended,
+           (SELECT COUNT(*) FROM machines_snapshot WHERE (state = 'failed' OR (state = 'started' AND health_status = 'critical')) AND EXISTS (SELECT 1 FROM apps_snapshot a WHERE a.id = machines_snapshot.app_snapshot_id)) AS mch_unhealthy,
+           (SELECT COUNT(*) FROM volumes_snapshot WHERE EXISTS (SELECT 1 FROM apps_snapshot a WHERE a.app_name = volumes_snapshot.app_name)) AS vol_total,
+           (SELECT COALESCE(SUM(size_gb), 0) FROM volumes_snapshot WHERE EXISTS (SELECT 1 FROM apps_snapshot a WHERE a.app_name = volumes_snapshot.app_name)) AS vol_gb,
            (SELECT COUNT(*) FROM jobs WHERE status IN ('pending', 'retry_scheduled', 'waiting')) AS job_pending,
            (SELECT COUNT(*) FROM jobs WHERE status = 'running') AS job_running,
            (SELECT COUNT(*) FROM jobs WHERE status = 'failed' AND updated_at >= ?) AS job_failed24h`,
@@ -1390,7 +1390,7 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
 
   app.get('/api/v1/jobs', async (c) => {
     const [items, stats] = await Promise.all([
-      runtime.db.query('SELECT * FROM jobs ORDER BY created_at DESC LIMIT 100'),
+      runtime.db.query('SELECT * FROM jobs ORDER BY COALESCE(finished_at, updated_at, created_at) DESC LIMIT 100'),
       jobs.getStats(),
     ]);
     return c.json({ items, stats });
@@ -1398,9 +1398,10 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
 
   app.post('/api/v1/jobs/run', async (c) => {
     requireRole(['admin', 'operator'])(c.get('user'));
+    const pruned = await jobs.pruneDuplicatePendingJobs();
     const scheduled = await jobs.scheduleDueJobs();
     const res = await jobs.processBatch(5);
-    return c.json({ enqueued: scheduled.total, scheduled, ...res });
+    return c.json({ pruned, enqueued: scheduled.total, scheduled, ...res });
   });
 
   app.get('/api/v1/automation/rules', async (c) => {
