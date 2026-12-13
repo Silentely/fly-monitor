@@ -14,12 +14,12 @@ describe('Metrics scheduling index migration', () => {
         "INSERT INTO metrics_aggregates (id, account_id, org_slug, app_name, bucket_start) VALUES ('metric', 'acc', 'org', 'app', '2026-11-01')",
       );
 
-      expect(await runMigrations(db)).toEqual({ applied: ['0002'], currentVersion: '0002' });
-      expect(await getCurrentSchemaVersion(db)).toBe('0002');
+      expect(await runMigrations(db)).toEqual({ applied: ['0002', '0003'], currentVersion: '0003' });
+      expect(await getCurrentSchemaVersion(db)).toBe('0003');
       expect(await db.query('SELECT id FROM metrics_aggregates')).toEqual([{ id: 'metric' }]);
       expect(await db.query<{ name: string }>('PRAGMA index_info(idx_metrics_org_created)'))
         .toMatchObject([{ name: 'org_slug' }, { name: 'created_at' }]);
-      expect(await runMigrations(db)).toEqual({ applied: [], currentVersion: '0002' });
+      expect(await runMigrations(db)).toEqual({ applied: [], currentVersion: '0003' });
     } finally {
       await db.close();
     }

@@ -12,6 +12,7 @@ import type { ResourceSyncEngine } from './sync.js';
 import type { BillingService } from './billing.js';
 import type { MonitoringService } from './monitoring.js';
 import type { ResourceBudgetManager } from './budget.js';
+import type { SystemLogService } from './system-logs.js';
 import { parseImageCheckRule, type ImageCheckRuleRow, type ImageUpdateService } from './image-update.js';
 
 const TELEGRAM_SEVERITY_LABELS = {
@@ -289,6 +290,11 @@ export class NotificationService {
   }
 }
 
+function payloadAccountId(payloadJson: string): string | null {
+  const parsed = safeJsonParse<Record<string, unknown>>(payloadJson, {});
+  return typeof parsed.accountId === 'string' && parsed.accountId.trim() ? parsed.accountId : null;
+}
+
 export const DEFAULT_JOB_LEASE_MS: Record<string, number> = {
   account_sync: 90_000,
   billing_sync: 90_000,
@@ -301,6 +307,7 @@ export interface JobEngineOptions {
   leaseTtlByType?: Record<string, number>;
   defaultLeaseMs?: number;
   leaseRenewIntervalMs?: number;
+  systemLogs?: SystemLogService;
 }
 
 export class PersistentJobEngine {
@@ -310,6 +317,7 @@ export class PersistentJobEngine {
   private readonly budget: ResourceBudgetManager;
   private readonly monitoring?: MonitoringService;
   private readonly imageUpdate?: ImageUpdateService;
+  private readonly systemLogs?: SystemLogService;
   private readonly workerId = generateId('wrk');
   private readonly leaseTtlByType: Record<string, number>;
   private readonly defaultLeaseMs: number;
@@ -330,6 +338,7 @@ export class PersistentJobEngine {
     this.budget = budget;
     this.monitoring = monitoring;
     this.imageUpdate = imageUpdate;
+    this.systemLogs = options?.systemLogs;
     this.leaseTtlByType = { ...DEFAULT_JOB_LEASE_MS, ...(options?.leaseTtlByType ?? {}) };
     this.defaultLeaseMs = options?.defaultLeaseMs ?? 60_000;
     this.leaseRenewIntervalMs = options?.leaseRenewIntervalMs;
@@ -401,7 +410,12 @@ export class PersistentJobEngine {
        WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?`,
       [now, now],
     );
-    if (res.changes > 0) this.budget.recordDbWrite(1);
+    if (res.changes > 0) {
+      this.budget.recordDbWrite(1);
+      await this.systemLogs?.warn('jobs', `Recovered ${res.changes} expired job lease(s)`, {
+        details: { recovered: res.changes },
+      });
+    }
     return res.changes;
   }
 
@@ -487,6 +501,18 @@ export class PersistentJobEngine {
             [nextStatus, msg, new Date(Date.now() + backoffMs).toISOString(), nowIso(), job.id],
           );
           this.budget.recordDbWrite(1);
+          await this.systemLogs?.error('jobs', `Job "${job.job_type}" (${job.id}) ${nextStatus}: ${msg}`, {
+            accountId: typeof payloadAccountId(job.payload_json) === 'string' ? payloadAccountId(job.payload_json) : null,
+            details: {
+              jobId: job.id,
+              jobType: job.job_type,
+              scopeKey: job.scope_key,
+              attempt: job.attempts + 1,
+              maxAttempts: job.max_attempts,
+              nextStatus,
+              error: msg,
+            },
+          });
         } finally {
           if (heartbeat) clearInterval(heartbeat);
         }

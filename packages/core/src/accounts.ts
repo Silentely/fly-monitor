@@ -9,6 +9,7 @@ import {
 } from '@fly-monitor/shared';
 import { assertSafeProxyHost, decryptSecret, encryptSecret, redactSensitiveText } from '@fly-monitor/security';
 import { FlyApiClient } from '@fly-monitor/provider-fly';
+import type { SystemLogService } from './system-logs.js';
 
 export interface AccountRow {
   id: string;
@@ -44,9 +45,11 @@ type AccountSummaryRow = Omit<AccountRow, 'token_enc' | 'token_key_version'>;
 
 export class AccountService {
   private readonly runtime: RuntimeContext;
+  private readonly systemLogs?: SystemLogService;
 
-  constructor(runtime: RuntimeContext) {
+  constructor(runtime: RuntimeContext, systemLogs?: SystemLogService) {
     this.runtime = runtime;
+    this.systemLogs = systemLogs;
   }
 
   async listAccounts(options?: { limit?: number; offset?: number }) {
@@ -343,6 +346,9 @@ export class AccountService {
           `UPDATE accounts SET status = 'unauthorized', last_error = ?, updated_at = ? WHERE id = ?`,
           [redactSensitiveText(err.message), nowIso(), accountId],
         );
+        await this.systemLogs?.error('account', `Account verification failed (unauthorized): ${err.message}`, {
+          accountId,
+        });
         throw err;
       }
       // Some limited tokens may not access /v1/tokens/current; continue to GraphQL discovery
@@ -372,8 +378,13 @@ export class AccountService {
           });
         }
       }
-    } catch {
+    } catch (err) {
       // Scoped app tokens may not have GraphQL org listing permission
+      await this.systemLogs?.warn(
+        'account',
+        `GraphQL organization discovery skipped/failed during account verification: ${err instanceof Error ? err.message : String(err)}`,
+        { accountId },
+      );
     }
 
     for (const org of discoveredOrgs) {
@@ -387,6 +398,18 @@ export class AccountService {
          status = 'active', last_connected_at = ?, last_error = NULL, updated_at = ?
        WHERE id = ?`,
       [email, tokenType, JSON.stringify(tokenScopes), tokenExpiresAt, now, now, accountId],
+    );
+
+    await this.systemLogs?.info(
+      'account',
+      `Verified account (${tokenType}, ${discoveredOrgs.length} org(s) discovered)`,
+      {
+        accountId,
+        details: {
+          tokenType,
+          orgSlugs: discoveredOrgs.map((o) => o.slug),
+        },
+      },
     );
 
     return { ok: true, email, tokenType, tokenScopes, organizations: discoveredOrgs };

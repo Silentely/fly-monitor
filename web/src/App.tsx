@@ -8,6 +8,7 @@ import {
   Workflow,
   Globe,
   Compass,
+  ScrollText,
   Settings,
   Sun,
   Moon,
@@ -30,6 +31,7 @@ import { MonitoringPage } from './pages/MonitoringPage';
 import { OperationsPage } from './pages/OperationsPage';
 import { ProxiesPage } from './pages/ProxiesPage';
 import { ExplorerPage } from './pages/ExplorerPage';
+import { SystemLogsPage } from './pages/SystemLogsPage';
 import { DiagnosticsPage } from './pages/DiagnosticsPage';
 
 type TabKey =
@@ -41,6 +43,7 @@ type TabKey =
   | 'operations'
   | 'proxies'
   | 'explorer'
+  | 'system_logs'
   | 'diagnostics';
 
 export function App() {
@@ -143,6 +146,7 @@ export function App() {
     { key: 'operations', label: t(locale, 'operations'), icon: <Workflow size={15} /> },
     { key: 'proxies', label: t(locale, 'proxies'), icon: <Globe size={15} /> },
     { key: 'explorer', label: t(locale, 'explorer'), icon: <Compass size={15} /> },
+    { key: 'system_logs', label: t(locale, 'systemLogs'), icon: <ScrollText size={15} /> },
     { key: 'diagnostics', label: t(locale, 'diagnostics'), icon: <Settings size={15} /> },
   ];
 
@@ -248,6 +252,7 @@ export function App() {
           {tab === 'operations' && <OperationsPage locale={locale} />}
           {tab === 'proxies' && <ProxiesPage locale={locale} runtime={authState.runtime} />}
           {tab === 'explorer' && <ExplorerPage locale={locale} />}
+          {tab === 'system_logs' && <SystemLogsPage locale={locale} />}
           {tab === 'diagnostics' && <DiagnosticsPage locale={locale} capabilities={capabilities} />}
         </main>
       </div>

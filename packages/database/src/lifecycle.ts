@@ -7,6 +7,7 @@ export interface RetentionPolicy {
   jobsDays: number;
   auditDays: number;
   notificationLogsDays: number;
+  systemLogsDays?: number;
 }
 
 export const DEFAULT_RETENTION_POLICY: RetentionPolicy = {
@@ -14,6 +15,7 @@ export const DEFAULT_RETENTION_POLICY: RetentionPolicy = {
   jobsDays: 90,
   auditDays: 180,
   notificationLogsDays: 60,
+  systemLogsDays: 14,
 };
 
 export async function runRetentionCleanup(
@@ -31,6 +33,9 @@ export async function runRetentionCleanup(
   );
   const oldAudits = await db.execute('DELETE FROM audit_logs WHERE created_at < ?', [cutoff(policy.auditDays)]);
   const oldNotifs = await db.execute('DELETE FROM notification_logs WHERE created_at < ?', [cutoff(policy.notificationLogsDays)]);
+  const oldSystemLogs = await db
+    .execute('DELETE FROM system_logs WHERE created_at < ?', [cutoff(policy.systemLogsDays ?? 14)])
+    .catch(() => ({ changes: 0 }));
 
   return {
     sessionsDeleted: expiredSessions.changes,
@@ -38,6 +43,7 @@ export async function runRetentionCleanup(
     jobsDeleted: oldJobs.changes,
     auditLogsDeleted: oldAudits.changes,
     notificationLogsDeleted: oldNotifs.changes,
+    systemLogsDeleted: oldSystemLogs.changes,
   };
 }
 

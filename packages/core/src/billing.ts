@@ -7,6 +7,7 @@ import {
 } from '@fly-monitor/shared';
 import type { AccountService } from './accounts.js';
 import type { ResourceBudgetManager } from './budget.js';
+import type { SystemLogService } from './system-logs.js';
 
 export interface BillingPlanPolicy {
   version: string;
@@ -186,11 +187,18 @@ export class BillingService {
   private readonly runtime: RuntimeContext;
   private readonly accounts: AccountService;
   private readonly budget: ResourceBudgetManager;
+  private readonly systemLogs?: SystemLogService;
 
-  constructor(runtime: RuntimeContext, accounts: AccountService, budget: ResourceBudgetManager) {
+  constructor(
+    runtime: RuntimeContext,
+    accounts: AccountService,
+    budget: ResourceBudgetManager,
+    systemLogs?: SystemLogService,
+  ) {
     this.runtime = runtime;
     this.accounts = accounts;
     this.budget = budget;
+    this.systemLogs = systemLogs;
   }
 
   async syncOrganizationBilling(accountId: string, orgSlug: string) {
@@ -334,6 +342,18 @@ export class BillingService {
           );
 
           await this.runtime.cache.delete('overview:summary');
+          await this.systemLogs?.info('billing', `Synced billing for organization "${orgSlug}"`, {
+            accountId,
+            orgSlug,
+            details: {
+              plan: s.plan ?? null,
+              usageCents: s.period?.usage_cents ?? 0,
+              totalDueCents: s.period?.total_cents ?? 0,
+              creditBalanceCents,
+              usageEntriesSynced: usageEntryRows.length,
+              unavailableFields,
+            },
+          });
           return {
             ok: true,
             dataSource: 'official' as DataConfidence,
@@ -341,6 +361,7 @@ export class BillingService {
             usageEntriesSynced: usageEntryRows.length,
           };
         } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
           // Record unavailable snapshot honestly — NEVER fabricate $0!
           await this.runtime.db.execute(
             `INSERT INTO billing_snapshots (
@@ -357,15 +378,20 @@ export class BillingService {
               orgSlug,
               defaultStart,
               nextMonth,
-              JSON.stringify([err instanceof Error ? err.message : 'Billing API unavailable']),
+              JSON.stringify([errMsg || 'Billing API unavailable']),
               now,
             ],
           );
+          await this.systemLogs?.error('billing', `Billing sync failed for organization "${orgSlug}": ${errMsg}`, {
+            accountId,
+            orgSlug,
+            details: { error: errMsg },
+          });
           return {
             ok: false,
             dataSource: 'unavailable' as DataConfidence,
             orgSlug,
-            error: err instanceof Error ? err.message : String(err),
+            error: errMsg,
           };
         }
       },
@@ -418,15 +444,73 @@ export class BillingService {
     this.budget.recordDbWrite(existing.length + entries.length);
   }
 
-  async getBillingOverview() {
-    // Deduplicated per organization (latest snapshot per org, ignoring billed_by_parent double-count)
-    const rows = await this.runtime.db.query<{
-      id: string;
+  async syncAllOrganizationsBilling() {
+    // First, best-effort verify any enabled account that has no discovered organizations yet
+    const unlinked = await this.runtime.db.query<{ id: string; name: string }>(
+      `SELECT a.id, a.name
+       FROM accounts a
+       WHERE a.enabled = 1
+         AND NOT EXISTS (SELECT 1 FROM account_organizations ao WHERE ao.account_id = a.id)`,
+    );
+    for (const acc of unlinked) {
+      try {
+        await this.accounts.verifyAccount(acc.id);
+      } catch (err) {
+        await this.systemLogs?.warn(
+          'billing',
+          `Auto-verify before billing sync failed for account "${acc.name}": ${err instanceof Error ? err.message : String(err)}`,
+          { accountId: acc.id },
+        );
+      }
+    }
+
+    const targets = await this.runtime.db.query<{
       organization_id: string;
-      account_id: string;
       org_slug: string;
-      period_start: string;
-      period_end: string;
+      account_id: string;
+    }>(
+      `SELECT
+         o.id AS organization_id,
+         o.fly_org_slug AS org_slug,
+         a.id AS account_id
+       FROM organizations o
+       JOIN account_organizations ao ON ao.organization_id = o.id
+       JOIN accounts a ON a.id = ao.account_id
+       WHERE a.enabled = 1
+       ORDER BY CASE WHEN o.primary_account_id = a.id THEN 0 ELSE 1 END, ao.is_primary DESC, a.created_at ASC`,
+    );
+
+    const seenOrgs = new Set<string>();
+    const results: Array<{ ok: boolean; orgSlug: string; dataSource: DataConfidence; error?: string }> = [];
+    let synced = 0;
+    let failed = 0;
+
+    for (const row of targets) {
+      if (seenOrgs.has(row.organization_id)) continue;
+      seenOrgs.add(row.organization_id);
+      const res = await this.syncOrganizationBilling(row.account_id, row.org_slug);
+      results.push({ ok: res.ok, orgSlug: res.orgSlug, dataSource: res.dataSource, error: 'error' in res ? res.error : undefined });
+      if (res.ok) synced++;
+      else failed++;
+    }
+
+    return { synced, failed, total: results.length, results };
+  }
+
+  async getBillingOverview() {
+    const now = nowIso();
+    const defaultStart = `${now.slice(0, 7)}-01T00:00:00.000Z`;
+    const nextMonth = new Date(Date.UTC(Number(now.slice(0, 4)), Number(now.slice(5, 7)), 1)).toISOString();
+
+    // Include ALL organizations (whether or not a billing snapshot has been synced yet), deduplicated per org
+    const rows = await this.runtime.db.query<{
+      snapshot_id: string | null;
+      organization_id: string;
+      account_id: string | null;
+      org_slug: string;
+      org_name: string | null;
+      period_start: string | null;
+      period_end: string | null;
       plan_name: string | null;
       billing_status: string | null;
       billed_by_parent: number;
@@ -434,52 +518,112 @@ export class BillingService {
       credit_used_cents: number;
       total_due_cents: number;
       credit_balance_cents: number;
-      credits_json: string;
+      credits_json: string | null;
       spend_alert_cents: number | null;
       spend_alert_reached: number;
-      data_source: DataConfidence;
-      policy_version: string;
-      breakdown_json: string;
-      unavailable_fields: string;
-      synced_at: string;
+      data_source: DataConfidence | null;
+      policy_version: string | null;
+      breakdown_json: string | null;
+      unavailable_fields: string | null;
+      synced_at: string | null;
     }>(
-      `SELECT bs.*, COALESCE(bs.billing_status, o.billing_status) AS billing_status
-       FROM billing_snapshots bs
-       INNER JOIN (
-         SELECT organization_id, MAX(period_start) AS max_period
-         FROM billing_snapshots
-         GROUP BY organization_id
-       ) latest ON bs.organization_id = latest.organization_id AND bs.period_start = latest.max_period
-       LEFT JOIN organizations o ON o.id = bs.organization_id
-       ORDER BY bs.usage_cents DESC`,
+      `SELECT
+         bs.id AS snapshot_id,
+         o.id AS organization_id,
+         COALESCE(
+           bs.account_id,
+           o.primary_account_id,
+           (SELECT ao.account_id FROM account_organizations ao WHERE ao.organization_id = o.id ORDER BY ao.is_primary DESC LIMIT 1)
+         ) AS account_id,
+         o.fly_org_slug AS org_slug,
+         o.name AS org_name,
+         bs.period_start,
+         bs.period_end,
+         COALESCE(bs.plan_name, o.plan_name) AS plan_name,
+         COALESCE(bs.billing_status, o.billing_status) AS billing_status,
+         COALESCE(bs.billed_by_parent, o.billed_by_parent, 0) AS billed_by_parent,
+         COALESCE(bs.usage_cents, 0) AS usage_cents,
+         COALESCE(bs.credit_used_cents, 0) AS credit_used_cents,
+         COALESCE(bs.total_due_cents, 0) AS total_due_cents,
+         COALESCE(bs.credit_balance_cents, 0) AS credit_balance_cents,
+         bs.credits_json,
+         bs.spend_alert_cents,
+         COALESCE(bs.spend_alert_reached, 0) AS spend_alert_reached,
+         bs.data_source,
+         bs.policy_version,
+         bs.breakdown_json,
+         bs.unavailable_fields,
+         bs.synced_at
+       FROM organizations o
+       LEFT JOIN (
+         SELECT bs1.*
+         FROM billing_snapshots bs1
+         INNER JOIN (
+           SELECT organization_id, MAX(period_start) AS max_period
+           FROM billing_snapshots
+           GROUP BY organization_id
+         ) latest ON bs1.organization_id = latest.organization_id AND bs1.period_start = latest.max_period
+       ) bs ON bs.organization_id = o.id
+       WHERE bs.id IS NOT NULL
+          OR EXISTS (SELECT 1 FROM account_organizations ao JOIN accounts a ON a.id = ao.account_id WHERE ao.organization_id = o.id)
+          OR EXISTS (SELECT 1 FROM accounts a WHERE a.id = o.primary_account_id)
+       ORDER BY CASE WHEN bs.id IS NULL THEN 1 ELSE 0 END ASC, COALESCE(bs.usage_cents, 0) DESC, o.fly_org_slug ASC`,
     );
+
+    const orgAccountLinks = await this.runtime.db.query<{
+      organization_id: string;
+      account_id: string;
+      account_name: string;
+    }>(
+      `SELECT ao.organization_id, a.id AS account_id, a.name AS account_name
+       FROM account_organizations ao
+       JOIN accounts a ON a.id = ao.account_id
+       ORDER BY ao.is_primary DESC, a.created_at ASC`,
+    );
+
+    const accountsByOrg = new Map<string, Array<{ id: string; name: string }>>();
+    for (const link of orgAccountLinks) {
+      const list = accountsByOrg.get(link.organization_id) ?? [];
+      list.push({ id: link.account_id, name: link.account_name });
+      accountsByOrg.set(link.organization_id, list);
+    }
 
     let totalUsageCents = 0;
     let totalDueCents = 0;
     let totalCreditBalanceCents = 0;
 
     const organizations = rows.map((r) => {
-      if (!r.billed_by_parent && r.data_source !== 'unavailable') {
+      const hasSnapshot = Boolean(r.snapshot_id);
+      const dataSource: DataConfidence = hasSnapshot && r.data_source ? r.data_source : 'unavailable';
+      const periodStart = r.period_start ?? defaultStart;
+      const periodEnd = r.period_end ?? nextMonth;
+
+      if (hasSnapshot && !r.billed_by_parent && dataSource !== 'unavailable') {
         totalUsageCents += r.usage_cents;
         totalDueCents += r.total_due_cents;
         totalCreditBalanceCents += r.credit_balance_cents;
       }
       const policy = resolvePlanPolicy(r.plan_name, r.credit_balance_cents > 0);
       const forecast = computeBillingForecast({
-        periodStart: r.period_start,
-        periodEnd: r.period_end,
+        periodStart,
+        periodEnd,
         usageCents: r.usage_cents,
         creditBalanceCents: r.credit_balance_cents,
-        dataSource: r.data_source,
+        dataSource,
       });
 
+      const linkedAccounts = accountsByOrg.get(r.organization_id) ?? [];
+      const primaryLinked = linkedAccounts.find((a) => a.id === r.account_id) ?? linkedAccounts[0] ?? null;
+
       return {
-        id: r.id,
+        id: r.snapshot_id ?? `org:${r.organization_id}`,
         organizationId: r.organization_id,
-        accountId: r.account_id,
+        accountId: r.account_id ?? primaryLinked?.id ?? '',
+        accountName: primaryLinked?.name ?? null,
+        accountNames: linkedAccounts.map((a) => a.name),
         orgSlug: r.org_slug,
-        periodStart: r.period_start,
-        periodEnd: r.period_end,
+        periodStart,
+        periodEnd,
         planName: r.plan_name,
         billingStatus: r.billing_status ?? null,
         policy,
@@ -488,17 +632,35 @@ export class BillingService {
         creditUsedCents: r.credit_used_cents,
         totalDueCents: r.total_due_cents,
         creditBalanceCents: r.credit_balance_cents,
-        credits: safeJsonParse<unknown[]>(r.credits_json, []),
+        credits: safeJsonParse<unknown[]>(r.credits_json ?? '[]', []),
         spendAlertCents: r.spend_alert_cents,
         spendAlertReached: Boolean(r.spend_alert_reached),
-        dataSource: r.data_source,
-        breakdown: safeJsonParse<Record<string, number>>(r.breakdown_json, {}),
-        unavailableFields: safeJsonParse<string[]>(r.unavailable_fields, []),
+        dataSource,
+        breakdown: safeJsonParse<Record<string, number>>(r.breakdown_json ?? '{}', {}),
+        unavailableFields: hasSnapshot
+          ? safeJsonParse<string[]>(r.unavailable_fields ?? '[]', [])
+          : ['Billing snapshot not synced yet'],
         forecast,
         syncedAt: r.synced_at,
         officialDashboardUrl: `https://fly.io/dashboard/${encodeURIComponent(r.org_slug)}/billing`,
       };
     });
+
+    const unlinkedAccounts = await this.runtime.db.query<{
+      id: string;
+      name: string;
+      email: string | null;
+      status: string;
+      enabled: number;
+      last_error: string | null;
+    }>(
+      `SELECT a.id, a.name, a.email, a.status, a.enabled, a.last_error
+       FROM accounts a
+       WHERE NOT EXISTS (SELECT 1 FROM account_organizations ao WHERE ao.account_id = a.id)
+         AND NOT EXISTS (SELECT 1 FROM organizations o WHERE o.primary_account_id = a.id)
+         AND NOT EXISTS (SELECT 1 FROM billing_snapshots bs WHERE bs.account_id = a.id)
+       ORDER BY a.created_at DESC`,
+    );
 
     const budgets = await this.runtime.db.query<Record<string, unknown>>('SELECT * FROM budgets ORDER BY created_at DESC');
 
@@ -510,6 +672,14 @@ export class BillingService {
         creditBalanceCents: totalCreditBalanceCents,
       },
       organizations,
+      unlinkedAccounts: unlinkedAccounts.map((a) => ({
+        id: a.id,
+        name: a.name,
+        email: a.email,
+        status: a.status,
+        enabled: Boolean(a.enabled),
+        lastError: a.last_error,
+      })),
       budgets,
     };
   }

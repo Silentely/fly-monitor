@@ -86,7 +86,10 @@ export async function startStandaloneServer(opts: StandaloneServerOptions = {}) 
       selfMonitor.collect(db, cache, budget, jobStats, budgetStats),
   };
 
-  const { app, jobs } = createCoreApp(runtime);
+  const { app, jobs, systemLogs } = createCoreApp(runtime);
+  await systemLogs.info('system', `Standalone server initialized (host=${host}, port=${port})`, {
+    details: { runtime: 'docker', flyctlVersion: flyctlVersion ?? null },
+  });
 
   // Serve built frontend static assets + SPA fallback
   app.get('*', (c) => {
@@ -114,8 +117,9 @@ export async function startStandaloneServer(opts: StandaloneServerOptions = {}) 
       try {
         await jobs.scheduleDueJobs();
         await jobs.processBatch(3);
-      } catch {
+      } catch (err) {
         // Isolated scheduler tick
+        await systemLogs.error('jobs', `Background scheduler tick failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     }, 60_000);
     schedulerTimer.unref();

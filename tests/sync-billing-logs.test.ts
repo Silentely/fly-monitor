@@ -1,0 +1,325 @@
+import { describe, expect, it } from 'vitest';
+import { createCoreApp } from '../packages/core/src/index.js';
+import { runMigrations } from '../packages/database/src/index.js';
+import { BoundedMemoryCache, createNodeCapabilities, NodeSqliteProvider } from '../packages/runtime/node/src/index.js';
+import { DOCKER_DEFAULT_BUDGET, type AccountTransport, type RuntimeContext } from '../packages/shared/src/index.js';
+
+function createTestRuntime(db: NodeSqliteProvider, transport: AccountTransport): RuntimeContext {
+  return {
+    db,
+    transport,
+    cache: new BoundedMemoryCache(50, 1024 * 1024),
+    capabilities: createNodeCapabilities({
+      version: 'test',
+      gitCommit: 'test',
+      buildTime: '2026-12-13T00:00:00.000Z',
+      flyctlVersion: null,
+    }),
+    budget: DOCKER_DEFAULT_BUDGET,
+    masterEncryptionKey: 'test-sync-billing-logs-master-key-32!',
+    sessionSecret: 'test-sync-billing-logs-session-key-32!',
+    async getDiagnostics() {
+      throw new Error('Diagnostics not used in test');
+    },
+  };
+}
+
+async function setupAdminAndCookie(app: ReturnType<typeof createCoreApp>['app']): Promise<string> {
+  const res = await app.request('/api/v1/auth/setup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'admin', password: 'StrongPassword123!' }),
+  });
+  expect(res.status).toBe(201);
+  const setCookie = res.headers.get('set-cookie') ?? '';
+  return setCookie.split(';')[0] ?? '';
+}
+
+describe('App sync reconciliation, multi-account billing visibility, and system logs', () => {
+  it('removes remotely deleted apps, machines, and volumes during account sync', async () => {
+    const db = new NodeSqliteProvider(':memory:');
+    try {
+      await runMigrations(db);
+      let remoteApps = ['app-1', 'app-2', 'app-3', 'app-4', 'app-5'];
+      let app1Machines = [
+        { id: 'm1', name: 'm1', state: 'started', region: 'sin', config: { image: 'nginx:1' } },
+        { id: 'm2', name: 'm2', state: 'started', region: 'sin', config: { image: 'nginx:1' } },
+      ];
+      let app1Volumes = [
+        { id: 'vol1', name: 'data1', state: 'created', size_gb: 1, region: 'sin' },
+        { id: 'vol2', name: 'data2', state: 'created', size_gb: 2, region: 'sin' },
+      ];
+
+      const transport: AccountTransport = {
+        supportedProtocols: ['direct'],
+        async request(req) {
+          const url = new URL(req.url);
+          if (url.pathname === '/v1/apps') {
+            return {
+              status: 200,
+              statusText: 'OK',
+              headers: {},
+              bodyText: JSON.stringify({
+                apps: remoteApps.map((name) => ({ id: `id-${name}`, name, machine_count: 1, network: 'default' })),
+              }),
+              latencyMs: 1,
+            };
+          }
+          if (url.pathname.endsWith('/machines')) {
+            const appName = url.pathname.split('/')[3] ?? '';
+            const data =
+              appName === 'app-1'
+                ? app1Machines
+                : [{ id: `m-${appName}`, name: `m-${appName}`, state: 'started', region: 'sin', config: { image: 'nginx:1' } }];
+            return { status: 200, statusText: 'OK', headers: {}, bodyText: JSON.stringify(data), latencyMs: 1 };
+          }
+          if (url.pathname.endsWith('/volumes')) {
+            const appName = url.pathname.split('/')[3] ?? '';
+            const data =
+              appName === 'app-1'
+                ? app1Volumes
+                : [{ id: `vol-${appName}`, name: 'data', state: 'created', size_gb: 1, region: 'sin' }];
+            return { status: 200, statusText: 'OK', headers: {}, bodyText: JSON.stringify(data), latencyMs: 1 };
+          }
+          return { status: 404, statusText: 'Not Found', headers: {}, bodyText: '{}', latencyMs: 1 };
+        },
+        async testProxy() {
+          return { ok: true, latencyMs: 1 };
+        },
+      };
+
+      const runtime = createTestRuntime(db, transport);
+      const { app, sync } = createCoreApp(runtime);
+      const cookie = await setupAdminAndCookie(app);
+
+      const createAcc = await app.request('/api/v1/accounts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify({ name: 'Main Account', token: 'fo1_secret_token_12345', orgSlug: 'my-org' }),
+      });
+      const acc = (await createAcc.json()) as { id: string };
+
+      const firstSync = await sync.syncAccount(acc.id);
+      expect(firstSync.appsSynced).toBe(5);
+      expect(firstSync.appsDeleted).toBe(0);
+
+      const appsAfterFirst = await db.query<{ app_name: string }>('SELECT app_name FROM apps_snapshot ORDER BY app_name');
+      expect(appsAfterFirst.map((a) => a.app_name)).toEqual(['app-1', 'app-2', 'app-3', 'app-4', 'app-5']);
+
+      // Simulate deleting app-5, m2, and vol2 on Fly.io
+      remoteApps = ['app-1', 'app-2', 'app-3', 'app-4'];
+      app1Machines = [app1Machines[0]!];
+      app1Volumes = [app1Volumes[0]!];
+
+      const secondSync = await sync.syncAccount(acc.id);
+      expect(secondSync.appsSynced).toBe(4);
+      expect(secondSync.appsDeleted).toBe(1);
+      expect(secondSync.machinesDeleted).toBe(1);
+      expect(secondSync.volumesDeleted).toBe(1);
+
+      const appsAfterSecond = await db.query<{ app_name: string }>('SELECT app_name FROM apps_snapshot ORDER BY app_name');
+      expect(appsAfterSecond.map((a) => a.app_name)).toEqual(['app-1', 'app-2', 'app-3', 'app-4']);
+
+      const deletedAppMachines = await db.query('SELECT * FROM machines_snapshot WHERE app_name = ?', ['app-5']);
+      const deletedAppVolumes = await db.query('SELECT * FROM volumes_snapshot WHERE app_name = ?', ['app-5']);
+      expect(deletedAppMachines).toHaveLength(0);
+      expect(deletedAppVolumes).toHaveLength(0);
+
+      const app1MachinesRows = await db.query<{ machine_id: string }>(
+        'SELECT machine_id FROM machines_snapshot WHERE app_name = ?',
+        ['app-1'],
+      );
+      expect(app1MachinesRows.map((m) => m.machine_id)).toEqual(['m1']);
+
+      const app1VolumesRows = await db.query<{ volume_id: string }>(
+        'SELECT volume_id FROM volumes_snapshot WHERE app_name = ?',
+        ['app-1'],
+      );
+      expect(app1VolumesRows.map((v) => v.volume_id)).toEqual(['vol1']);
+
+      // Verify system logs recorded the app removal
+      const logsRes = (await (
+        await app.request('/api/v1/system/logs?category=sync&q=app-5', { headers: { Cookie: cookie } })
+      ).json()) as { items: Array<{ message: string; appName: string | null }> };
+      expect(logsRes.items.length).toBeGreaterThanOrEqual(1);
+      expect(logsRes.items[0]?.appName).toBe('app-5');
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('shows all 4 accounts in billing overview even before billing snapshots exist and supports sync-all', async () => {
+    const db = new NodeSqliteProvider(':memory:');
+    try {
+      await runMigrations(db);
+      const transport: AccountTransport = {
+        supportedProtocols: ['direct'],
+        async request(req) {
+          const url = new URL(req.url);
+          if (url.pathname === '/v1/tokens/current') {
+            return {
+              status: 200,
+              statusText: 'OK',
+              headers: {},
+              bodyText: JSON.stringify({
+                tokens: [{ type: 'org', org_slug: 'org-4', organization: 'Org Four' }],
+              }),
+              latencyMs: 1,
+            };
+          }
+          if (url.pathname === '/graphql') {
+            return {
+              status: 200,
+              statusText: 'OK',
+              headers: {},
+              bodyText: JSON.stringify({
+                data: {
+                  viewer: { email: 'acc4@example.com' },
+                  organizations: { nodes: [{ id: 'o4', slug: 'personal', rawSlug: 'org-4', name: 'Org Four' }] },
+                },
+              }),
+              latencyMs: 1,
+            };
+          }
+          if (url.pathname.endsWith('/billing')) {
+            return {
+              status: 200,
+              statusText: 'OK',
+              headers: {},
+              bodyText: JSON.stringify({
+                plan: 'Free',
+                billed_by_parent: false,
+                period: {
+                  start: '2026-12-01T00:00:00.000Z',
+                  end: '2027-01-01T00:00:00.000Z',
+                  usage_cents: 100,
+                  credit_used_cents: 100,
+                  total_cents: 0,
+                },
+                credits: [{ remaining_cents: 400 }],
+              }),
+              latencyMs: 1,
+            };
+          }
+          if (url.pathname.endsWith('/usage')) {
+            return { status: 200, statusText: 'OK', headers: {}, bodyText: JSON.stringify({ usage: [] }), latencyMs: 1 };
+          }
+          return { status: 404, statusText: 'Not Found', headers: {}, bodyText: '{}', latencyMs: 1 };
+        },
+        async testProxy() {
+          return { ok: true, latencyMs: 1 };
+        },
+      };
+
+      const runtime = createTestRuntime(db, transport);
+      const { app, billing } = createCoreApp(runtime);
+      const cookie = await setupAdminAndCookie(app);
+
+      // Add 3 accounts with orgSlug (sync only first 2), and 1 account without orgSlug yet
+      const accIds: string[] = [];
+      for (const [idx, orgSlug] of ['org-1', 'org-2', 'org-3', undefined].entries()) {
+        const res = await app.request('/api/v1/accounts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: cookie },
+          body: JSON.stringify({
+            name: `Account ${idx + 1}`,
+            token: `fo1_tok_${idx + 1}`,
+            orgSlug,
+          }),
+        });
+        const created = (await res.json()) as { id: string };
+        accIds.push(created.id);
+      }
+
+      // Sync only org-1 and org-2
+      await billing.syncOrganizationBilling(accIds[0]!, 'org-1');
+      await billing.syncOrganizationBilling(accIds[1]!, 'org-2');
+
+      // Overview MUST show org-1, org-2, AND unsynced org-3, plus Account 4 in unlinkedAccounts!
+      const beforeOverview = (await (
+        await app.request('/api/v1/billing/overview', { headers: { Cookie: cookie } })
+      ).json()) as {
+        totals: { usageCents: number; creditBalanceCents: number };
+        organizations: Array<{ orgSlug: string; accountName: string | null; dataSource: string; syncedAt: string | null }>;
+        unlinkedAccounts: Array<{ id: string; name: string }>;
+      };
+
+      expect(beforeOverview.organizations.map((o) => o.orgSlug)).toEqual(['org-1', 'org-2', 'org-3']);
+      expect(beforeOverview.organizations[2]?.dataSource).toBe('unavailable');
+      expect(beforeOverview.organizations[2]?.syncedAt).toBeNull();
+      expect(beforeOverview.organizations[2]?.accountName).toBe('Account 3');
+      expect(beforeOverview.totals.usageCents).toBe(200);
+      expect(beforeOverview.unlinkedAccounts).toHaveLength(1);
+      expect(beforeOverview.unlinkedAccounts[0]?.name).toBe('Account 4');
+
+      // Sync all should auto-verify Account 4, discover org-4, and sync all 4 orgs!
+      const syncAllRes = (await (
+        await app.request('/api/v1/billing/sync-all', { method: 'POST', headers: { Cookie: cookie } })
+      ).json()) as { synced: number; failed: number; total: number };
+      expect(syncAllRes.synced).toBe(4);
+      expect(syncAllRes.failed).toBe(0);
+
+      const afterOverview = (await (
+        await app.request('/api/v1/billing/overview', { headers: { Cookie: cookie } })
+      ).json()) as {
+        totals: { usageCents: number };
+        organizations: Array<{ orgSlug: string; dataSource: string }>;
+        unlinkedAccounts: Array<unknown>;
+      };
+      expect(afterOverview.organizations).toHaveLength(4);
+      expect(afterOverview.unlinkedAccounts).toHaveLength(0);
+      expect(afterOverview.totals.usageCents).toBe(400);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('stores, filters, redacts, and clears system logs via API', async () => {
+    const db = new NodeSqliteProvider(':memory:');
+    try {
+      await runMigrations(db);
+      const transport: AccountTransport = {
+        supportedProtocols: ['direct'],
+        async request() {
+          return { status: 200, statusText: 'OK', headers: {}, bodyText: '{}', latencyMs: 1 };
+        },
+        async testProxy() {
+          return { ok: true, latencyMs: 1 };
+        },
+      };
+
+      const runtime = createTestRuntime(db, transport);
+      const { app, systemLogs } = createCoreApp(runtime);
+      const cookie = await setupAdminAndCookie(app);
+
+      await systemLogs.error('billing', 'Upstream rejected Bearer fo1_super_secret_token_999', {
+        orgSlug: 'acme',
+        details: { authorization: 'Bearer secret', note: 'Failed with fo1_super_secret_token_999' },
+      });
+      await systemLogs.info('sync', 'Sync completed cleanly', { orgSlug: 'acme', appName: 'web-1' });
+
+      const errLogs = (await (
+        await app.request('/api/v1/system/logs?level=error&category=billing', { headers: { Cookie: cookie } })
+      ).json()) as {
+        items: Array<{ message: string; details: Record<string, unknown> }>;
+        total: number;
+        countsByLevel: { error: number; info: number };
+      };
+
+      expect(errLogs.total).toBe(1);
+      expect(errLogs.countsByLevel.error).toBe(1);
+      expect(errLogs.countsByLevel.info).toBe(1);
+      expect(errLogs.items[0]?.message).not.toContain('fo1_super_secret_token_999');
+      expect(errLogs.items[0]?.details.authorization).toBe('[REDACTED]');
+      expect(String(errLogs.items[0]?.details.note)).not.toContain('fo1_super_secret_token_999');
+
+      const clearRes = (await (
+        await app.request('/api/v1/system/logs', { method: 'DELETE', headers: { Cookie: cookie } })
+      ).json()) as { ok: boolean; deleted: number };
+      expect(clearRes.ok).toBe(true);
+      expect(clearRes.deleted).toBe(2);
+    } finally {
+      await db.close();
+    }
+  });
+});

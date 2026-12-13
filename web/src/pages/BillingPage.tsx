@@ -8,7 +8,10 @@ interface BillingOverview {
   totals: { usageCents: number; dueCents: number; creditBalanceCents: number };
   organizations: Array<{
     id: string;
+    organizationId?: string;
     accountId: string;
+    accountName?: string | null;
+    accountNames?: string[];
     orgSlug: string;
     planName: string | null;
     billingStatus?: string | null;
@@ -19,14 +22,23 @@ interface BillingOverview {
     totalDueCents: number;
     creditBalanceCents: number;
     dataSource: string;
+    unavailableFields?: string[];
     forecast: {
       dailyAvgCents: number;
       projectedMonthEndCents: number;
       estimatedExhaustionDate: string | null;
       confidence: string;
     };
-    syncedAt: string;
+    syncedAt: string | null;
     officialDashboardUrl: string;
+  }>;
+  unlinkedAccounts?: Array<{
+    id: string;
+    name: string;
+    email: string | null;
+    status: string;
+    enabled: boolean;
+    lastError: string | null;
   }>;
   budgets: Array<{
     id: string;
@@ -74,6 +86,43 @@ export function BillingPage({ locale }: { locale: Locale }) {
     try {
       await apiRequest('/api/v1/billing/sync', { method: 'POST', body: { accountId, orgSlug } });
       setFeedback({ type: 'info', text: t(locale, 'billingSyncDone', { org: orgSlug }) });
+      await load();
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusyKey((prev) => (prev === key ? null : prev));
+    }
+  };
+
+  const syncAll = async () => {
+    const key = 'sync:all';
+    if (busyKey === key) return;
+    setFeedback(null);
+    setBusyKey(key);
+    try {
+      const res = await apiRequest<{ synced: number; failed: number }>('/api/v1/billing/sync-all', { method: 'POST' });
+      setFeedback({ type: 'info', text: t(locale, 'billingSyncAllDone', { synced: res.synced, failed: res.failed }) });
+      await load();
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusyKey((prev) => (prev === key ? null : prev));
+    }
+  };
+
+  const verifyAndSyncAccount = async (accId: string, accName: string) => {
+    const key = `verify:${accId}`;
+    if (busyKey === key) return;
+    setFeedback(null);
+    setBusyKey(key);
+    try {
+      const verifyRes = await apiRequest<{ organizations?: Array<{ slug: string }> }>(`/api/v1/accounts/${accId}/verify`, {
+        method: 'POST',
+      });
+      for (const org of verifyRes.organizations ?? []) {
+        await apiRequest('/api/v1/billing/sync', { method: 'POST', body: { accountId: accId, orgSlug: org.slug } });
+      }
+      setFeedback({ type: 'info', text: t(locale, 'billingVerifySyncDone', { name: accName }) });
       await load();
     } catch (err) {
       setFeedback({ type: 'err', text: err instanceof Error ? err.message : String(err) });
@@ -137,9 +186,14 @@ export function BillingPage({ locale }: { locale: Locale }) {
             {t(locale, 'billingSubtitle', { org: '{org}', version: data?.policyVersion ?? '2026-12' })}
           </p>
         </div>
-        <button className="btn btn-primary" onClick={() => setShowBudget((v) => !v)}>
-          <Plus size={14} /> {t(locale, 'billingAddBudgetBtn')}
-        </button>
+        <div style={{ display: 'flex', gap: 8 }}>
+          <button className="btn" onClick={syncAll} disabled={busyKey === 'sync:all'}>
+            <RefreshCw size={14} /> {t(locale, 'billingSyncAllBtn')}
+          </button>
+          <button className="btn btn-primary" onClick={() => setShowBudget((v) => !v)}>
+            <Plus size={14} /> {t(locale, 'billingAddBudgetBtn')}
+          </button>
+        </div>
       </div>
 
       {feedback && (
@@ -224,8 +278,17 @@ export function BillingPage({ locale }: { locale: Locale }) {
                 <tr key={org.id}>
                   <td>
                     <div className="mono" style={{ fontWeight: 600 }}>{org.orgSlug}</div>
+                    {(org.accountNames && org.accountNames.length > 0 ? org.accountNames.join(', ') : org.accountName) && (
+                      <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                        {t(locale, 'billingAccountLabel', {
+                          name: org.accountNames && org.accountNames.length > 0 ? org.accountNames.join(', ') : (org.accountName ?? ''),
+                        })}
+                      </div>
+                    )}
                     <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      {t(locale, 'billingSyncedTime', { time: formatRelativeTime(org.syncedAt, locale) })}
+                      {org.syncedAt
+                        ? t(locale, 'billingSyncedTime', { time: formatRelativeTime(org.syncedAt, locale) })
+                        : t(locale, 'billingNotSyncedYet')}
                     </div>
                   </td>
                   <td>
@@ -248,6 +311,14 @@ export function BillingPage({ locale }: { locale: Locale }) {
                     <span className={`badge ${org.dataSource === 'official' ? 'badge-ok' : org.dataSource === 'unavailable' ? 'badge-err' : 'badge-warn'}`}>
                       {translateStatus(locale, org.dataSource)}
                     </span>
+                    {org.dataSource === 'unavailable' && org.unavailableFields && org.unavailableFields.length > 0 && (
+                      <div
+                        style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 3, maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                        title={org.unavailableFields.join('; ')}
+                      >
+                        {org.unavailableFields[0]}
+                      </div>
+                    )}
                   </td>
                   <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                     <div style={{ display: 'inline-flex', gap: 6 }}>
@@ -276,6 +347,57 @@ export function BillingPage({ locale }: { locale: Locale }) {
           </tbody>
         </table>
       </div>
+
+      {data?.unlinkedAccounts && data.unlinkedAccounts.length > 0 && (
+        <div className="card" style={{ marginBottom: 18 }}>
+          <div className="card-header">
+            <h2 className="card-title">{t(locale, 'billingUnlinkedTitle', { count: data.unlinkedAccounts.length })}</h2>
+          </div>
+          <p style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 12 }}>
+            {t(locale, 'billingUnlinkedHint')}
+          </p>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>{t(locale, 'accountsColAccount')}</th>
+                  <th>{t(locale, 'status')}</th>
+                  <th style={{ textAlign: 'right' }}>{t(locale, 'actions')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.unlinkedAccounts.map((acc) => (
+                  <tr key={acc.id}>
+                    <td>
+                      <div style={{ fontWeight: 600 }}>{acc.name}</div>
+                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{acc.email || acc.id}</div>
+                    </td>
+                    <td>
+                      <span className={`badge ${acc.status === 'active' ? 'badge-ok' : acc.status === 'pending' ? 'badge-info' : 'badge-err'}`}>
+                        {translateStatus(locale, acc.status)}
+                      </span>
+                      {acc.lastError && (
+                        <div style={{ fontSize: 11, color: 'var(--status-err)', marginTop: 3 }} title={acc.lastError}>
+                          {acc.lastError}
+                        </div>
+                      )}
+                    </td>
+                    <td style={{ textAlign: 'right' }}>
+                      <button
+                        className="btn btn-sm"
+                        disabled={busyKey === `verify:${acc.id}`}
+                        onClick={() => verifyAndSyncAccount(acc.id, acc.name)}
+                      >
+                        <RefreshCw size={12} /> {t(locale, 'billingVerifyAndSyncBtn')}
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       <div className="card">
         <div className="card-header">

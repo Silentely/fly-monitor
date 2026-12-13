@@ -6,13 +6,17 @@ import {
 } from '@fly-monitor/shared';
 import type { AccountService } from './accounts.js';
 import type { ResourceBudgetManager } from './budget.js';
+import type { SystemLogService } from './system-logs.js';
 
 export interface SyncAccountResult {
   accountId: string;
   orgsSynced: number;
   appsSynced: number;
+  appsDeleted: number;
   machinesSynced: number;
+  machinesDeleted: number;
   volumesSynced: number;
+  volumesDeleted: number;
   dbWritesSkipped: number;
   errors: string[];
 }
@@ -35,11 +39,18 @@ export class ResourceSyncEngine {
   private readonly runtime: RuntimeContext;
   private readonly accounts: AccountService;
   private readonly budget: ResourceBudgetManager;
+  private readonly systemLogs?: SystemLogService;
 
-  constructor(runtime: RuntimeContext, accounts: AccountService, budget: ResourceBudgetManager) {
+  constructor(
+    runtime: RuntimeContext,
+    accounts: AccountService,
+    budget: ResourceBudgetManager,
+    systemLogs?: SystemLogService,
+  ) {
     this.runtime = runtime;
     this.accounts = accounts;
     this.budget = budget;
+    this.systemLogs = systemLogs;
   }
 
   async syncAccount(accountId: string): Promise<SyncAccountResult> {
@@ -51,8 +62,11 @@ export class ResourceSyncEngine {
           accountId,
           orgsSynced: 0,
           appsSynced: 0,
+          appsDeleted: 0,
           machinesSynced: 0,
+          machinesDeleted: 0,
           volumesSynced: 0,
+          volumesDeleted: 0,
           dbWritesSkipped: 0,
           errors: [],
         };
@@ -60,6 +74,9 @@ export class ResourceSyncEngine {
         const { client, account } = await this.accounts.createFlyClient(accountId);
         if (!account.enabled) {
           result.errors.push('Account is disabled');
+          await this.systemLogs?.warn('sync', `Skipped sync for disabled account "${account.name}"`, {
+            accountId,
+          });
           return result;
         }
 
@@ -99,15 +116,42 @@ export class ResourceSyncEngine {
             const appsRes = await client.listApps(org.fly_org_slug);
             const apps = appsRes.data.apps ?? [];
 
+            // Reconcile deleted apps: remove local snapshots that no longer exist in Fly.io for this org
+            const remoteAppNames = new Set(apps.map((a) => a.name));
+            const localApps = await this.runtime.db.query<{ id: string; app_name: string }>(
+              'SELECT id, app_name FROM apps_snapshot WHERE org_slug = ?',
+              [org.fly_org_slug],
+            );
+            for (const staleApp of localApps) {
+              if (!remoteAppNames.has(staleApp.app_name)) {
+                await this.runtime.db.execute(
+                  'DELETE FROM machines_snapshot WHERE app_snapshot_id = ? OR app_name = ?',
+                  [staleApp.id, staleApp.app_name],
+                );
+                await this.runtime.db.execute('DELETE FROM volumes_snapshot WHERE app_name = ?', [staleApp.app_name]);
+                await this.runtime.db.execute('DELETE FROM apps_snapshot WHERE id = ?', [staleApp.id]);
+                this.budget.recordDbWrite(1);
+                result.appsDeleted++;
+                await this.systemLogs?.info('sync', `Removed deleted app "${staleApp.app_name}" from local snapshot`, {
+                  accountId,
+                  orgSlug: org.fly_org_slug,
+                  appName: staleApp.app_name,
+                });
+              }
+            }
+
             for (const app of apps) {
               if (apiCalls >= maxCalls) break;
               result.appsSynced++;
 
               let machines: Array<Record<string, unknown>> = [];
               let volumes: Array<Record<string, unknown>> = [];
+              let machinesFetched = false;
+              let volumesFetched = false;
               try {
                 apiCalls++;
                 machines = (await client.listMachines(app.name)).data ?? [];
+                machinesFetched = true;
               } catch (err) {
                 result.errors.push(`machines(${app.name}): ${err instanceof Error ? err.message : String(err)}`);
               }
@@ -116,6 +160,7 @@ export class ResourceSyncEngine {
                 try {
                   apiCalls++;
                   volumes = (await client.listVolumes(app.name)).data ?? [];
+                  volumesFetched = true;
                 } catch {
                   // Volumes may not be accessible or empty
                 }
@@ -310,6 +355,22 @@ export class ResourceSyncEngine {
                 this.budget.recordDbWrite(1);
               }
 
+              // Reconcile deleted machines when listMachines succeeded
+              if (machinesFetched) {
+                const remoteMachineIds = new Set(machines.map((m) => String(m.id ?? '')).filter(Boolean));
+                const localMachines = await this.runtime.db.query<{ id: string; machine_id: string }>(
+                  'SELECT id, machine_id FROM machines_snapshot WHERE app_name = ?',
+                  [app.name],
+                );
+                for (const staleM of localMachines) {
+                  if (!remoteMachineIds.has(staleM.machine_id)) {
+                    await this.runtime.db.execute('DELETE FROM machines_snapshot WHERE id = ?', [staleM.id]);
+                    this.budget.recordDbWrite(1);
+                    result.machinesDeleted++;
+                  }
+                }
+              }
+
               // Sync volumes incrementally
               for (const v of volumes) {
                 result.volumesSynced++;
@@ -369,6 +430,22 @@ export class ResourceSyncEngine {
                 );
                 this.budget.recordDbWrite(1);
               }
+
+              // Reconcile deleted volumes when listVolumes succeeded
+              if (volumesFetched) {
+                const remoteVolumeIds = new Set(volumes.map((v) => String(v.id ?? '')).filter(Boolean));
+                const localVolumes = await this.runtime.db.query<{ id: string; volume_id: string }>(
+                  'SELECT id, volume_id FROM volumes_snapshot WHERE app_name = ?',
+                  [app.name],
+                );
+                for (const staleV of localVolumes) {
+                  if (!remoteVolumeIds.has(staleV.volume_id)) {
+                    await this.runtime.db.execute('DELETE FROM volumes_snapshot WHERE id = ?', [staleV.id]);
+                    this.budget.recordDbWrite(1);
+                    result.volumesDeleted++;
+                  }
+                }
+              }
             }
           } catch (err) {
             result.errors.push(`org(${org.fly_org_slug}): ${err instanceof Error ? err.message : String(err)}`);
@@ -394,6 +471,45 @@ export class ResourceSyncEngine {
         );
 
         await this.runtime.cache.delete('overview:summary');
+        if (result.errors.length > 0) {
+          await this.systemLogs?.warn(
+            'sync',
+            `Account "${account.name}" synced with ${result.errors.length} error(s): ${result.errors[0]}`,
+            {
+              accountId,
+              details: {
+                accountName: account.name,
+                orgsSynced: result.orgsSynced,
+                appsSynced: result.appsSynced,
+                appsDeleted: result.appsDeleted,
+                machinesSynced: result.machinesSynced,
+                machinesDeleted: result.machinesDeleted,
+                volumesSynced: result.volumesSynced,
+                volumesDeleted: result.volumesDeleted,
+                errors: result.errors,
+              },
+            },
+          );
+        } else {
+          await this.systemLogs?.info(
+            'sync',
+            `Account "${account.name}" synced (${result.appsSynced} apps, ${result.appsDeleted} removed, ${result.machinesSynced} machines)`,
+            {
+              accountId,
+              details: {
+                accountName: account.name,
+                orgsSynced: result.orgsSynced,
+                appsSynced: result.appsSynced,
+                appsDeleted: result.appsDeleted,
+                machinesSynced: result.machinesSynced,
+                machinesDeleted: result.machinesDeleted,
+                volumesSynced: result.volumesSynced,
+                volumesDeleted: result.volumesDeleted,
+                dbWritesSkipped: result.dbWritesSkipped,
+              },
+            },
+          );
+        }
         return result;
       },
     );

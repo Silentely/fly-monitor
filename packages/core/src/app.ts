@@ -14,6 +14,7 @@ import { FLY_API_CATALOG, FLY_BASE_URLS } from '@fly-monitor/provider-fly';
 import { ResourceBudgetManager } from './budget.js';
 import { AuthService, type AuthUser } from './auth.js';
 import { AccountService } from './accounts.js';
+import { SystemLogService } from './system-logs.js';
 import { ResourceSyncEngine } from './sync.js';
 import { BillingService, BILLING_POLICIES_2026_12 } from './billing.js';
 import { MonitoringService, type MetricWindow } from './monitoring.js';
@@ -37,33 +38,50 @@ export interface CoreAppBundle {
   notifications: NotificationService;
   imageUpdate: ImageUpdateService;
   budget: ResourceBudgetManager;
+  systemLogs: SystemLogService;
 }
 
 export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
   const app = new Hono<{ Variables: { user?: AuthUser } }>();
+  const systemLogs = new SystemLogService(runtime.db);
   const budget = new ResourceBudgetManager(runtime.budget, {
     db: runtime.db,
     cache: runtime.cache,
     runtimeMode: runtime.capabilities.runtime,
   });
   const auth = new AuthService(runtime.db, runtime.sessionSecret);
-  const accounts = new AccountService(runtime);
-  const sync = new ResourceSyncEngine(runtime, accounts, budget);
-  const billing = new BillingService(runtime, accounts, budget);
+  const accounts = new AccountService(runtime, systemLogs);
+  const sync = new ResourceSyncEngine(runtime, accounts, budget, systemLogs);
+  const billing = new BillingService(runtime, accounts, budget, systemLogs);
   const monitoring = new MonitoringService(runtime, accounts, budget);
   const notifications = new NotificationService(runtime);
   const imageUpdate = new ImageUpdateService(runtime, accounts, notifications, auth);
-  const jobs = new PersistentJobEngine(runtime, sync, billing, budget, monitoring, imageUpdate);
+  const jobs = new PersistentJobEngine(runtime, sync, billing, budget, monitoring, imageUpdate, { systemLogs });
 
   // Global error handler
   app.onError((err, c) => {
+    const method = c.req.method;
+    const path = c.req.path;
     if (err instanceof AppError) {
+      const safeMessage = redactSensitiveText(err.message);
+      if (err.statusCode >= 500) {
+        void systemLogs.error('api', `${method} ${path} -> ${err.statusCode} ${err.code}: ${safeMessage}`, {
+          details: { statusCode: err.statusCode, code: err.code, details: err.details },
+        });
+      } else if (err.statusCode >= 400 && err.statusCode !== 401) {
+        void systemLogs.warn('api', `${method} ${path} -> ${err.statusCode} ${err.code}: ${safeMessage}`, {
+          details: { statusCode: err.statusCode, code: err.code },
+        });
+      }
       return c.json(
-        { error: { code: err.code, message: redactSensitiveText(err.message), details: err.details } },
+        { error: { code: err.code, message: safeMessage, details: err.details } },
         err.statusCode as 400,
       );
     }
     const msg = err instanceof Error ? redactSensitiveText(err.message) : 'Internal Server Error';
+    void systemLogs.error('api', `${method} ${path} -> 500 INTERNAL_ERROR: ${msg}`, {
+      details: { statusCode: 500, name: err instanceof Error ? err.name : 'Error' },
+    });
     return c.json({ error: { code: 'INTERNAL_ERROR', message: msg } }, 500);
   });
 
@@ -236,6 +254,42 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     await budget.loadPersistedDbWrites();
     const diagnostics = await runtime.getDiagnostics(jobStats, budget.getStats());
     return c.json(diagnostics);
+  });
+
+  app.get('/api/v1/system/logs', async (c) => {
+    const rawLimit = c.req.query('limit');
+    const rawOffset = c.req.query('offset');
+    const parsedLimit = rawLimit !== undefined ? Number(rawLimit) : undefined;
+    const parsedOffset = rawOffset !== undefined ? Number(rawOffset) : undefined;
+    if (parsedLimit !== undefined && (!Number.isFinite(parsedLimit) || parsedLimit < 1)) {
+      throw new AppError('BAD_REQUEST', 'limit must be a positive integer', 400);
+    }
+    if (parsedOffset !== undefined && (!Number.isFinite(parsedOffset) || parsedOffset < 0)) {
+      throw new AppError('BAD_REQUEST', 'offset must be a non-negative integer', 400);
+    }
+    return c.json(
+      await systemLogs.list({
+        level: c.req.query('level') ?? undefined,
+        category: c.req.query('category') ?? undefined,
+        accountId: c.req.query('accountId') ?? undefined,
+        q: c.req.query('q') ?? undefined,
+        limit: parsedLimit,
+        offset: parsedOffset,
+      }),
+    );
+  });
+
+  app.delete('/api/v1/system/logs', async (c) => {
+    const user = requireRole(['admin'])(c.get('user'));
+    const before = c.req.query('before') ?? undefined;
+    const res = await systemLogs.clear(before);
+    await auth.writeAudit({
+      actor: user,
+      action: 'system.logs_clear',
+      resourceType: 'system_logs',
+      details: { before: before ?? null, deleted: res.deleted },
+    });
+    return c.json({ ok: true, ...res });
   });
 
   app.post('/api/v1/system/backup/export', async (c) => {
@@ -1078,6 +1132,13 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     return c.json(res);
   });
 
+  app.post('/api/v1/billing/sync-all', async (c) => {
+    requireRole(['admin', 'operator'])(c.get('user'));
+    const res = await billing.syncAllOrganizationsBilling();
+    await budget.flushDbWrites();
+    return c.json(res);
+  });
+
   app.post('/api/v1/billing/budgets', async (c) => {
     const user = requireRole(['admin', 'operator'])(c.get('user'));
     const body = await c.req.json<{
@@ -1538,10 +1599,11 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
         '/jobs': { get: { summary: 'Inspect persistent background jobs' } },
         '/system/capabilities': { get: { summary: 'Runtime feature capability matrix' } },
         '/system/diagnostics': { get: { summary: 'Self-monitoring runtime diagnostics' } },
+        '/system/logs': { get: { summary: 'Query structured system logs for troubleshooting' }, delete: { summary: 'Clear system logs (admin)' } },
       },
       'x-fly-upstreams': FLY_BASE_URLS,
     }),
   );
 
-  return { app, jobs, sync, billing, monitoring, notifications, imageUpdate, budget };
+  return { app, jobs, sync, billing, monitoring, notifications, imageUpdate, budget, systemLogs };
 }
