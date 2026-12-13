@@ -5,4 +5,5 @@ export * from './sync.js';
 export * from './billing.js';
 export * from './monitoring.js';
 export * from './jobs.js';
+export * from './registry.js';
 export * from './app.js';

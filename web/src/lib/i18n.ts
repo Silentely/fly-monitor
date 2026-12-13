@@ -200,6 +200,13 @@ const EN_DICT = {
   appsDeployModeHint: 'Image deploys & rollbacks perform lease-safe rolling updates via Machines API; Git ref deploys use Fly Launch Deployments API.',
   appsDeployConfirm: 'Trigger deployment for {app}?',
   appsDeploySubmitted: 'Deployment submitted to Fly.io Deployments API.',
+  appsPullLatestBtn: 'Pull Latest Image & Redeploy',
+  appsPullLatestChecking: 'Checking & Deploying...',
+  appsPullLatestDisabledHint: 'Requires a recorded container image and at least one machine.',
+  appsPullLatestConfirm: 'Check the registry for a newer digest of "{image}" and rolling-update "{app}" if changed?',
+  appsPullLatestAlreadyLatest: '"{app}" is already running the latest image digest ({digest}); no machines were rebuilt.',
+  appsPullLatestUpdated: 'Pulled latest image ({digest}) and updated {count} machine(s) for "{app}".',
+  appsPullLatestFailed: 'Pull latest image failed: {reason}',
 
   // Billing Page
   billingTitle: 'Billing, Credits & Budgets',
@@ -713,6 +720,13 @@ const ZH_DICT: Record<TranslationKey, string> = {
   appsDeployModeHint: '镜像部署与回滚通过 Machines API 带租约滚动更新；Git 分支/提交部署通过 Fly Launch Deployments API 触发。',
   appsDeployConfirm: '确认为 {app} 触发部署吗？',
   appsDeploySubmitted: '部署请求已提交至 Fly.io Deployments API。',
+  appsPullLatestBtn: '拉取最新镜像并重新部署',
+  appsPullLatestChecking: '正在检查并部署...',
+  appsPullLatestDisabledHint: '需要应用已记录容器镜像且至少有 1 台机器。',
+  appsPullLatestConfirm: '确认检查镜像 "{image}" 的最新 digest，并在有更新时滚动部署 "{app}" 吗？',
+  appsPullLatestAlreadyLatest: '"{app}" 已运行最新镜像（{digest}），无需重建机器。',
+  appsPullLatestUpdated: '已拉取最新镜像（{digest}）并为 "{app}" 滚动更新 {count} 台机器。',
+  appsPullLatestFailed: '拉取最新镜像失败：{reason}',
 
   // Billing Page
   billingTitle: '账单、额度与预算',

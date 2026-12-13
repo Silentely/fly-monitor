@@ -15,6 +15,7 @@ import {
   ShieldCheck,
   Globe,
   RotateCcw,
+  RefreshCw,
 } from 'lucide-react';
 import { apiRequest, formatRelativeTime } from '../lib/api';
 import { t, translateAutoStop, translateStatus, type Locale } from '../lib/i18n';
@@ -106,6 +107,7 @@ export function AppsPage({ locale }: { locale: Locale }) {
   } | null>(null);
   const [deployImage, setDeployImage] = useState('');
   const [deployRef, setDeployRef] = useState('');
+  const [pullingLatest, setPullingLatest] = useState(false);
   const [showCreate, setShowCreate] = useState(false);
   const [newAppAccountId, setNewAppAccountId] = useState('');
   const [newAppOrgSlug, setNewAppOrgSlug] = useState('');
@@ -364,6 +366,63 @@ export function AppsPage({ locale }: { locale: Locale }) {
     }
   };
 
+  const triggerPullLatest = async () => {
+    if (!detail || pullingLatest) return;
+    const currentImage = detail.app.current_image?.trim();
+    if (!currentImage || detail.machines.length === 0) return;
+    if (
+      !window.confirm(
+        t(locale, 'appsPullLatestConfirm', { app: detail.app.app_name, image: currentImage }),
+      )
+    ) {
+      return;
+    }
+    setMsg(null);
+    setPullingLatest(true);
+    try {
+      const res = await apiRequest<{
+        updated: boolean;
+        reason?: string;
+        digest?: string;
+        updatedMachines?: string[];
+      }>(`/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/deployments`, {
+        method: 'POST',
+        body: {
+          accountId: detail.app.account_id,
+          deployType: 'pull_latest',
+        },
+      });
+      const shortDigest = res.digest ? res.digest.slice(0, 19) : '—';
+      if (!res.updated) {
+        setMsg({
+          type: 'info',
+          text: t(locale, 'appsPullLatestAlreadyLatest', {
+            app: detail.app.app_name,
+            digest: shortDigest,
+          }),
+        });
+      } else {
+        setMsg({
+          type: 'info',
+          text: t(locale, 'appsPullLatestUpdated', {
+            app: detail.app.app_name,
+            digest: shortDigest,
+            count: res.updatedMachines?.length ?? 0,
+          }),
+        });
+        await openApp(detail.app.app_name, true);
+        if (subTab === 'deploy') {
+          await loadDeployments();
+        }
+      }
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      setMsg({ type: 'err', text: t(locale, 'appsPullLatestFailed', { reason }) });
+    } finally {
+      setPullingLatest(false);
+    }
+  };
+
   const triggerRollback = async (targetImage: string) => {
     if (!detail) return;
     if (!window.confirm(t(locale, 'appsDeployRollbackConfirm', { app: detail.app.app_name, image: targetImage }))) return;
@@ -536,7 +595,19 @@ export function AppsPage({ locale }: { locale: Locale }) {
                 {detail.app.org_slug} · {detail.app.current_image || t(locale, 'appsNoImage')}
               </div>
             </div>
-            <div style={{ display: 'flex', gap: 6 }}>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <button
+                className="btn btn-sm btn-primary"
+                onClick={triggerPullLatest}
+                disabled={pullingLatest || !detail.app.current_image || detail.machines.length === 0}
+                title={
+                  !detail.app.current_image || detail.machines.length === 0
+                    ? t(locale, 'appsPullLatestDisabledHint')
+                    : t(locale, 'appsPullLatestBtn')
+                }
+              >
+                <RefreshCw size={12} /> {pullingLatest ? t(locale, 'appsPullLatestChecking') : t(locale, 'appsPullLatestBtn')}
+              </button>
               {detail.app.officialConsoleUrl && (
                 <a className="btn btn-sm" href={detail.app.officialConsoleUrl} target="_blank" rel="noreferrer">
                   {t(locale, 'appsFlyDashboard')} <ExternalLink size={12} />
@@ -775,6 +846,19 @@ export function AppsPage({ locale }: { locale: Locale }) {
                 </div>
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                   <button className="btn btn-primary" type="submit">{t(locale, 'appsDeployTriggerBtn')}</button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={triggerPullLatest}
+                    disabled={pullingLatest || !detail.app.current_image || detail.machines.length === 0}
+                    title={
+                      !detail.app.current_image || detail.machines.length === 0
+                        ? t(locale, 'appsPullLatestDisabledHint')
+                        : t(locale, 'appsPullLatestBtn')
+                    }
+                  >
+                    <RefreshCw size={13} /> {pullingLatest ? t(locale, 'appsPullLatestChecking') : t(locale, 'appsPullLatestBtn')}
+                  </button>
                   {previousRollbackImage && (
                     <button type="button" className="btn" onClick={() => triggerRollback(previousRollbackImage)}>
                       <RotateCcw size={13} /> {t(locale, 'appsDeployRollbackBtn')} ({previousRollbackImage})

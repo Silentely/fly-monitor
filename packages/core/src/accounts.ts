@@ -224,12 +224,17 @@ export class AccountService {
     };
   }
 
-  async createFlyClient(accountId: string): Promise<{ client: FlyApiClient; account: AccountRow }> {
+  async getAccountAuthContext(accountId: string): Promise<{ token: string; proxy: ProxyConfig | null; account: AccountRow }> {
     const account = await this.runtime.db.queryOne<AccountRow>('SELECT * FROM accounts WHERE id = ?', [accountId]);
     if (!account) throw new AppError('NOT_FOUND', 'Account not found', 404);
 
     const token = await decryptSecret(account.token_enc, this.runtime.masterEncryptionKey);
     const proxy = await this.getProxyConfig(account.proxy_id);
+    return { token, proxy, account };
+  }
+
+  async createFlyClient(accountId: string): Promise<{ client: FlyApiClient; account: AccountRow }> {
+    const { token, proxy, account } = await this.getAccountAuthContext(accountId);
 
     const client = new FlyApiClient({
       token,
