@@ -80,7 +80,7 @@ function getMachineBadgeClass(m: MachineRow): string {
 }
 
 export function AppsPage({ locale }: { locale: Locale }) {
-  const [apps, setApps] = useState<AppRow[]>(() => getCachedResponse<{ items: AppRow[] }>('/api/v1/apps?pageSize=100')?.items ?? []);
+  const [apps, setApps] = useState<AppRow[]>(() => getCachedResponse<{ items: AppRow[] }>('/api/v1/apps?q=')?.items ?? []);
   const [accounts, setAccounts] = useState<AccountOpt[]>(() => getCachedResponse<{ items: AccountOpt[] }>('/api/v1/accounts')?.items ?? []);
   const [search, setSearch] = useState('');
   const [selectedApp, setSelectedApp] = useState<string | null>(null);

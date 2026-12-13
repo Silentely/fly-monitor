@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Activity, RefreshCw } from 'lucide-react';
-import { apiRequest, formatBytes } from '../lib/api';
+import { apiRequest, formatBytes, getCachedResponse } from '../lib/api';
 import { t, translateKnownBackendText, type Locale } from '../lib/i18n';
 import { MiniChart } from '../components/MiniChart';
 
@@ -14,14 +14,24 @@ function isAbortError(err: unknown): boolean {
   return (err instanceof DOMException || err instanceof Error) && err.name === 'AbortError';
 }
 
+type TrafficSummary = {
+  totalRxBytes: number;
+  totalTxBytes: number;
+  disclaimer: string;
+  apps: Array<{ app_name: string; org_slug: string; rx_bytes: number; tx_bytes: number }>;
+};
+
 export function MonitoringPage({ locale }: { locale: Locale }) {
-  const [apps, setApps] = useState<AppOpt[]>([]);
-  const [selected, setSelected] = useState('');
+  const cachedApps = getCachedResponse<{ items: AppOpt[] }>('/api/v1/apps')?.items ?? [];
+  const [apps, setApps] = useState<AppOpt[]>(() => cachedApps);
+  const [selected, setSelected] = useState(() => cachedApps[0]?.app_name ?? '');
   const [metric, setMetric] = useState<'cpu' | 'memory' | 'net_rx' | 'net_tx' | 'http_requests'>('cpu');
   const [windowRange, setWindowRange] = useState<'1h' | '24h' | '7d' | '30d'>('1h');
   const [series, setSeries] = useState<Array<{ labels: Record<string, string>; points: Array<{ t: number; v: number }> }>>([]);
   const [note, setNote] = useState<string | null>(null);
-  const [traffic, setTraffic] = useState<{ totalRxBytes: number; totalTxBytes: number; disclaimer: string; apps: Array<{ app_name: string; org_slug: string; rx_bytes: number; tx_bytes: number }> } | null>(null);
+  const [traffic, setTraffic] = useState<TrafficSummary | null>(() =>
+    getCachedResponse<TrafficSummary>('/api/v1/monitoring/traffic?days=30'),
+  );
   const [querying, setQuerying] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const queryAbortRef = useRef<AbortController | null>(null);
@@ -31,12 +41,12 @@ export function MonitoringPage({ locale }: { locale: Locale }) {
     void apiRequest<{ items: AppOpt[] }>('/api/v1/apps', { signal: controller.signal })
       .then((r) => {
         setApps(r.items);
-        if (r.items[0]) setSelected(r.items[0].app_name);
+        if (r.items[0]) setSelected((prev) => prev || r.items[0]!.app_name);
       })
       .catch((err) => {
         if (!isAbortError(err)) setError(err instanceof Error ? err.message : String(err));
       });
-    void apiRequest<typeof traffic>('/api/v1/monitoring/traffic?days=30', { signal: controller.signal })
+    void apiRequest<TrafficSummary>('/api/v1/monitoring/traffic?days=30', { signal: controller.signal })
       .then(setTraffic)
       .catch((err) => {
         if (!isAbortError(err)) setError(err instanceof Error ? err.message : String(err));

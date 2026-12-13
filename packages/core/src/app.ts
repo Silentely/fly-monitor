@@ -438,8 +438,11 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
   // ==================== OVERVIEW DASHBOARD ====================
 
   app.get('/api/v1/overview', async (c) => {
-    const cached = await runtime.cache.get<Record<string, unknown>>('overview:summary');
-    if (cached) return c.json({ ...cached, cached: true });
+    const forceRefresh = c.req.query('refresh') === '1' || c.req.query('refresh') === 'true';
+    if (!forceRefresh) {
+      const cached = await runtime.cache.get<Record<string, unknown>>('overview:summary');
+      if (cached) return c.json({ ...cached, cached: true });
+    }
 
     const since24h = new Date(Date.now() - 86_400_000).toISOString();
     // Consolidate 10 separate D1 queries into 3 parallel queries (KPI summary + billing totals + recent alerts)
@@ -574,6 +577,7 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
   app.post('/api/v1/accounts/:id/verify', async (c) => {
     const id = c.req.param('id');
     const res = await accounts.verifyAccount(id);
+    await runtime.cache.delete('overview:summary');
     return c.json(res);
   });
 
@@ -797,6 +801,33 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
         await runtime.db.execute(
           'UPDATE machines_snapshot SET state = ?, last_synced_at = ?, updated_at = ? WHERE app_name = ? AND machine_id = ?',
           [nextState, now, now, appName, machineId],
+        );
+        const machineStates = await runtime.db.query<{ state: string }>(
+          'SELECT state FROM machines_snapshot WHERE app_name = ?',
+          [appName],
+        );
+        const totalMachines = machineStates.length;
+        const runningCount = machineStates.filter((m) => m.state === 'started').length;
+        const failedCount = machineStates.filter((m) => m.state === 'failed').length;
+        const deployingCount = machineStates.filter((m) =>
+          ['starting', 'replacing', 'created'].includes(String(m.state ?? '')),
+        ).length;
+        const suspendedCount = machineStates.filter((m) => m.state === 'suspended').length;
+        const appStatus =
+          runningCount > 0
+            ? 'running'
+            : failedCount > 0
+              ? 'unhealthy'
+              : deployingCount > 0
+                ? 'deploying'
+                : totalMachines > 0 && suspendedCount === totalMachines
+                  ? 'suspended'
+                  : totalMachines > 0
+                    ? 'stopped'
+                    : 'deployed';
+        await runtime.db.execute(
+          'UPDATE apps_snapshot SET machine_count = ?, running_machine_count = ?, status = ?, updated_at = ? WHERE app_name = ?',
+          [totalMachines, runningCount, appStatus, now, appName],
         );
         await runtime.cache.delete('overview:summary');
       }
@@ -1402,6 +1433,7 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     const scheduled = await jobs.scheduleDueJobs();
     const batchLimit = runtime.capabilities.runtime === 'cloudflare' ? 3 : 5;
     const res = await jobs.processBatch(batchLimit);
+    await runtime.cache.delete('overview:summary');
     return c.json({ pruned, enqueued: scheduled.total, scheduled, ...res });
   });
 

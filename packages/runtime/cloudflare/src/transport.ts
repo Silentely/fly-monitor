@@ -18,6 +18,7 @@ const TRUSTED_FIRST_PARTY_HOSTS = new Set([
   'api.fly.io',
   'fly.io',
   'api.sprites.dev',
+  'api.telegram.org',
 ]);
 
 export type CloudflareDnsResolver = (hostname: string, signal?: AbortSignal) => Promise<string[]>;

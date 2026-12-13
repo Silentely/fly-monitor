@@ -569,4 +569,153 @@ describe('App sync reconciliation, multi-account billing visibility, and system 
       await db.close();
     }
   });
+
+  it('refreshes overview on ?refresh=1, updates app status after machine action, and cleans up deleted account jobs/orgs', async () => {
+    const db = new NodeSqliteProvider(':memory:');
+    try {
+      await runMigrations(db);
+      let remoteMachineState = 'started';
+      const transport: AccountTransport = {
+        supportedProtocols: ['direct'],
+        async request(req) {
+          const url = new URL(req.url);
+          if (req.method === 'GET' && url.pathname === '/v1/apps') {
+            return {
+              status: 200,
+              statusText: 'OK',
+              headers: {},
+              bodyText: JSON.stringify({ apps: [{ id: 'app_ops', name: 'ops-app', machine_count: 1, network: 'default' }] }),
+              latencyMs: 1,
+            };
+          }
+          if (req.method === 'GET' && url.pathname.endsWith('/apps/ops-app/machines')) {
+            return {
+              status: 200,
+              statusText: 'OK',
+              headers: {},
+              bodyText: JSON.stringify([{ id: 'm_1', name: 'm_1', state: remoteMachineState, region: 'iad', config: { image: 'nginx:1' } }]),
+              latencyMs: 1,
+            };
+          }
+          if (req.method === 'GET' && url.pathname.endsWith('/apps/ops-app/volumes')) {
+            return { status: 200, statusText: 'OK', headers: {}, bodyText: '[]', latencyMs: 1 };
+          }
+          if (req.method === 'POST' && url.pathname.endsWith('/stop')) {
+            remoteMachineState = 'stopped';
+            return { status: 200, statusText: 'OK', headers: {}, bodyText: '{"ok":true}', latencyMs: 1 };
+          }
+          if (req.method === 'GET' && url.pathname.endsWith('/machines/m_1')) {
+            return {
+              status: 200,
+              statusText: 'OK',
+              headers: {},
+              bodyText: JSON.stringify({ id: 'm_1', state: remoteMachineState }),
+              latencyMs: 1,
+            };
+          }
+          return { status: 200, statusText: 'OK', headers: {}, bodyText: '{}', latencyMs: 1 };
+        },
+        async testProxy() {
+          return { ok: true, latencyMs: 1 };
+        },
+      };
+
+      const runtime = createTestRuntime(db, transport);
+      const { app, jobs } = createCoreApp(runtime);
+      const cookie = await setupAdminAndCookie(app);
+
+      const acc = (await (
+        await app.request('/api/v1/accounts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: cookie },
+          body: JSON.stringify({ name: 'Ops Acc', token: 'fo1_tok', orgSlug: 'ops-org' }),
+        })
+      ).json()) as { id: string };
+
+      const orgRow = await db.queryOne<{ id: string }>('SELECT id FROM organizations WHERE fly_org_slug = ?', ['ops-org']);
+      await db.execute(
+        `INSERT INTO apps_snapshot (id, account_id, organization_id, org_slug, app_name, status, machine_count, running_machine_count)
+         VALUES ('app_ops', ?, ?, 'ops-org', 'ops-app', 'running', 1, 1)`,
+        [acc.id, orgRow!.id],
+      );
+      await db.execute(
+        `INSERT INTO machines_snapshot (id, app_snapshot_id, account_id, app_name, machine_id, state)
+         VALUES ('mch_ops', 'app_ops', ?, 'ops-app', 'm_1', 'started')`,
+        [acc.id],
+      );
+
+      // Prime overview cache
+      const ov1 = (await (await app.request('/api/v1/overview', { headers: { Cookie: cookie } })).json()) as {
+        cached: boolean;
+        jobs: { pending: number };
+        apps: { running: number };
+      };
+      expect(ov1.cached).toBe(false);
+      expect(ov1.apps.running).toBe(1);
+
+      // Enqueue a job directly and verify cached vs ?refresh=1
+      await jobs.enqueue({
+        jobType: 'account_sync',
+        scopeKey: `account:${acc.id}`,
+        payload: { accountId: acc.id },
+      });
+      const ovCached = (await (await app.request('/api/v1/overview', { headers: { Cookie: cookie } })).json()) as {
+        cached: boolean;
+        jobs: { pending: number };
+      };
+      expect(ovCached.cached).toBe(true);
+      expect(ovCached.jobs.pending).toBe(0);
+
+      const ovForce = (await (await app.request('/api/v1/overview?refresh=1', { headers: { Cookie: cookie } })).json()) as {
+        cached: boolean;
+        jobs: { pending: number };
+      };
+      expect(ovForce.cached).toBe(false);
+      expect(ovForce.jobs.pending).toBe(1);
+
+      // POST /api/v1/jobs/run must invalidate overview:summary cache
+      await app.request('/api/v1/jobs/run', { method: 'POST', headers: { Cookie: cookie } });
+      expect(await runtime.cache.get('overview:summary')).toBeNull();
+
+      // Stopping the machine must immediately update apps_snapshot.running_machine_count and status
+      const stopRes = await app.request('/api/v1/apps/ops-app/machines/m_1/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify({ accountId: acc.id, action: 'stop' }),
+      });
+      expect(stopRes.status).toBe(200);
+      const updatedApp = await db.queryOne<{ status: string; running_machine_count: number; machine_count: number }>(
+        'SELECT status, running_machine_count, machine_count FROM apps_snapshot WHERE app_name = ?',
+        ['ops-app'],
+      );
+      expect(updatedApp).toEqual({ status: 'stopped', running_machine_count: 0, machine_count: 1 });
+
+      // Enqueue pending jobs for account and org, then delete account and confirm cleanup
+      await jobs.enqueue({
+        jobType: 'account_sync',
+        scopeKey: `account:${acc.id}`,
+        payload: { accountId: acc.id },
+      });
+      await jobs.enqueue({
+        jobType: 'billing_sync',
+        scopeKey: 'billing:ops-org',
+        payload: { accountId: acc.id, orgSlug: 'ops-org' },
+      });
+
+      const delAcc = await app.request(`/api/v1/accounts/${acc.id}`, {
+        method: 'DELETE',
+        headers: { Cookie: cookie },
+      });
+      expect(delAcc.status).toBe(200);
+
+      expect(
+        await db.query("SELECT id FROM jobs WHERE scope_key IN (?, 'billing:ops-org') AND status IN ('pending', 'retry_scheduled')", [
+          `account:${acc.id}`,
+        ]),
+      ).toHaveLength(0);
+      expect(await db.query('SELECT id FROM organizations WHERE fly_org_slug = ?', ['ops-org'])).toHaveLength(0);
+    } finally {
+      await db.close();
+    }
+  });
 });

@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Play, Plus, Bell, Trash2, RefreshCw, Power, Send } from 'lucide-react';
-import { apiRequest, formatRelativeTime } from '../lib/api';
+import { apiRequest, formatRelativeTime, getCachedResponse } from '../lib/api';
 import { t, translateChannelType, translateRuleType, translateStatus, type Locale } from '../lib/i18n';
 
 interface ImageCheckItemSummary {
@@ -73,11 +73,12 @@ function outcomeLabel(locale: Locale, status: string): { text: string; badge: st
 }
 
 export function OperationsPage({ locale }: { locale: Locale }) {
-  const [jobs, setJobs] = useState<Array<Record<string, unknown>>>([]);
-  const [rules, setRules] = useState<Array<Record<string, unknown>>>([]);
-  const [channels, setChannels] = useState<Array<Record<string, unknown>>>([]);
-  const [apps, setApps] = useState<Array<{ app_name: string; current_image?: string | null }>>([]);
+  const [jobs, setJobs] = useState<Array<Record<string, unknown>>>(() => getCachedResponse<{ items: Array<Record<string, unknown>> }>('/api/v1/jobs')?.items ?? []);
+  const [rules, setRules] = useState<Array<Record<string, unknown>>>(() => getCachedResponse<{ items: Array<Record<string, unknown>> }>('/api/v1/automation/rules')?.items ?? []);
+  const [channels, setChannels] = useState<Array<Record<string, unknown>>>(() => getCachedResponse<{ items: Array<Record<string, unknown>> }>('/api/v1/notifications/channels')?.items ?? []);
+  const [apps, setApps] = useState<Array<{ app_name: string; current_image?: string | null }>>(() => getCachedResponse<{ items: Array<{ app_name: string; current_image?: string | null }> }>('/api/v1/apps')?.items ?? []);
   const [tab, setTab] = useState<'jobs' | 'rules' | 'notifications'>('rules');
+  const [runningBatch, setRunningBatch] = useState(false);
 
   // Rule creation form state
   const [ruleName, setRuleName] = useState('');
@@ -150,13 +151,17 @@ export function OperationsPage({ locale }: { locale: Locale }) {
   }, [rules]);
 
   const runBatch = async () => {
+    if (runningBatch) return;
     setMsg(null);
+    setRunningBatch(true);
     try {
       const res = await apiRequest<Record<string, unknown>>('/api/v1/jobs/run', { method: 'POST' });
       setMsg({ type: 'info', text: t(locale, 'opsJobBatchResult', { detail: JSON.stringify(res) }) });
       await load();
     } catch (err) {
       setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setRunningBatch(false);
     }
   };
 
@@ -366,7 +371,7 @@ export function OperationsPage({ locale }: { locale: Locale }) {
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
           <button className="btn" onClick={() => void testNotify()}><Bell size={14} /> {t(locale, 'opsTestNotifyBtn')}</button>
-          <button className="btn btn-primary" onClick={runBatch}><Play size={14} /> {t(locale, 'opsRunBatchBtn')}</button>
+          <button className="btn btn-primary" onClick={runBatch} disabled={runningBatch}><Play size={14} /> {t(locale, 'opsRunBatchBtn')}</button>
         </div>
       </div>
 

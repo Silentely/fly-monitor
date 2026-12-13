@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Wifi, Trash2 } from 'lucide-react';
-import { apiRequest } from '../lib/api';
+import { apiRequest, getCachedResponse } from '../lib/api';
 import { t, translateStatus, type Locale } from '../lib/i18n';
 
 export function ProxiesPage({ locale, runtime }: { locale: Locale; runtime: string }) {
-  const [items, setItems] = useState<Array<Record<string, unknown>>>([]);
+  const [items, setItems] = useState<Array<Record<string, unknown>>>(
+    () => getCachedResponse<{ items: Array<Record<string, unknown>> }>('/api/v1/proxies')?.items ?? [],
+  );
   const [name, setName] = useState('');
   const [protocol, setProtocol] = useState<'direct' | 'http' | 'https' | 'socks5'>('direct');
   const [host, setHost] = useState('');

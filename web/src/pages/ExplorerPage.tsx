@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Send } from 'lucide-react';
-import { apiRequest } from '../lib/api';
+import { apiRequest, getCachedResponse } from '../lib/api';
 import { t, translateStatus, type Locale } from '../lib/i18n';
 
 interface CatalogItem {
@@ -20,10 +20,13 @@ function isAbortError(err: unknown): boolean {
 }
 
 export function ExplorerPage({ locale }: { locale: Locale }) {
-  const [catalog, setCatalog] = useState<CatalogItem[]>([]);
-  const [accounts, setAccounts] = useState<Array<{ id: string; name: string }>>([]);
+  const cachedAccounts = getCachedResponse<{ items: Array<{ id: string; name: string }> }>('/api/v1/accounts')?.items ?? [];
+  const [catalog, setCatalog] = useState<CatalogItem[]>(
+    () => getCachedResponse<{ items: CatalogItem[] }>('/api/v1/explorer/catalog')?.items ?? [],
+  );
+  const [accounts, setAccounts] = useState<Array<{ id: string; name: string }>>(() => cachedAccounts);
   const [selectedId, setSelectedId] = useState('tokens-current');
-  const [accountId, setAccountId] = useState('');
+  const [accountId, setAccountId] = useState(() => cachedAccounts[0]?.id ?? '');
   const [paramsJson, setParamsJson] = useState('{}');
   const [queryJson, setQueryJson] = useState('{}');
   const [bodyJson, setBodyJson] = useState('');
@@ -41,7 +44,7 @@ export function ExplorerPage({ locale }: { locale: Locale }) {
       .then(([cat, acc]) => {
         setCatalog(cat.items);
         setAccounts(acc.items);
-        if (acc.items[0]) setAccountId(acc.items[0].id);
+        if (acc.items[0]) setAccountId((prev) => prev || acc.items[0]!.id);
       })
       .catch((err) => {
         if (!isAbortError(err)) setError(err instanceof Error ? err.message : String(err));

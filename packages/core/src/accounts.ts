@@ -260,8 +260,41 @@ export class AccountService {
 
   async deleteAccount(id: string): Promise<void> {
     // Only deletes local management record — never touches remote Fly.io resources!
+    const orgRows = await this.runtime.db.query<{ fly_org_slug: string }>(
+      `SELECT o.fly_org_slug
+       FROM account_organizations ao
+       JOIN organizations o ON o.id = ao.organization_id
+       WHERE ao.account_id = ?`,
+      [id],
+    );
     const res = await this.runtime.db.execute('DELETE FROM accounts WHERE id = ?', [id]);
     if (res.changes === 0) throw new AppError('NOT_FOUND', 'Account not found', 404);
+
+    await this.runtime.db.execute(
+      `DELETE FROM jobs WHERE scope_key = ? AND status IN ('pending', 'retry_scheduled')`,
+      [`account:${id}`],
+    );
+    await this.runtime.db.execute(
+      `DELETE FROM organizations
+       WHERE NOT EXISTS (SELECT 1 FROM account_organizations ao WHERE ao.organization_id = organizations.id)
+         AND NOT EXISTS (SELECT 1 FROM billing_snapshots bs WHERE bs.organization_id = organizations.id)`,
+    );
+    for (const org of orgRows) {
+      const stillLinked = await this.runtime.db.queryOne<{ id: string }>(
+        `SELECT ao.account_id AS id
+         FROM account_organizations ao
+         JOIN organizations o ON o.id = ao.organization_id
+         WHERE o.fly_org_slug = ?
+         LIMIT 1`,
+        [org.fly_org_slug],
+      );
+      if (!stillLinked) {
+        await this.runtime.db.execute(
+          `DELETE FROM jobs WHERE scope_key IN (?, ?) AND status IN ('pending', 'retry_scheduled')`,
+          [`billing:${org.fly_org_slug}`, `metrics:${org.fly_org_slug}`],
+        );
+      }
+    }
   }
 
   async getProxyConfig(proxyId: string | null | undefined): Promise<ProxyConfig | null> {

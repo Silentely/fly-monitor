@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { RefreshCw, Play, AlertTriangle, CheckCircle2, Server, CreditCard, Layers, Cpu } from 'lucide-react';
-import { apiRequest, formatRelativeTime, formatUsd, getCachedResponse } from '../lib/api';
+import { apiRequest, formatRelativeTime, formatUsd, getCachedResponse, setCachedResponse } from '../lib/api';
 import { t, type Locale } from '../lib/i18n';
 
 interface OverviewData {
@@ -22,11 +22,17 @@ export function OverviewPage({ locale, onNavigate }: { locale: Locale; onNavigat
   const [error, setError] = useState<string | null>(null);
   const [runningJobs, setRunningJobs] = useState(false);
 
-  const load = async () => {
+  const load = async (forceRefresh = false) => {
     setLoading(true);
     setError(null);
     try {
-      setData(await apiRequest<OverviewData>('/api/v1/overview'));
+      const res = forceRefresh
+        ? await apiRequest<OverviewData>('/api/v1/overview?refresh=1', { skipCache: true })
+        : await apiRequest<OverviewData>('/api/v1/overview');
+      if (forceRefresh) {
+        setCachedResponse('/api/v1/overview', res);
+      }
+      setData(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -35,7 +41,7 @@ export function OverviewPage({ locale, onNavigate }: { locale: Locale; onNavigat
   };
 
   useEffect(() => {
-    void load();
+    void load(false);
   }, []);
 
   const triggerSyncBatch = async () => {
@@ -43,7 +49,7 @@ export function OverviewPage({ locale, onNavigate }: { locale: Locale; onNavigat
     setError(null);
     try {
       await apiRequest('/api/v1/jobs/run', { method: 'POST' });
-      await load();
+      await load(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -61,7 +67,7 @@ export function OverviewPage({ locale, onNavigate }: { locale: Locale; onNavigat
           </p>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
-          <button className="btn" onClick={load} disabled={loading}>
+          <button className="btn" onClick={() => void load(true)} disabled={loading}>
             <RefreshCw size={14} /> {t(locale, 'refresh')}
           </button>
           <button className="btn btn-primary" onClick={triggerSyncBatch} disabled={runningJobs}>

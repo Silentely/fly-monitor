@@ -690,7 +690,8 @@ export class ImageUpdateService {
       rule.appNames.length > 0;
     const effectiveMode: ImageCheckMode = canAutoUpdate ? 'auto_update' : 'notify_only';
 
-    const maxApps = Math.max(1, Math.min(this.runtime.budget.maxRecordsPerBatch, 50));
+    const runtimeMaxApps = this.runtime.capabilities.runtime === 'cloudflare' ? 6 : 50;
+    const maxApps = Math.max(1, Math.min(this.runtime.budget.maxRecordsPerBatch, runtimeMaxApps));
     const allowedAppsSet = rule.scopeType === 'app' ? new Set(rule.appNames) : null;
     const scope = allowedAppsSet ? JSON.stringify([...allowedAppsSet].sort()) : null;
     const previous = safeJsonParse<{ scanScope?: string | null; nextAppId?: string } | null>(row.last_result, null);
