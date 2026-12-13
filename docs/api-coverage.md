@@ -1,41 +1,73 @@
-# Fly.io API Coverage Matrix
+# Fly.io API Coverage & Live Verification Matrix
 
-Verification Date: **2026-12-13**
-Primary Sources Verified:
-- Machines API OpenAPI Spec: `https://docs.fly.io/api/machines/openapi.json` (73 paths verified)
-- Deployments API OpenAPI Spec: `https://fly.io/openapi/deployments.json` (16 paths verified)
-- Billing REST API: `superfly/flyctl` (`internal/uiex/billing.go`, `internal/uiex/client.go`, base URL `https://fly.io`)
-- Logs HTTP Polling API: `superfly/fly-go` (`resource_logs.go`, `https://api.fly.io/api/v1/apps/{app}/logs`)
-- Prometheus Metrics API: `https://docs.fly.io/monitoring/` (`https://api.fly.io/prometheus/{org}/api/v1/...`)
-- Free Plan Policy: `https://docs.fly.io/about/free-plan.md`
+- **Verification Date**: `2026-12-13`
+- **Verification Scope**:
+  - **Read-only live probes** executed via `@fly-monitor/provider-fly` (`FlyApiClient`) against a real authenticated Fly.io account (`flyctl v0.5.33`, `fm2_` FlyV1 token, zero remote mutations).
+  - **OpenAPI & CLI source cross-check**:
+    - Machines API OpenAPI Spec: `https://docs.fly.io/api/machines/openapi.json` (73 paths)
+    - Deployments API OpenAPI Spec: `https://fly.io/openapi/deployments.json` (16 paths)
+    - Billing REST API: `superfly/flyctl` (`internal/uiex/billing.go`, base URL `https://fly.io`)
+    - Logs HTTP Polling API: `superfly/fly-go` (`resource_logs.go`, `https://api.fly.io/api/v1/apps/{app}/logs`)
+    - Prometheus Metrics API: `https://docs.fly.io/monitoring/` (`https://api.fly.io/prometheus/{org}/api/v1/...`)
+
+---
+
+## Live Verification Findings (Integrated into Code)
+
+The following real-world upstream behaviors were discovered during live verification and have been fixed/adapted in `@fly-monitor/provider-fly` and `@fly-monitor/core`:
+
+1. **Personal Org `rawSlug` vs `"personal"` Alias**:
+   - GraphQL returns `slug: "personal"` alongside `rawSlug: "<actual-slug>"`, while `/v1/tokens/current` returns `org_slug: "<actual-slug>"`.
+   - `https://fly.io/api/v1/organizations/personal/billing` returns **`404 Not Found`**, whereas using `rawSlug` returns **`200 OK`** with full plan, credits, and period totals.
+   - **Resolution**: `AccountService.verifyAccount` now queries GraphQL `rawSlug` and prefers `rawSlug || slug`, preventing duplicate org records and ensuring Billing, Machines, Postgres, and Prometheus all work uniformly.
+2. **Managed Postgres Requires `org_slug` Query & Wraps Response**:
+   - `GET https://api.machines.dev/v1/postgres` without `?org_slug=` returns **`400 org_slug is required`**.
+   - With `?org_slug=<slug>`, it returns `200 OK` with `{ "data": [...] }`.
+   - **Resolution**: `listPostgresClusters(orgSlug)` now passes `query: { org_slug: orgSlug }` and unwraps `res.data.data ?? []`.
+3. **Billing Usage Async Aggregation (`202 Accepted`)**:
+   - `GET /api/v1/organizations/{raw_slug}/billing/usage?by=service` may return `202 Accepted` with `{"status":"pending","days_ready":N,"days_total":M}` while Fly.io computes breakdowns.
+   - **Resolution**: `BillingService.syncOrganizationBilling` handles `202 pending` cleanly without failing the billing sync.
+4. **Spend Alert Envelope & Token Inspection Fields**:
+   - `GET /api/v1/organizations/{raw_slug}/billing/spend_alert` returns `{ "organization": "...", "spend_alert": null | {...} }`.
+   - `GET /v1/tokens/current` returns `{ "tokens": [{ "organization", "org_slug", "token_id", "user" }] }` for user `fm2_` tokens.
+5. **Prometheus Queries Verified Live**:
+   - All 5 built-in PromQL queries (`cpu`, `memory`, `net_rx`, `net_tx`, `http_requests`) returned live vector/matrix data for running Fly Machines.
+6. **Sprites API Auth Separation**:
+   - `GET https://api.sprites.dev/v1/sprites` returns `401 authentication failed` with a standard Fly `fm2_` token; it requires a dedicated Sprites API token.
+
+---
 
 ## Coverage Matrix
 
-| Capability | Method | Endpoint | Auth | Stability | Cloudflare | Docker | Verification | Status |
-|---|---|---|---|---|---|---|---|---|
-| Token Inspection | GET | `https://api.machines.dev/v1/tokens/current` | Bearer/FlyV1 | Official Stable | Supported | Supported | Schema Verified + Contract Tested | Full (Client + Service + UI) |
-| Platform Regions | GET | `https://api.machines.dev/v1/platform/regions` | Bearer/FlyV1 | Official Stable | Supported | Supported | Schema Verified | Client + Explorer |
-| Org Discovery | POST | `https://api.fly.io/graphql` | Bearer/FlyV1 | Official GraphQL | Supported | Supported | Docs Verified + Contract Tested | Full (Client + Service + UI) |
-| Apps List / Get / Create / Delete | GET/POST/DELETE | `https://api.machines.dev/v1/apps[/{app}]` | Bearer/FlyV1 | Official Stable | Supported | Supported | Schema Verified + Contract Tested | Full (Client + Service + UI) |
-| Machines CRUD & Lifecycle | GET/POST/DELETE | `https://api.machines.dev/v1/apps/{app}/machines[/{id}/{action}]` | Bearer/FlyV1 | Official Stable | Supported | Supported | Schema Verified + Contract Tested | Full (Client + Service + UI) |
-| Machine Lease / Events / Exec | GET/POST/DELETE | `https://api.machines.dev/v1/apps/{app}/machines/{id}/lease\|events\|exec` | Bearer/FlyV1 | Official Stable | Supported | Supported | Schema Verified | Client + Service |
-| Volumes & Snapshots | GET/POST/PUT/DELETE | `https://api.machines.dev/v1/apps/{app}/volumes[/{id}/extend\|snapshots]` | Bearer/FlyV1 | Official Stable | Supported | Supported | Schema Verified | Full (Client + Service + UI) |
-| IP Assignments | GET/POST/DELETE | `https://api.machines.dev/v1/apps/{app}/ip_assignments[/{ip}]` | Bearer/FlyV1 | Official Stable | Supported | Supported | Schema Verified | Client + Service + UI |
-| TLS Certificates | GET/POST/DELETE | `https://api.machines.dev/v1/apps/{app}/certificates[/{host}]` | Bearer/FlyV1 | Official Stable | Supported | Supported | Schema Verified | Client + Service + UI |
-| Secrets Metadata / Set / Delete | GET/POST/DELETE | `https://api.machines.dev/v1/apps/{app}/secrets[/{name}]` | Bearer/FlyV1 | Official Stable | Supported | Supported | Schema Verified | Full (Metadata Only, No Plaintext) |
-| Deployments (Source & Image) | GET/POST | `https://api.fly.io/api/v1/apps/{app}/deployments[/{id}/logs\|diagnosis\|retry\|cancel]` | Bearer/FlyV1 | Official Stable | Supported | Supported | Schema Verified | Full (Client + Service + UI) |
-| Billing Summary & Credits | GET | `https://fly.io/api/v1/organizations/{org}/billing` | Bearer/FlyV1 | CLI Verified (`uiex`) | Supported | Supported | Source Verified (`flyctl`) + Contract Tested | Full (Client + Policy + UI) |
-| Billing Usage Breakdown | GET | `https://fly.io/api/v1/organizations/{org}/billing/usage` | Bearer/FlyV1 | CLI Verified (`uiex`) | Supported | Supported | Source Verified (`flyctl`) | Client + Service |
-| Spend Alerts | GET/PUT/DELETE | `https://fly.io/api/v1/organizations/{org}/billing/spend_alert` | Bearer/FlyV1 | CLI Verified (`uiex`) | Requires Permission | Requires Permission | Source Verified (`flyctl`) | Client + Explorer |
-| Application Logs (HTTP Poll) | GET | `https://api.fly.io/api/v1/apps/{app}/logs` | Bearer/FlyV1 | CLI Verified (`fly-go`) | Supported | Supported | Source Verified (`fly-go`) | Full (Client + Redacted UI) |
-| Prometheus MetricsQL | GET | `https://api.fly.io/prometheus/{org}/api/v1/query[_range]` | Bearer/FlyV1 | Official Stable | Supported | Supported | Docs Verified | Full (On-Demand + Chart UI) |
-| Managed Postgres | GET | `https://api.machines.dev/v1/postgres` | Bearer/FlyV1 | Official Stable | Supported | Supported | Schema Verified | Client + API + Explorer |
-| Sprites | GET | `https://api.sprites.dev/v1/sprites` | Bearer/FlyV1 | Experimental | Supported | Supported | Docs Verified | Client + API + Explorer |
-| NATS Real-time Log Stream | TCP/NATS | Internal WireGuard NATS | Org WireGuard | Internal/CLI | Unsupported | Requires Configuration | Docs Verified | Documented Limitation |
+| Capability | Method | Endpoint | Auth | Cloudflare | Docker | Verification Level | Implementation |
+|---|---|---|---|---|---|---|---|
+| Token Inspection | `GET` | `https://api.machines.dev/v1/tokens/current` | `FlyV1`/`Bearer` | Supported | Supported | **Live Verified** (200) | Client + Service + UI |
+| Platform Regions | `GET` | `https://api.machines.dev/v1/platform/regions` | `FlyV1`/`Bearer` | Supported | Supported | **Live Verified** (200) | Client + Explorer |
+| Org Discovery (`rawSlug`) | `POST` | `https://api.fly.io/graphql` | `FlyV1`/`Bearer` | Supported | Supported | **Live Verified** (200) | Client + Service + UI |
+| Apps List / Get | `GET` | `https://api.machines.dev/v1/apps[/{app}]` | `FlyV1`/`Bearer` | Supported | Supported | **Live Verified** (200) | Client + Service + UI |
+| Apps Create / Delete | `POST`/`DELETE` | `https://api.machines.dev/v1/apps[/{app}]` | `FlyV1`/`Bearer` | Supported | Supported | Schema + Contract Tested | Client + Explorer |
+| Machines List / Get / Events | `GET` | `https://api.machines.dev/v1/apps/{app}/machines[/{id}/events]` | `FlyV1`/`Bearer` | Supported | Supported | **Live Verified** (200) | Client + Service + UI |
+| Machines Lifecycle / Lease / Exec | `POST`/`DELETE` | `https://api.machines.dev/v1/apps/{app}/machines/{id}/...` | `FlyV1`/`Bearer` | Supported | Supported | Schema + Contract Tested | Client + Service + UI |
+| Volumes & Snapshots (Read) | `GET` | `https://api.machines.dev/v1/apps/{app}/volumes[/{id}/snapshots]` | `FlyV1`/`Bearer` | Supported | Supported | **Live Verified** (200) | Client + Service + UI |
+| Volumes Mutate / Extend | `POST`/`PUT`/`DELETE` | `https://api.machines.dev/v1/apps/{app}/volumes[/{id}/extend]` | `FlyV1`/`Bearer` | Supported | Supported | Schema Verified | Client + Service |
+| IP Assignments (Read) | `GET` | `https://api.machines.dev/v1/apps/{app}/ip_assignments` | `FlyV1`/`Bearer` | Supported | Supported | **Live Verified** (200) | Client + Service + UI |
+| TLS Certificates (Read) | `GET` | `https://api.machines.dev/v1/apps/{app}/certificates` | `FlyV1`/`Bearer` | Supported | Supported | **Live Verified** (200) | Client + Service + UI |
+| Secrets Metadata (Read) | `GET` | `https://api.machines.dev/v1/apps/{app}/secrets` | `FlyV1`/`Bearer` | Supported | Supported | **Live Verified** (200) | Client + Service + UI |
+| Secrets Set / Delete | `POST`/`DELETE` | `https://api.machines.dev/v1/apps/{app}/secrets[/{name}]` | `FlyV1`/`Bearer` | Supported | Supported | Schema Verified | Client + Service + UI |
+| Deployments List | `GET` | `https://api.fly.io/api/v1/apps/{app}/deployments` | `FlyV1`/`Bearer` | Supported | Supported | **Live Verified** (200) | Client + Service + UI |
+| Deployments Create / Retry / Cancel | `POST` | `https://api.fly.io/api/v1/apps/{app}/deployments[/{id}/...]` | `FlyV1`/`Bearer` | Supported | Supported | Schema + Contract Tested | Client + Service + UI |
+| Billing Summary & Credits | `GET` | `https://fly.io/api/v1/organizations/{raw_slug}/billing` | `FlyV1`/`Bearer` | Supported | Supported | **Live Verified** (200) | Client + Policy + UI |
+| Billing Usage Breakdown | `GET` | `https://fly.io/api/v1/organizations/{raw_slug}/billing/usage` | `FlyV1`/`Bearer` | Supported | Supported | **Live Verified** (202 pending) | Client + Service |
+| Spend Alerts (Read) | `GET` | `https://fly.io/api/v1/organizations/{raw_slug}/billing/spend_alert` | `FlyV1`/`Bearer` | Requires Permission | Requires Permission | **Live Verified** (200) | Client + Explorer |
+| Application Logs (HTTP Poll) | `GET` | `https://api.fly.io/api/v1/apps/{app}/logs` | `FlyV1`/`Bearer` | Supported | Supported | **Live Verified** (200) | Client + Redacted UI |
+| Prometheus MetricsQL | `GET` | `https://api.fly.io/prometheus/{org}/api/v1/query[_range]` | `FlyV1`/`Bearer` | Supported | Supported | **Live Verified** (200) | Client + Chart UI |
+| Managed Postgres List | `GET` | `https://api.machines.dev/v1/postgres?org_slug={slug}` | `FlyV1`/`Bearer` | Supported | Supported | **Live Verified** (200) | Client + API + Explorer |
+| Sprites List | `GET` | `https://api.sprites.dev/v1/sprites` | Dedicated Token | Requires Permission | Requires Permission | Live Probed (401 w/ `fm2_`) | Client + API + Explorer |
+| NATS Real-time Log Stream | TCP/NATS | Internal WireGuard NATS | Org WireGuard | Unsupported | Requires Configuration | Docs Verified | Documented Limitation |
 
-## Coverage Distinction
+---
 
-- **Low-level Client (`@fly-monitor/provider-fly`)**: 35+ typed endpoint methods across Machines, Apps, Deployments, Billing, Logs, Prometheus, Volumes, IPs, Certs, Secrets, Postgres, Sprites, GraphQL.
-- **Business Services (`@fly-monitor/core`)**: Incremental sync, billing policy & forecast, lease-protected machine updates, deployment locking, persistent jobs, allowlisted API Explorer.
-- **Frontend UI (`web/`)**: Full operational console dynamically gated by `/api/v1/system/capabilities`.
-- **Live Tested Status**: Automated tests run against local SQLite + mock upstream HTTP contracts (no live Fly.io production credentials are stored or mutated in CI).
+## Verification Legend
+
+- **Live Verified**: Executed directly against real Fly.io production endpoints via `FlyApiClient` (read-only) with verified HTTP status codes and response schemas.
+- **Schema + Contract Tested**: Verified against official Fly.io OpenAPI specs and covered by local automated integration/unit tests (write endpoints are intentionally never mutated against live user accounts during automated verification).

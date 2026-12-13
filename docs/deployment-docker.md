@@ -1,68 +1,58 @@
 # Docker Standalone Deployment Guide
 
-Deploy Fly Monitor as a single lightweight Node.js 22 container with built-in SQLite (`node:sqlite` in WAL mode), bounded in-memory LRU caching, per-account proxy support (HTTP/HTTPS/SOCKS5), and optional `flyctl` integration.
+Fly Monitor's **Docker Standalone** mode packages the React SPA, Hono REST API, built-in `node:sqlite` (WAL) database, bounded LRU cache, persistent job scheduler, and HTTP/HTTPS/SOCKS5 per-account proxy transport into a **single lightweight Node.js 22 container**.
 
 ## Requirements
 
-- **Docker Engine 24+** and **Docker Compose v2**
-- **Memory**: **256MB minimum** (`NODE_OPTIONS="--max-old-space-size=160"` is preconfigured in the image), **512MB recommended**
-- **Persistent storage**: One volume mounted at `/data` (holds `fly-monitor.sqlite` and WAL files)
+- Docker Engine `24+` and Docker Compose `v2`
+- **Memory**: `256 MB` minimum (`NODE_OPTIONS="--max-old-space-size=160"`), `512 MB` recommended
+- **Storage**: Persistent volume mounted at `/data` (stores `fly-monitor.sqlite` + WAL files)
+
+---
 
 ## Quick Start
 
-### 1. Prepare Environment Variables
-
 ```bash
+# 1. Copy environment template
 cp .env.example .env
-```
 
-Generate strong secrets and paste them into `.env`:
+# 2. Generate strong secrets (>= 32 chars)
+openssl rand -hex 32   # paste into MASTER_ENCRYPTION_KEY
+openssl rand -hex 32   # paste into SESSION_SECRET
 
-```bash
-openssl rand -hex 32   # -> MASTER_ENCRYPTION_KEY
-openssl rand -hex 32   # -> SESSION_SECRET
-```
-
-### 2. Start the Container
-
-Build locally from source:
-
-```bash
+# 3. Build and launch
 docker compose up -d --build
 ```
 
-Or pull a prebuilt multi-arch image (`linux/amd64`, `linux/arm64`) from GHCR:
+Verify health checks:
 
 ```bash
-docker compose pull
-docker compose up -d
+curl http://127.0.0.1:8080/healthz
+# -> {"status":"ok","runtime":"docker","version":"1.0.0"}
+
+curl http://127.0.0.1:8080/readyz
+# -> {"status":"ready","db":true}
 ```
 
-### 3. Verify & Initialize
+Open `http://<your-host>:8080` to create the administrator account.
 
-```bash
-curl -fsS http://127.0.0.1:8080/healthz
-curl -fsS http://127.0.0.1:8080/readyz
-```
-
-Open `http://localhost:8080` in your browser to create the initial administrator account.
+---
 
 ## Environment Variables
 
 | Variable | Required | Default | Description |
-|---|:---:|---|---|
-| `MASTER_ENCRYPTION_KEY` | Yes | — | 32+ char key for AES-256-GCM encryption of Fly.io tokens, proxy passwords, and backups. |
-| `SESSION_SECRET` | Yes | — | 32+ char secret for HMAC-SHA256 session cookie signing. |
-| `PORT` | No | `8080` | HTTP server port inside the container. |
-| `HOST` | No | `0.0.0.0` | Bind interface inside the container. |
-| `DATA_DIR` | No | `/data` | Persistent directory for SQLite database and WAL files. |
-| `SQLITE_PATH` | No | `${DATA_DIR}/fly-monitor.sqlite` | Override exact SQLite database file path. |
-| `MAX_CACHE_ENTRIES` | No | `500` | Maximum entries kept in the bounded in-memory LRU cache. |
-| `ENABLE_FLYCTL` | No | `false` | Set to `true` only if `flyctl` is installed and you want CLI JSON fallback enabled. |
+|---|---|---|---|
+| `MASTER_ENCRYPTION_KEY` | **Yes** | — | AES-256-GCM master encryption key (`>= 16` chars, recommend 32-byte hex). |
+| `SESSION_SECRET` | **Yes** | — | HMAC-SHA256 session cookie signing key (`>= 16` chars, recommend 32-byte hex). |
+| `PORT` | No | `8080` | Internal HTTP server port. |
+| `DATA_DIR` | No | `/data` | SQLite database directory inside container. |
+| `NODE_OPTIONS` | No | `--max-old-space-size=160` | V8 heap cap for low-RAM containers. |
+
+---
 
 ## Reverse Proxy Examples
 
-Always terminate TLS in front of Fly Monitor when exposing it beyond localhost so `Secure` session cookies and CSRF `Origin` checks work properly.
+Always terminate TLS in front of Fly Monitor when exposed over the internet so session cookies use the `Secure` attribute.
 
 ### Caddy
 
@@ -88,22 +78,10 @@ server {
 }
 ```
 
-## Safe Upgrades
+---
 
-1. Export an encrypted backup from **Diagnostics & Settings -> Export Encrypted Backup** (or back up `/data/fly-monitor.sqlite` while stopped).
-2. Pin the target image tag in `docker-compose.yml` (for example, `ghcr.io/silentely/fly-monitor:v1.0.0`) and pull it:
-   ```bash
-   docker compose pull
-   docker compose up -d
-   ```
-3. Incremental SQLite migrations execute automatically on startup without overwriting accounts, settings, or billing history.
+## Safe Upgrades & Backup
 
-> [!IMPORTANT]
-> Never delete the `fly_monitor_data` volume or change `MASTER_ENCRYPTION_KEY` during an upgrade.
-
-## Related Guides
-
-- [Runtime Compatibility Matrix](./runtime-compatibility.md)
-- [Backup, Restore & Cross-Runtime Migration](./backup-and-restore.md)
-- [Performance & Memory Report](./performance.md)
-- [Troubleshooting](./troubleshooting.md)
+1. **Before upgrading**, export an encrypted backup from **Diagnostics & Settings -> Export Encrypted Backup** (or back up `/data/fly-monitor.sqlite`).
+2. Pull the pinned image version or rebuild from the target tag.
+3. Restart with `docker compose up -d`. Incremental SQLite migrations run automatically on startup without overwriting accounts, snapshots, or billing history.

@@ -2,223 +2,215 @@
 
 # Fly Monitor
 
-**Lightweight, self-hosted Fly.io multi-account monitoring and operations console.**
+**Lightweight, Self-Hosted Multi-Account Fly.io Monitoring & Operations Platform**
 
-Run on **Cloudflare Native** (Workers + D1 + Static Assets) or **Docker Standalone** (single 256MB container with built-in SQLite) — no external database or Redis required.
+*One codebase. Strictly two native deployment modes — Cloudflare Free Plan or a 256MB Docker container.*
 
-[![CI](https://github.com/Silentely/fly-monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/Silentely/fly-monitor/actions/workflows/ci.yml)
-[![Docker Release](https://github.com/Silentely/fly-monitor/actions/workflows/docker-release.yml/badge.svg)](https://github.com/Silentely/fly-monitor/actions/workflows/docker-release.yml)
-![Node.js 22+](https://img.shields.io/badge/Node.js-22%2B-339933?logo=node.js&logoColor=white)
-![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers%20%2B%20D1-F38020?logo=cloudflare&logoColor=white)
-![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3178C6?logo=typescript&logoColor=white)
+<p>
+  <a href="./README.md"><strong>English</strong></a> ·
+  <a href="./README_zh.md">简体中文</a> ·
+  <a href="./docs/deployment-cloudflare.md">Cloudflare Deploy</a> ·
+  <a href="./docs/deployment-docker.md">Docker Deploy</a> ·
+  <a href="./docs/api-coverage.md">API Coverage</a>
+</p>
 
-**English** · [简体中文](./README_zh.md)
+<p>
+  <img src="https://img.shields.io/badge/TypeScript-5.9-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript" />
+  <img src="https://img.shields.io/badge/Node.js-22%2B-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js 22+" />
+  <img src="https://img.shields.io/badge/Cloudflare-Workers%20%2B%20D1-F38020?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare Workers + D1" />
+  <img src="https://img.shields.io/badge/Docker-256MB%20Ready-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker 256MB Ready" />
+  <img src="https://img.shields.io/badge/Fly.io-Live%20Verified-7B3FE4?style=flat-square" alt="Fly.io Live Verified" />
+</p>
 
 </div>
 
 ---
 
-## Table of Contents
+## Why Fly Monitor?
 
-- [Why Fly Monitor](#why-fly-monitor)
-- [Core Capabilities](#core-capabilities)
-- [Choose Your Deployment Mode](#choose-your-deployment-mode)
-- [Console Preview](#console-preview)
-- [Quick Start](#quick-start)
-  - [Option A: Docker Standalone](#option-a-docker-standalone)
-  - [Option B: Cloudflare Native](#option-b-cloudflare-native)
-  - [Local Development](#local-development)
-- [Configuration Overview](#configuration-overview)
-- [Documentation](#documentation)
-- [FAQ](#faq)
-- [Known Limitations](#known-limitations)
+Managing multiple Fly.io personal or team accounts across regions quickly becomes fragmented: tokens live in different terminals, billing allowances are hard to track before credits run out, and heavy monitoring stacks cost more than the apps they watch.
+
+**Fly Monitor** unifies multi-account Fly.io operations into a fast, security-first control plane built on Web Standard APIs:
+
+- **Zero external infrastructure bloat** — No Postgres, no Redis, no separate frontend server, no Hybrid/Companion runtime.
+- **Canonical organization deduplication** — Automatically resolves Fly.io `rawSlug` vs `personal` aliases so multiple tokens never double-count apps or billing.
+- **Honest data confidence** — Every billing metric is tagged with `Official`, `Forecast`, `Cached`, or `Unavailable` in exact integer cents. Never fabricates `$0` when upstream billing is unreachable.
+- **Built for free & micro tiers** — Verified Worker bundle is only **48 KiB gzip** (`207 KiB` raw); Docker standalone runs comfortably inside a **256 MB** memory limit.
 
 ---
 
-## Why Fly Monitor
-
-Managing multiple Fly.io personal and team accounts typically means juggling CLI contexts, switching browser sessions to check credits, and guessing whether a Free Plan organization is close to its monthly allowance.
-
-Fly Monitor brings your Fly.io infrastructure into a single, calm, low-footprint operations console:
-
-- **One codebase, two clean runtimes** — deploy free on Cloudflare Workers + D1, or run a single Docker container on any 256MB VPS.
-- **Honest data, zero fabrication** — official billing figures carry explicit confidence badges (`Official`, `Forecast`, `Cached`, `Unavailable`), and organizations shared across tokens are automatically deduplicated.
-- **Security by default** — Fly.io tokens and proxy credentials are encrypted at rest with AES-256-GCM; logs and exports automatically redact secrets; outbound webhooks are SSRF-guarded.
-
----
-
-## Core Capabilities
-
-| Area | What You Can Do |
-|---|---|
-| **Multi-Account & Organizations** | Add multiple Fly.io tokens (encrypted with AES-256-GCM), auto-discover organizations, deduplicate shared orgs by slug, and isolate per-account network transport. |
-| **Apps & Machines** | Inspect apps across accounts, control machine lifecycle (`start`, `stop`, `restart`, `suspend`, `cordon`, `uncordon`), apply lease-protected updates, manage volumes, IPs, TLS certificates, and secrets metadata (never plaintext). |
-| **Deployments** | Trigger GitHub ref or OCI container image deployments via the official Fly.io Deployments API (`api.fly.io/api/v1`) with single-app deployment locking and previous-image snapshots. |
-| **Billing & Budget Alerts** | Track official organization billing, credits, and usage breakdowns in exact integer cents; review month-end forecasts; configure soft budget alerts (`60% / 70% / 80% / 90%`) without double-counting parent-billed orgs. |
-| **Monitoring & Logs** | Query Fly.io Prometheus MetricsQL on demand with adaptive step sizing, inspect traffic telemetry, and poll application logs over HTTP with automatic token/secret redaction. |
-| **Jobs, Automation & Alerts** | Run lease-backed background sync jobs with crash recovery and idempotency keys; dispatch alerts to Telegram, Discord, WeCom, SSRF-guarded Webhooks, or In-App logs. |
-| **API Explorer & Self-Diagnostics** | Call allowlisted Fly.io endpoints (read-only by default), inspect runtime health (`/healthz`, `/readyz`, RSS/Heap/D1 budget), and export/restore encrypted cross-runtime backups. |
-
-Built-in Web UI supports **Dark & Light themes**, **English & Simplified Chinese (`中文`)**, and responsive navigation for desktop and mobile viewports.
-
----
-
-## Choose Your Deployment Mode
-
-Fly Monitor intentionally supports **two independent deployment modes** — no hybrid split, no companion agent, and no external Redis/PostgreSQL.
+## Deployment Modes (Strictly Two)
 
 | Dimension | Cloudflare Native | Docker Standalone |
 |---|---|---|
-| **Runtime Stack** | Workers + Static Assets + D1 + Cron Triggers | Single Node.js 22 container + built-in `node:sqlite` (WAL) |
-| **Best For** | Zero-server hosting on Cloudflare Free Plan | Full network control, per-account proxies, VPS / homelab |
-| **Footprint** | Fits Cloudflare Free tier (optional KV & R2) | ~70–75 MB RSS under load; runs comfortably in a 256MB container |
-| **HTTP / HTTPS / SOCKS5 Proxies** | Not supported (explicitly blocked, never silently bypassed) | Supported per account |
-| **`flyctl` CLI Adapter** | Not supported (Workers cannot spawn OS processes) | Optional (`ENABLE_FLYCTL=true`) |
-| **Host RSS / Cgroup Telemetry** | Not exposed by Workers isolate (shown as `Unavailable`) | Live RSS, Heap, Event Loop Lag, and SQLite stats |
-| **Cross-Runtime Backup Migration** | Fully compatible with Docker using the same `MASTER_ENCRYPTION_KEY` | Fully compatible with Cloudflare using the same `MASTER_ENCRYPTION_KEY` |
+| **Runtime** | Cloudflare Workers + Workers Static Assets | Single Node.js 22 container (built-in UI + API) |
+| **Database** | Cloudflare D1 (SQLite) | Built-in `node:sqlite` (WAL mode on `/data`) |
+| **Caching** | Optional KV (runs without KV) | Bounded LRU + TTL memory cache |
+| **Background Jobs** | Cron Triggers (`*/5 * * * *`) + D1 queue | Persistent interval scheduler + SQLite queue |
+| **Per-Account Proxy** | Direct HTTPS only (`PROXY_UNSUPPORTED` guard) | Direct + HTTP / HTTPS / SOCKS5 proxy transport |
+| **Resource Footprint** | Cloudflare Free Plan (~48 KiB gzip bundle) | 256 MB RAM minimum (`512 MB` recommended) |
+| **Cross-Runtime Migration** | Encrypted JSON backup / restore (compatible both ways) | Encrypted JSON backup / restore (compatible both ways) |
 
-See the full [Runtime Compatibility Matrix](./docs/runtime-compatibility.md) for feature-by-feature details.
+> See [Runtime Compatibility Matrix](./docs/runtime-compatibility.md) for the complete capability breakdown.
 
 ---
 
-## Console Preview
+## Architecture
 
-> [!NOTE]
-> Screenshots will be added here after live UI capture. The console ships with 9 operational views organized into **Infrastructure** (`Overview`, `Accounts`, `Applications`, `Billing`, `Monitoring`) and **Operations** (`Automation & Jobs`, `Proxies`, `API Explorer`, `Diagnostics & Settings`), plus runtime-aware capability badges.
+```mermaid
+flowchart LR
+  subgraph Client["Web Console"]
+    UI["React 19 + Vite SPA"]
+  end
 
-<!--
-Replace placeholders below once screenshots are captured in docs/assets/:
-![Overview Dashboard](./docs/assets/overview-dark.png)
-![Billing & Budgets](./docs/assets/billing-dark.png)
--->
+  subgraph Runtimes["Dual Native Runtimes"]
+    CF["Cloudflare Worker<br/>(Static Assets + D1 + Cron)"]
+    DK["Docker Standalone<br/>(Node 22 + node:sqlite + Proxy)"]
+  end
+
+  subgraph Core["Shared Web-Standard Core"]
+    API["Hono REST API & Services<br/>(Sync · Billing · Monitoring · Jobs)"]
+    SEC["Web Crypto Security<br/>(AES-256-GCM · PBKDF2 · SSRF Guard)"]
+    FLY["Unified Fly.io Client<br/>(Machines · Deployments · Billing · PromQL · Logs)"]
+  end
+
+  subgraph Upstream["Fly.io Upstream APIs"]
+    UP["api.machines.dev · api.fly.io · fly.io"]
+  end
+
+  UI --> CF
+  UI --> DK
+  CF --> API
+  DK --> API
+  API --> SEC
+  API --> FLY
+  FLY --> UP
+```
+
+---
+
+## Core Features
+
+### Multi-Account & Organization Control
+- **Encrypted Credential Vault**: Fly.io API tokens and proxy passwords are encrypted at rest with **AES-256-GCM + HKDF** key derivation (`MASTER_ENCRYPTION_KEY`), supporting key versioning.
+- **Smart Org Discovery**: Combines `/v1/tokens/current` and GraphQL `rawSlug` to normalize personal & team organizations without duplication.
+- **Strict Transport Isolation**: Per-account proxy routing on Docker; Cloudflare explicitly rejects non-direct proxies instead of silently falling back.
+
+### Applications, Machines & Storage
+- **Incremental Hash Sync**: SHA-256 snapshot hashing skips unchanged D1/SQLite writes to protect Cloudflare Free D1 write budgets.
+- **Full Machine Lifecycle**: `start`, `stop`, `restart`, `suspend`, `cordon`, `uncordon`, and lease-protected config updates (`fly-machine-lease-nonce`).
+- **Infrastructure Visibility**: Volumes & snapshots, IP assignments, TLS certificates, Managed Postgres clusters, and secrets metadata (never plaintext).
+- **Redacted Log Polling**: Cursor-paginated HTTP application logs with automatic token/secret redaction.
+
+### Deployments, Billing & Observability
+- **Official Deployments API**: Trigger GitHub ref or OCI image deployments with single-app deployment mutex and previous image snapshot tracking.
+- **Official Billing & Forecast Engine**: Live-verified `fly.io/api/v1/organizations/{raw_slug}/billing` integration, versioned plan policies (`2026-12`), month-end spend projection, soft budget alerts, and graceful `202 pending` usage breakdown handling.
+- **On-Demand Prometheus Metrics**: Adaptive-step PromQL queries for CPU, memory, network RX/TX, and edge HTTP responses via `api.fly.io/prometheus/{org}`.
+- **Persistent Jobs & Multi-Channel Alerts**: Lease-backed job queue with crash recovery, idempotency keys, and SSRF-guarded notifications (Telegram, Discord, WeCom, Webhook, In-App).
+- **Allowlisted API Explorer & Self-Monitoring**: Read-only-by-default verified Fly.io endpoint explorer, live runtime diagnostics, and encrypted backup/restore.
 
 ---
 
 ## Quick Start
 
-### Option A: Docker Standalone
-
-Requires **Docker Engine 24+** and **Docker Compose v2** (256MB minimum RAM, 512MB recommended).
+### Option A: Docker Standalone (Recommended for Proxy / Self-Hosted VPS)
 
 ```bash
-# 1. Clone the repository and prepare environment variables
-git clone https://github.com/Silentely/fly-monitor.git
+# 1. Clone and configure secrets
+git clone https://github.com/silentely/fly-monitor.git
 cd fly-monitor
 cp .env.example .env
 
-# 2. Generate two 32-byte random secrets and set them in .env
+# 2. Generate strong secrets (>= 32 chars) and put them into .env
 openssl rand -hex 32   # -> MASTER_ENCRYPTION_KEY
 openssl rand -hex 32   # -> SESSION_SECRET
 
-# 3. Build and start the container
+# 3. Build and start
 docker compose up -d --build
 ```
 
-Open `http://localhost:8080` to create your initial administrator account.
-
-> [!TIP]
-> Prebuilt multi-arch images (`linux/amd64`, `linux/arm64`) are published to `ghcr.io/silentely/fly-monitor` on tagged releases. See the [Docker Deployment Guide](./docs/deployment-docker.md) for reverse proxy (Caddy/Nginx) and upgrade instructions.
-
-### Option B: Cloudflare Native
-
-Requires **Node.js 22+**, **pnpm 10+**, and an authenticated **Wrangler CLI** (`npx wrangler login`).
+Verify health and open the console:
 
 ```bash
-# 1. Install dependencies and build the frontend bundle
-git clone https://github.com/Silentely/fly-monitor.git
-cd fly-monitor
-pnpm install
-pnpm run build:web
-
-# 2. Create a D1 database and copy the returned database_id into wrangler.jsonc
-npx wrangler d1 create fly-monitor
-
-# 3. Configure required Worker secrets (use 32+ random characters for each)
-npx wrangler secret put MASTER_ENCRYPTION_KEY
-npx wrangler secret put SESSION_SECRET
-
-# 4. Apply D1 migrations and deploy
-pnpm run cf:migrate:remote
-pnpm run cf:deploy
+curl http://localhost:8080/healthz
+curl http://localhost:8080/readyz
 ```
 
-Visit your `*.workers.dev` URL (or custom domain) to complete the initial admin setup. For Workers Builds (GitHub integration) and optional KV/R2 bindings, see the [Cloudflare Deployment Guide](./docs/deployment-cloudflare.md).
-
-### Local Development
-
-```bash
-pnpm install
-pnpm run build:packages
-pnpm run dev:standalone   # API + built-in SQLite on :8080
-pnpm run dev:web          # Vite dev server with hot reload
-```
-
-Run checks and tests:
-
-```bash
-pnpm run typecheck
-pnpm test
-pnpm run test:perf
-```
+Open **`http://localhost:8080`** in your browser to create the initial administrator account.
 
 ---
 
-## Configuration Overview
+### Option B: Cloudflare Native (Workers + Static Assets + D1)
 
-| Variable / Secret | Required | Default | Description |
-|---|:---:|---|---|
-| `MASTER_ENCRYPTION_KEY` | Yes | — | 32+ char secret used for AES-256-GCM encryption of Fly.io tokens, proxy passwords, and backups. **Keep this safe and unchanged across upgrades.** |
-| `SESSION_SECRET` | Yes | — | 32+ char secret used to sign `HttpOnly` session cookies (HMAC-SHA256). |
-| `PORT` | No (Docker) | `8080` | HTTP listen port for Docker Standalone. |
-| `HOST` | No (Docker) | `0.0.0.0` | HTTP bind address for Docker Standalone. |
-| `DATA_DIR` | No (Docker) | `/data` (container) / `./data` (local) | Persistent directory storing `fly-monitor.sqlite` and WAL files. |
-| `MAX_CACHE_ENTRIES` | No (Docker) | `500` | Upper bound for the in-memory LRU cache. |
-| `ENABLE_FLYCTL` | No (Docker) | `false` | Enable optional `flyctl` CLI JSON fallback when installed in the runtime environment. |
+> **Prerequisites**: Node.js `>= 22.13`, `pnpm 10+`, and an authenticated [Wrangler CLI](https://developers.cloudflare.com/workers/wrangler/) (`npx wrangler login`).
+
+```bash
+# 1. Install dependencies and build packages + web UI
+pnpm install --frozen-lockfile
+pnpm run build
+
+# 2. Create a Cloudflare D1 database and copy its UUID into wrangler.jsonc
+npx wrangler d1 create fly-monitor
+
+# 3. Apply SQL schema migrations to remote D1
+pnpm run cf:migrate:remote
+
+# 4. Deploy Worker + Static Assets + Cron Trigger
+pnpm run cf:deploy
+
+# 5. Configure encrypted runtime secrets (never commit these to Git)
+npx wrangler secret put MASTER_ENCRYPTION_KEY
+npx wrangler secret put SESSION_SECRET
+```
+
+Verify your live deployment:
+
+```bash
+curl https://<your-worker>.workers.dev/healthz
+curl https://<your-worker>.workers.dev/readyz
+```
+
+Open **`https://<your-worker>.workers.dev`** to initialize the admin account and add your first Fly.io API token.
+
+---
+
+## Configuration Reference
+
+| Variable | Required | Applies To | Description |
+|---|---|---|---|
+| `MASTER_ENCRYPTION_KEY` | **Yes** | Both | Master key (`>= 16` chars, recommend 32-byte hex) for AES-256-GCM token & backup encryption. **Never rotate without backup/re-encryption.** |
+| `SESSION_SECRET` | **Yes** | Both | HMAC-SHA256 signing secret (`>= 16` chars, recommend 32-byte hex) for session cookies. |
+| `PORT` | No | Docker | HTTP listen port (default: `8080`). |
+| `DATA_DIR` | No | Docker | Persistent SQLite directory (default: `/data`). |
+| `NODE_OPTIONS` | No | Docker | Memory cap for low-RAM containers (default in Compose: `--max-old-space-size=160`). |
+| `DB` / `ASSETS` | **Yes** | Cloudflare | D1 database binding and Workers Static Assets binding in `wrangler.jsonc`. |
+| `CACHE` / `BACKUPS` | No | Cloudflare | Optional KV namespace and R2 bucket bindings in `wrangler.jsonc`. |
 
 ---
 
 ## Documentation
 
-| Category | Guide |
+| Category | Guides |
 |---|---|
-| **Deployment** | [Cloudflare Native Guide](./docs/deployment-cloudflare.md) · [Docker Standalone Guide](./docs/deployment-docker.md) |
-| **Operations** | [Billing & Policy Engine](./docs/billing.md) · [Backup & Cross-Runtime Migration](./docs/backup-and-restore.md) · [Troubleshooting](./docs/troubleshooting.md) |
-| **Security & Compatibility** | [Security & Data Isolation](./docs/security.md) · [Runtime Compatibility Matrix](./docs/runtime-compatibility.md) · [Fly.io API Coverage](./docs/api-coverage.md) |
-| **Architecture & Quality** | [Architecture Overview](./docs/architecture.md) · [ADR-0001: Dual-Runtime Design](./docs/adr/0001-dual-runtime-architecture.md) · [Performance & Memory Report](./docs/performance.md) · [Design System](./DESIGN.md) |
+| **Deployment** | [Cloudflare Native Guide](./docs/deployment-cloudflare.md) · [Docker Standalone Guide](./docs/deployment-docker.md) · [Backup & Cross-Runtime Restore](./docs/backup-and-restore.md) |
+| **Architecture** | [Architecture Overview](./docs/architecture.md) · [ADR-0001 Dual Runtime](./docs/adr/0001-dual-runtime-architecture.md) · [Runtime Compatibility Matrix](./docs/runtime-compatibility.md) |
+| **Fly.io Integration** | [API Coverage & Live Verification Matrix](./docs/api-coverage.md) · [Billing Policy & Accuracy](./docs/billing.md) |
+| **Security & Operations** | [Security Model](./docs/security.md) · [Performance & Memory Report](./docs/performance.md) · [Troubleshooting](./docs/troubleshooting.md) · [Design System](./DESIGN.md) |
 
 ---
 
-## FAQ
+## Development & Verification
 
-<details>
-<summary><strong>Can I migrate from Cloudflare Native to Docker Standalone (or vice versa) later?</strong></summary>
-
-Yes. Export an encrypted backup from **Diagnostics & Settings -> Export Encrypted Backup**, configure the target deployment with the **exact same `MASTER_ENCRYPTION_KEY`**, and restore the backup JSON envelope. See [Backup & Restore](./docs/backup-and-restore.md).
-</details>
-
-<details>
-<summary><strong>Why does an organization show <code>Billing Unavailable</code> instead of <code>$0.00</code>?</strong></summary>
-
-Fly Monitor never fabricates `$0.00` when the billing endpoint fails or returns `403`. App-scoped deploy tokens cannot read organization billing (`fly.io/api/v1/organizations/{slug}/billing`). Use an organization-scoped or personal Fly.io token for billing visibility.
-</details>
-
-<details>
-<summary><strong>Do soft budget alerts automatically stop my Fly.io machines?</strong></summary>
-
-No. Budget alerts default to `notify_only` at `60%`, `70%`, `80%`, and `90%` and are strictly soft warnings — never a replacement for Fly.io's own billing controls.
-</details>
-
-<details>
-<summary><strong>Does Cloudflare Native require paid KV or R2?</strong></summary>
-
-No. Workers + Static Assets + D1 + Cron Triggers on the Cloudflare Free Plan are sufficient. KV (`CACHE`) and R2 (`BACKUPS`) are optional enhancements.
-</details>
+```bash
+pnpm install --frozen-lockfile
+pnpm run build          # Build packages, web SPA, and worker/standalone apps
+pnpm test               # Run Vitest unit & integration suites
+pnpm run typecheck      # Strict TypeScript check across all 10 workspaces
+pnpm run test:perf      # Local SQLite + cache performance benchmark
+```
 
 ---
 
-## Known Limitations
+## License
 
-- **Proxies on Cloudflare Native**: HTTP/HTTPS/SOCKS5 proxies are **Docker Only**. If an account has a proxy assigned on Cloudflare, Fly Monitor returns `PROXY_UNSUPPORTED` rather than silently leaking traffic over direct egress.
-- **NATS Real-Time Log Streaming**: Live WireGuard NATS log streaming requires private org peering and is not available in Cloudflare Workers; both runtimes support cursor-paginated HTTP log polling with redaction.
-- **Large OCI Layer Mirroring**: Not supported inside Cloudflare Workers due to memory and CPU limits; publish images via GitHub Actions or use Docker Standalone.
-- **Upstream Live Telemetry Scope**: Automated CI tests validate against local SQLite and mocked Fly.io HTTP contracts; live Cloudflare Workers production CPU telemetry and 24-hour soak benchmarks depend on your own deployment environment. See [Performance & Memory Report](./docs/performance.md).
+Self-hosted project. See repository license terms if applicable.
