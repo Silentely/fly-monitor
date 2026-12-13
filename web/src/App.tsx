@@ -20,6 +20,7 @@ import {
 import { apiRequest } from './lib/api';
 import { GITHUB_REPO_URL } from './lib/constants';
 import { getInitialLocale, persistLocale, t, type Locale } from './lib/i18n';
+import { applyTheme, getInitialTheme, persistTheme, type Theme } from './lib/theme';
 import { AuthPage } from './pages/AuthPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { AccountsPage } from './pages/AccountsPage';
@@ -52,9 +53,17 @@ export function App() {
   }>({ loading: true, initialized: true, authenticated: false, runtime: 'docker' });
   const [capabilities, setCapabilities] = useState<Record<string, unknown> | null>(null);
   const [tab, setTab] = useState<TabKey>('overview');
-  const [theme, setTheme] = useState<'dark' | 'light'>('dark');
+  const [theme, setTheme] = useState<Theme>(() => getInitialTheme());
   const [locale, setLocale] = useState<Locale>(() => getInitialLocale());
   const [mobileOpen, setMobileOpen] = useState(false);
+
+  const toggleTheme = () => {
+    setTheme((th) => {
+      const next: Theme = th === 'dark' ? 'light' : 'dark';
+      persistTheme(next);
+      return next;
+    });
+  };
 
   const toggleLocale = () => {
     setLocale((l) => {
@@ -93,7 +102,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    document.documentElement.setAttribute('data-theme', theme);
+    applyTheme(theme);
   }, [theme]);
 
   useEffect(() => {
@@ -217,7 +226,7 @@ export function App() {
             </button>
             <button
               className="btn btn-sm"
-              onClick={() => setTheme((th) => (th === 'dark' ? 'light' : 'dark'))}
+              onClick={toggleTheme}
               title={theme === 'dark' ? t(locale, 'switchToLight') : t(locale, 'switchToDark')}
               aria-label={t(locale, 'toggleTheme')}
             >
