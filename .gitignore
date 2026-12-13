@@ -97,3 +97,8 @@ coding-trajectories.jsonl
 CLAUDE.local.md
 AGENTS.local.md
 .bce-tool/
+
+# =====================================================================
+# Ad-hoc Audit / Review Artifacts (not part of the codebase)
+# =====================================================================
+docs/pain-points-audit.md
