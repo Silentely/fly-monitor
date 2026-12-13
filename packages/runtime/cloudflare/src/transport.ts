@@ -13,6 +13,12 @@ const MAX_REDIRECTS = 5;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const SENSITIVE_REDIRECT_HEADERS = new Set(['authorization', 'cookie', 'proxy-authorization']);
 const DEFAULT_DOH_ENDPOINT = 'https://cloudflare-dns.com/dns-query';
+const TRUSTED_FIRST_PARTY_HOSTS = new Set([
+  'api.machines.dev',
+  'api.fly.io',
+  'fly.io',
+  'api.sprites.dev',
+]);
 
 export type CloudflareDnsResolver = (hostname: string, signal?: AbortSignal) => Promise<string[]>;
 
@@ -88,9 +94,18 @@ function stripHeaders(
 export class CloudflareAccountTransport implements AccountTransport {
   readonly supportedProtocols = ['direct'] as const;
   private readonly dnsResolver: CloudflareDnsResolver;
+  private readonly hasCustomDnsResolver: boolean;
 
   constructor(opts: CloudflareAccountTransportOptions = {}) {
+    this.hasCustomDnsResolver = Boolean(opts.dnsResolver);
     this.dnsResolver = opts.dnsResolver ?? createDohResolver(opts.dohEndpoint ?? DEFAULT_DOH_ENDPOINT);
+  }
+
+  private shouldSkipDohForTrustedHost(parsed: URL): boolean {
+    if (this.hasCustomDnsResolver) return false;
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.port && parsed.port !== '443') return false;
+    return TRUSTED_FIRST_PARTY_HOSTS.has(parsed.hostname.trim().toLowerCase());
   }
 
   private async resolveAndAssertSafeHost(hostname: string, signal?: AbortSignal): Promise<void> {
@@ -165,9 +180,12 @@ export class CloudflareAccountTransport implements AccountTransport {
           throw new AppError('UPSTREAM_TIMEOUT', `Cloudflare fetch timed out after ${timeoutMs}ms`, 504);
         }
 
-        // A hostname requires one A lookup, one AAAA lookup, and the outbound fetch.
-        req.reserveSubrequests?.(isIpLiteral(currentParsed.hostname) ? 1 : 3);
-        await this.resolveAndAssertSafeHost(currentParsed.hostname, controller.signal);
+        const skipDoh = this.shouldSkipDohForTrustedHost(currentParsed);
+        // Built-in Fly.io API origins bypass redundant DoH queries (1 subrequest); arbitrary hosts require A + AAAA + fetch (3 subrequests).
+        req.reserveSubrequests?.(skipDoh || isIpLiteral(currentParsed.hostname) ? 1 : 3);
+        if (!skipDoh) {
+          await this.resolveAndAssertSafeHost(currentParsed.hostname, controller.signal);
+        }
 
         if (Date.now() >= deadline) {
           timedOut = true;

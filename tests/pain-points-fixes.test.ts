@@ -285,6 +285,62 @@ describe('P1-2: Transport SSRF, DNS rebinding, and redirect validation', () => {
     transportLoopback.destroy();
     transportMapped.destroy();
   });
+
+  it('skips redundant DoH lookups for built-in Fly.io hosts while still validating external redirects', async () => {
+    const seenSubrequestCosts: number[] = [];
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://fly.io/api/v1/organizations/acme/billing') {
+        return new Response('{"plan":"Free"}', { status: 200 });
+      }
+      if (url === 'https://api.fly.io/redirect-out') {
+        return new Response('', {
+          status: 302,
+          headers: { Location: 'https://external.example/data' },
+        });
+      }
+      if (url.startsWith('https://cloudflare-dns.com/dns-query')) {
+        const u = new URL(url);
+        const type = u.searchParams.get('type');
+        return new Response(
+          JSON.stringify({ Answer: [{ type: type === 'A' ? 1 : 28, data: type === 'A' ? '93.184.216.34' : '2606:2800:220:1:248:1893:25c8:1946' }] }),
+          { status: 200 },
+        );
+      }
+      if (url === 'https://external.example/data') {
+        return new Response('{"external":true}', { status: 200 });
+      }
+      return new Response('Not Found', { status: 404 });
+    });
+
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const transport = new CloudflareAccountTransport();
+
+      // 1. Direct call to trusted built-in Fly.io host: 1 fetch, 0 DoH lookups, cost=1
+      const res1 = await transport.request({
+        url: 'https://fly.io/api/v1/organizations/acme/billing',
+        reserveSubrequests: (c) => seenSubrequestCosts.push(c),
+      });
+      expect(res1.status).toBe(200);
+      expect(seenSubrequestCosts).toEqual([1]);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // 2. Built-in host redirecting to arbitrary third-party host: hop 1 cost=1, hop 2 cost=3 (triggers A + AAAA DoH + fetch)
+      seenSubrequestCosts.length = 0;
+      fetchMock.mockClear();
+      const res2 = await transport.request({
+        url: 'https://api.fly.io/redirect-out',
+        reserveSubrequests: (c) => seenSubrequestCosts.push(c),
+      });
+      expect(res2.status).toBe(200);
+      expect(res2.bodyText).toBe('{"external":true}');
+      expect(seenSubrequestCosts).toEqual([1, 3]);
+      expect(fetchMock).toHaveBeenCalledTimes(4); // api.fly.io + DoH A + DoH AAAA + external.example
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe('P1-4: Budget persistence, bounded scheduling, and job lease renewal', () => {

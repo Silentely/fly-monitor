@@ -1400,7 +1400,8 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     requireRole(['admin', 'operator'])(c.get('user'));
     const pruned = await jobs.pruneDuplicatePendingJobs();
     const scheduled = await jobs.scheduleDueJobs();
-    const res = await jobs.processBatch(5);
+    const batchLimit = runtime.capabilities.runtime === 'cloudflare' ? 3 : 5;
+    const res = await jobs.processBatch(batchLimit);
     return c.json({ pruned, enqueued: scheduled.total, scheduled, ...res });
   });
 
