@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Send } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { t, translateStatus, type Locale } from '../lib/i18n';
@@ -15,6 +15,10 @@ interface CatalogItem {
   verification: string;
 }
 
+function isAbortError(err: unknown): boolean {
+  return (err instanceof DOMException || err instanceof Error) && err.name === 'AbortError';
+}
+
 export function ExplorerPage({ locale }: { locale: Locale }) {
   const [catalog, setCatalog] = useState<CatalogItem[]>([]);
   const [accounts, setAccounts] = useState<Array<{ id: string; name: string }>>([]);
@@ -23,29 +27,44 @@ export function ExplorerPage({ locale }: { locale: Locale }) {
   const [paramsJson, setParamsJson] = useState('{}');
   const [queryJson, setQueryJson] = useState('{}');
   const [bodyJson, setBodyJson] = useState('');
+  const [executing, setExecuting] = useState(false);
   const [result, setResult] = useState<{ status: number; latencyMs: number; curl: string; data: unknown } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const executeAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
+    const controller = new AbortController();
     void Promise.all([
-      apiRequest<{ items: CatalogItem[] }>('/api/v1/explorer/catalog'),
-      apiRequest<{ items: Array<{ id: string; name: string }> }>('/api/v1/accounts'),
-    ]).then(([cat, acc]) => {
-      setCatalog(cat.items);
-      setAccounts(acc.items);
-      if (acc.items[0]) setAccountId(acc.items[0].id);
-    });
+      apiRequest<{ items: CatalogItem[] }>('/api/v1/explorer/catalog', { signal: controller.signal }),
+      apiRequest<{ items: Array<{ id: string; name: string }> }>('/api/v1/accounts', { signal: controller.signal }),
+    ])
+      .then(([cat, acc]) => {
+        setCatalog(cat.items);
+        setAccounts(acc.items);
+        if (acc.items[0]) setAccountId(acc.items[0].id);
+      })
+      .catch((err) => {
+        if (!isAbortError(err)) setError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      controller.abort();
+      executeAbortRef.current?.abort();
+    };
   }, []);
 
   const spec = catalog.find((c) => c.id === selectedId);
 
   const execute = async () => {
-    if (!accountId || !spec) return;
+    if (!accountId || !spec || executing) return;
     if (!spec.readOnly && !window.confirm(t(locale, 'explorerWriteConfirm', { method: spec.method, path: spec.path }))) {
       return;
     }
+    executeAbortRef.current?.abort();
+    const controller = new AbortController();
+    executeAbortRef.current = controller;
     setError(null);
     setResult(null);
+    setExecuting(true);
     try {
       const pathParams = JSON.parse(paramsJson) as Record<string, string>;
       const query = JSON.parse(queryJson) as Record<string, string>;
@@ -53,10 +72,16 @@ export function ExplorerPage({ locale }: { locale: Locale }) {
       const res = await apiRequest<typeof result>('/api/v1/explorer/execute', {
         method: 'POST',
         body: { accountId, endpointId: spec.id, pathParams, query, body, allowWrite: !spec.readOnly },
+        signal: controller.signal,
       });
       setResult(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (!isAbortError(err)) setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (executeAbortRef.current === controller) {
+        executeAbortRef.current = null;
+      }
+      setExecuting(false);
     }
   };
 
@@ -121,7 +146,7 @@ export function ExplorerPage({ locale }: { locale: Locale }) {
                 />
               </div>
             )}
-            <button className="btn btn-primary" onClick={execute} disabled={!accountId}>
+            <button className="btn btn-primary" onClick={execute} disabled={!accountId || !spec || executing}>
               <Send size={14} /> {t(locale, 'explorerExecuteBtn')}
             </button>
           </div>

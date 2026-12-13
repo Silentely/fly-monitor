@@ -7,7 +7,7 @@ import {
   type ProxyProtocol,
   type RuntimeContext,
 } from '@fly-monitor/shared';
-import { assertSafeProxyHost, decryptSecret, encryptSecret } from '@fly-monitor/security';
+import { assertSafeProxyHost, decryptSecret, encryptSecret, redactSensitiveText } from '@fly-monitor/security';
 import { FlyApiClient } from '@fly-monitor/provider-fly';
 
 export interface AccountRow {
@@ -35,6 +35,11 @@ export interface AccountRow {
   updated_at: string;
 }
 
+const DEFAULT_LIST_ACCOUNTS_LIMIT = 200;
+const MAX_LIST_ACCOUNTS_LIMIT = 500;
+
+type AccountSummaryRow = Omit<AccountRow, 'token_enc' | 'token_key_version'>;
+
 export class AccountService {
   private readonly runtime: RuntimeContext;
 
@@ -42,28 +47,59 @@ export class AccountService {
     this.runtime = runtime;
   }
 
-  async listAccounts() {
-    const rows = await this.runtime.db.query<AccountRow>(
-      'SELECT * FROM accounts ORDER BY created_at DESC',
+  async listAccounts(options?: { limit?: number; offset?: number }) {
+    const limit = Math.max(
+      1,
+      Math.min(MAX_LIST_ACCOUNTS_LIMIT, Math.trunc(options?.limit ?? DEFAULT_LIST_ACCOUNTS_LIMIT)),
     );
-    const orgLinks = await this.runtime.db.query<{
-      account_id: string;
-      organization_id: string;
-      fly_org_slug: string;
-      name: string;
-      plan_name: string | null;
-      billing_status: string | null;
-    }>(
-      `SELECT ao.account_id, o.id AS organization_id, o.fly_org_slug, o.name, o.plan_name, o.billing_status
-       FROM account_organizations ao
-       JOIN organizations o ON o.id = ao.organization_id`,
+    const offset = Math.max(0, Math.trunc(options?.offset ?? 0));
+
+    const rows = await this.runtime.db.query<AccountSummaryRow>(
+      `SELECT id, name, email, token_type, token_scopes, token_expires_at,
+              enabled, tags, group_name, notes, proxy_id,
+              sync_interval_sec, billing_interval_sec, notify_policy,
+              status, last_connected_at, last_synced_at, last_error,
+              created_at, updated_at
+       FROM accounts
+       ORDER BY created_at DESC
+       LIMIT ? OFFSET ?`,
+      [limit, offset],
     );
 
-    const orgsByAcc = new Map<string, typeof orgLinks>();
-    for (const link of orgLinks) {
-      const list = orgsByAcc.get(link.account_id) ?? [];
-      list.push(link);
-      orgsByAcc.set(link.account_id, list);
+    const orgsByAcc = new Map<
+      string,
+      Array<{
+        account_id: string;
+        organization_id: string;
+        fly_org_slug: string;
+        name: string;
+        plan_name: string | null;
+        billing_status: string | null;
+      }>
+    >();
+
+    if (rows.length > 0) {
+      const placeholders = rows.map(() => '?').join(', ');
+      const orgLinks = await this.runtime.db.query<{
+        account_id: string;
+        organization_id: string;
+        fly_org_slug: string;
+        name: string;
+        plan_name: string | null;
+        billing_status: string | null;
+      }>(
+        `SELECT ao.account_id, o.id AS organization_id, o.fly_org_slug, o.name, o.plan_name, o.billing_status
+         FROM account_organizations ao
+         JOIN organizations o ON o.id = ao.organization_id
+         WHERE ao.account_id IN (${placeholders})`,
+        rows.map((r) => r.id),
+      );
+
+      for (const link of orgLinks) {
+        const list = orgsByAcc.get(link.account_id) ?? [];
+        list.push(link);
+        orgsByAcc.set(link.account_id, list);
+      }
     }
 
     return rows.map((r) => ({
@@ -275,7 +311,7 @@ export class AccountService {
       if (err instanceof AppError && err.code === 'UNAUTHORIZED') {
         await this.runtime.db.execute(
           `UPDATE accounts SET status = 'unauthorized', last_error = ?, updated_at = ? WHERE id = ?`,
-          [err.message, nowIso(), accountId],
+          [redactSensitiveText(err.message), nowIso(), accountId],
         );
         throw err;
       }
@@ -418,11 +454,12 @@ export class AccountService {
     const cfg = await this.getProxyConfig(id);
     if (!cfg) throw new AppError('NOT_FOUND', 'Proxy not found', 404);
     const res = await this.runtime.transport.testProxy(cfg);
+    const safeError = res.error ? redactSensitiveText(res.error) : null;
     await this.runtime.db.execute(
       `UPDATE proxies SET status = ?, last_latency_ms = ?, last_checked_at = ?, last_error = ?, updated_at = ? WHERE id = ?`,
-      [res.ok ? 'healthy' : 'unhealthy', res.latencyMs, nowIso(), res.error ?? null, nowIso(), id],
+      [res.ok ? 'healthy' : 'unhealthy', res.latencyMs, nowIso(), safeError, nowIso(), id],
     );
-    return res;
+    return safeError !== null ? { ...res, error: safeError } : res;
   }
 
   async deleteProxy(id: string) {

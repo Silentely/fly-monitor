@@ -1,4 +1,5 @@
 import { AppError, generateId, nowIso, type RuntimeContext } from '@fly-monitor/shared';
+import { redactSensitiveText } from '@fly-monitor/security';
 import type { AccountService } from './accounts.js';
 import type { ResourceBudgetManager } from './budget.js';
 
@@ -171,15 +172,19 @@ export class MonitoringService {
           slice.map(async (item) => {
             try {
               const res = await client.queryPrometheus(orgSlug, item.promql);
-              return { key: item.key, result: res.data.data?.result ?? [] };
+              return { key: item.key, result: res.data.data?.result ?? [], rateLimited: false };
             } catch (err) {
-              errors.push(`${item.key}: ${err instanceof Error ? err.message : String(err)}`);
-              return { key: item.key, result: [] };
+              const rawMsg = err instanceof Error ? err.message : String(err);
+              errors.push(`${item.key}: ${redactSensitiveText(rawMsg)}`);
+              const rateLimited = err instanceof AppError && err.code === 'RATE_LIMITED';
+              return { key: item.key, result: [], rateLimited };
             }
           }),
         );
 
-        for (const { key, result } of results) {
+        let hitRateLimit = false;
+        for (const { key, result, rateLimited } of results) {
+          if (rateLimited) hitRateLimit = true;
           for (const sample of result) {
             const appName = sample.metric?.app?.trim();
             if (!appName) continue;
@@ -196,6 +201,11 @@ export class MonitoringService {
             else if (key === 'httpReq') bucket.httpReq = Math.max(0, Math.round(rawVal));
             else if (key === 'httpErr') bucket.httpErr = Math.max(0, Math.round(rawVal));
           }
+        }
+
+        // Stop remaining batches immediately when upstream rate-limits Prometheus queries
+        if (hitRateLimit) {
+          break;
         }
       }
 

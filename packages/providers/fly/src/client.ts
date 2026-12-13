@@ -37,6 +37,77 @@ export function formatFlyAuthHeader(token: string): string {
   return `Bearer ${trimmed}`;
 }
 
+const MAX_RETRY_DELAY_MS = 3_000;
+
+export function parseRetryAfterMs(retryAfter?: string, nowMs = Date.now()): number | null {
+  const raw = retryAfter?.trim();
+  if (!raw) return null;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const seconds = Number(raw);
+    return Number.isFinite(seconds) ? Math.max(0, Math.round(seconds * 1000)) : null;
+  }
+  const parsedDate = Date.parse(raw);
+  if (Number.isFinite(parsedDate)) {
+    return Math.max(0, parsedDate - nowMs);
+  }
+  return null;
+}
+
+export function computeRetryDelayMs(
+  status: number,
+  attempt: number,
+  retryAfter?: string,
+  randomFn: () => number = Math.random,
+): number {
+  const headerMs = status === 429 ? parseRetryAfterMs(retryAfter) : null;
+  const baseMs =
+    headerMs !== null
+      ? Math.min(MAX_RETRY_DELAY_MS, headerMs)
+      : Math.min(MAX_RETRY_DELAY_MS, 300 * Math.pow(2, Math.max(0, attempt - 1)));
+
+  const jitterWindow = Math.min(250, Math.max(50, Math.round(baseMs * 0.2)));
+  const jitter = Math.floor(Math.max(0, Math.min(1, randomFn())) * jitterWindow);
+
+  if (baseMs === 0) {
+    return Math.max(1, jitter);
+  }
+  if (baseMs + jitter <= MAX_RETRY_DELAY_MS) {
+    return baseMs + jitter;
+  }
+  return Math.max(1, MAX_RETRY_DELAY_MS - jitter);
+}
+
+function createAbortError(signal?: AbortSignal): Error {
+  if (signal?.reason instanceof Error) {
+    return signal.reason;
+  }
+  const err = new Error('The request was aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  return err instanceof Error && err.name === 'AbortError';
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError(signal));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export class FlyApiClient {
   private readonly token: string;
   private readonly transport: AccountTransport;
@@ -62,7 +133,12 @@ export class FlyApiClient {
     headers?: Record<string, string>;
     timeoutMs?: number;
     maxRetries?: number;
+    signal?: AbortSignal;
   }): Promise<FlyRequestResult<T>> {
+    if (opts.signal?.aborted) {
+      throw createAbortError(opts.signal);
+    }
+
     const method = opts.method ?? 'GET';
     const base = (opts.baseUrl ?? FLY_BASE_URLS.machines).replace(/\/$/, '');
     const url = new URL(opts.path.startsWith('http') ? opts.path : `${base}${opts.path}`);
@@ -75,14 +151,15 @@ export class FlyApiClient {
     }
 
     const fullUrl = url.toString();
-    // Deduplicate concurrent identical GET requests
-    if (method === 'GET' && !opts.headers) {
+    // Deduplicate concurrent identical GET requests when no caller-scoped signal/headers are attached
+    const canDeduplicate = method === 'GET' && !opts.headers && !opts.signal;
+    if (canDeduplicate) {
       const existing = this.inFlightGets.get(fullUrl);
       if (existing) return existing as Promise<FlyRequestResult<T>>;
     }
 
     const execPromise = this.executeWithRetry<T>(fullUrl, method, opts);
-    if (method === 'GET' && !opts.headers) {
+    if (canDeduplicate) {
       this.inFlightGets.set(fullUrl, execPromise as Promise<FlyRequestResult<unknown>>);
       const cleanup = () => {
         this.inFlightGets.delete(fullUrl);
@@ -100,6 +177,7 @@ export class FlyApiClient {
       headers?: Record<string, string>;
       timeoutMs?: number;
       maxRetries?: number;
+      signal?: AbortSignal;
     },
   ): Promise<FlyRequestResult<T>> {
     // Only retry safe idempotent GET requests automatically
@@ -107,6 +185,9 @@ export class FlyApiClient {
     let lastError: unknown;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (opts.signal?.aborted) {
+        throw createAbortError(opts.signal);
+      }
       try {
         const headers: Record<string, string> = {
           Authorization: formatFlyAuthHeader(this.token),
@@ -127,6 +208,7 @@ export class FlyApiClient {
           body: bodyStr,
           timeoutMs: opts.timeoutMs ?? this.defaultTimeoutMs,
           maxResponseBytes: this.maxResponseBytes,
+          signal: opts.signal,
           proxy: this.proxy,
         });
 
@@ -148,19 +230,29 @@ export class FlyApiClient {
 
         const err = this.classifyHttpError(res.status, res.bodyText, requestId, res.headers['retry-after']);
         if (attempt < maxAttempts && (res.status === 429 || res.status >= 500)) {
-          const retryDelay = Math.min(2_000, 300 * attempt);
-          await new Promise((r) => setTimeout(r, retryDelay));
+          const retryDelay = computeRetryDelayMs(res.status, attempt, res.headers['retry-after']);
+          await sleepWithSignal(retryDelay, opts.signal);
           lastError = err;
           continue;
         }
         throw err;
       } catch (err) {
         lastError = err;
+        if (isAbortError(err, opts.signal)) {
+          throw err;
+        }
         if (err instanceof AppError && !['UPSTREAM_ERROR', 'UPSTREAM_TIMEOUT', 'RATE_LIMITED'].includes(err.code)) {
           throw err;
         }
         if (attempt >= maxAttempts) throw err;
-        await new Promise((r) => setTimeout(r, 300 * attempt));
+        const retryDelay = computeRetryDelayMs(
+          err instanceof AppError && err.code === 'RATE_LIMITED' ? 429 : 502,
+          attempt,
+          err instanceof AppError && typeof err.details?.retryAfter === 'string'
+            ? err.details.retryAfter
+            : undefined,
+        );
+        await sleepWithSignal(retryDelay, opts.signal);
       }
     }
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Activity, RefreshCw } from 'lucide-react';
 import { apiRequest, formatBytes } from '../lib/api';
 import { t, translateKnownBackendText, type Locale } from '../lib/i18n';
@@ -10,6 +10,10 @@ interface AppOpt {
   org_slug: string;
 }
 
+function isAbortError(err: unknown): boolean {
+  return (err instanceof DOMException || err instanceof Error) && err.name === 'AbortError';
+}
+
 export function MonitoringPage({ locale }: { locale: Locale }) {
   const [apps, setApps] = useState<AppOpt[]>([]);
   const [selected, setSelected] = useState('');
@@ -18,32 +22,53 @@ export function MonitoringPage({ locale }: { locale: Locale }) {
   const [series, setSeries] = useState<Array<{ labels: Record<string, string>; points: Array<{ t: number; v: number }> }>>([]);
   const [note, setNote] = useState<string | null>(null);
   const [traffic, setTraffic] = useState<{ totalRxBytes: number; totalTxBytes: number; disclaimer: string; apps: Array<{ app_name: string; org_slug: string; rx_bytes: number; tx_bytes: number }> } | null>(null);
+  const [querying, setQuerying] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const queryAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    void apiRequest<{ items: AppOpt[] }>('/api/v1/apps')
+    const controller = new AbortController();
+    void apiRequest<{ items: AppOpt[] }>('/api/v1/apps', { signal: controller.signal })
       .then((r) => {
         setApps(r.items);
         if (r.items[0]) setSelected(r.items[0].app_name);
       })
-      .catch((err) => setError(err instanceof Error ? err.message : String(err)));
-    void apiRequest<typeof traffic>('/api/v1/monitoring/traffic?days=30')
+      .catch((err) => {
+        if (!isAbortError(err)) setError(err instanceof Error ? err.message : String(err));
+      });
+    void apiRequest<typeof traffic>('/api/v1/monitoring/traffic?days=30', { signal: controller.signal })
       .then(setTraffic)
-      .catch((err) => setError(err instanceof Error ? err.message : String(err)));
+      .catch((err) => {
+        if (!isAbortError(err)) setError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      controller.abort();
+      queryAbortRef.current?.abort();
+    };
   }, []);
 
   const runQuery = async () => {
     const app = apps.find((a) => a.app_name === selected);
-    if (!app) return;
+    if (!app || querying) return;
+    queryAbortRef.current?.abort();
+    const controller = new AbortController();
+    queryAbortRef.current = controller;
     setError(null);
+    setQuerying(true);
     try {
       const res = await apiRequest<{ series: typeof series; note?: string }>(
         `/api/v1/monitoring/query?accountId=${encodeURIComponent(app.account_id)}&orgSlug=${encodeURIComponent(app.org_slug)}&appName=${encodeURIComponent(app.app_name)}&metric=${metric}&window=${windowRange}`,
+        { signal: controller.signal },
       );
       setSeries(res.series);
       setNote(res.note ?? null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (!isAbortError(err)) setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (queryAbortRef.current === controller) {
+        queryAbortRef.current = null;
+      }
+      setQuerying(false);
     }
   };
 
@@ -87,7 +112,7 @@ export function MonitoringPage({ locale }: { locale: Locale }) {
             </select>
           </div>
           <div>
-            <button className="btn btn-primary" onClick={runQuery} disabled={!selected}>
+            <button className="btn btn-primary" onClick={runQuery} disabled={!selected || querying}>
               <RefreshCw size={14} /> {t(locale, 'monitoringQueryBtn')}
             </button>
           </div>

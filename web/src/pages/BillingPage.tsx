@@ -37,40 +37,56 @@ interface BillingOverview {
   }>;
 }
 
+function isAbortError(err: unknown): boolean {
+  return (err instanceof DOMException || err instanceof Error) && err.name === 'AbortError';
+}
+
 export function BillingPage({ locale }: { locale: Locale }) {
   const [data, setData] = useState<BillingOverview | null>(null);
   const [budgetName, setBudgetName] = useState('');
   const [scopeId, setScopeId] = useState('');
   const [limitUsd, setLimitUsd] = useState('5');
   const [showBudget, setShowBudget] = useState(false);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'info' | 'err'; text: string } | null>(null);
 
-  const load = async () => {
+  const load = async (signal?: AbortSignal) => {
     try {
-      setData(await apiRequest<BillingOverview>('/api/v1/billing/overview'));
+      setData(await apiRequest<BillingOverview>('/api/v1/billing/overview', { signal }));
     } catch (err) {
+      if (isAbortError(err)) return;
       setFeedback({ type: 'err', text: err instanceof Error ? err.message : String(err) });
     }
   };
 
   useEffect(() => {
-    void load();
+    const controller = new AbortController();
+    void load(controller.signal);
+    return () => controller.abort();
   }, []);
 
   const syncOrg = async (accountId: string, orgSlug: string) => {
+    const key = `sync:${accountId}:${orgSlug}`;
+    if (busyKey === key) return;
     setFeedback(null);
+    setBusyKey(key);
     try {
       await apiRequest('/api/v1/billing/sync', { method: 'POST', body: { accountId, orgSlug } });
       setFeedback({ type: 'info', text: t(locale, 'billingSyncDone', { org: orgSlug }) });
       await load();
     } catch (err) {
       setFeedback({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusyKey((prev) => (prev === key ? null : prev));
     }
   };
 
   const createBudget = async (e: React.FormEvent) => {
     e.preventDefault();
+    const key = 'budget:create';
+    if (busyKey === key) return;
     setFeedback(null);
+    setBusyKey(key);
     try {
       await apiRequest('/api/v1/billing/budgets', {
         method: 'POST',
@@ -89,18 +105,25 @@ export function BillingPage({ locale }: { locale: Locale }) {
       await load();
     } catch (err) {
       setFeedback({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusyKey((prev) => (prev === key ? null : prev));
     }
   };
 
   const deleteBudget = async (id: string, name: string) => {
+    const key = `budget:delete:${id}`;
+    if (busyKey === key) return;
     if (!window.confirm(t(locale, 'billingBudgetDeleteConfirm', { name }))) return;
     setFeedback(null);
+    setBusyKey(key);
     try {
       await apiRequest(`/api/v1/billing/budgets/${id}`, { method: 'DELETE' });
       setFeedback({ type: 'info', text: t(locale, 'billingBudgetDeleted') });
       await load();
     } catch (err) {
       setFeedback({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusyKey((prev) => (prev === key ? null : prev));
     }
   };
 
@@ -165,8 +188,12 @@ export function BillingPage({ locale }: { locale: Locale }) {
             {t(locale, 'billingSoftNote')}
           </p>
           <div style={{ display: 'flex', gap: 8 }}>
-            <button className="btn btn-primary" type="submit">{t(locale, 'billingSaveBudgetBtn')}</button>
-            <button className="btn" type="button" onClick={() => setShowBudget(false)}>{t(locale, 'cancel')}</button>
+            <button className="btn btn-primary" type="submit" disabled={busyKey === 'budget:create'}>
+              {t(locale, 'billingSaveBudgetBtn')}
+            </button>
+            <button className="btn" type="button" onClick={() => setShowBudget(false)} disabled={busyKey === 'budget:create'}>
+              {t(locale, 'cancel')}
+            </button>
           </div>
         </form>
       )}
@@ -223,7 +250,11 @@ export function BillingPage({ locale }: { locale: Locale }) {
                   </td>
                   <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                     <div style={{ display: 'inline-flex', gap: 6 }}>
-                      <button className="btn btn-sm" onClick={() => syncOrg(org.accountId, org.orgSlug)}>
+                      <button
+                        className="btn btn-sm"
+                        onClick={() => syncOrg(org.accountId, org.orgSlug)}
+                        disabled={busyKey === `sync:${org.accountId}:${org.orgSlug}`}
+                      >
                         <RefreshCw size={12} /> {t(locale, 'billingSyncBtn')}
                       </button>
                       <a
@@ -280,6 +311,7 @@ export function BillingPage({ locale }: { locale: Locale }) {
                       <button
                         className="btn btn-sm btn-danger"
                         onClick={() => deleteBudget(b.id, b.name)}
+                        disabled={busyKey === `budget:delete:${b.id}`}
                         title={t(locale, 'delete')}
                         aria-label={t(locale, 'delete')}
                       >

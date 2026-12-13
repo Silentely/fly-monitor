@@ -8,6 +8,7 @@ import {
   verifyHmacToken,
   assertSafeExternalUrl,
   redactSensitiveText,
+  redactSensitiveValue,
 } from '../packages/security/src/index.js';
 
 describe('Security & Crypto', () => {
@@ -61,5 +62,40 @@ describe('Security & Crypto', () => {
     expect(redacted).not.toContain('fm2_abc12345678901234567890');
     expect(redacted).not.toContain('p4ssw0rd');
     expect(redacted).toContain('[REDACTED]');
+  });
+
+  it('redacts URL-encoded Bearer/FlyV1/query/proxy credentials', () => {
+    const raw =
+      'https://api.example.com?auth=Bearer%20eyJhbGciOiJIUzI1NiJ9.secret&fly=FlyV1%20tok_987654321&token%3Dmy_raw_tok&proxy=https%3A%2F%2Falice%3As3cr3t%40proxy.example.com';
+    const redacted = redactSensitiveText(raw);
+    expect(redacted).not.toContain('eyJhbGciOiJIUzI1NiJ9.secret');
+    expect(redacted).not.toContain('tok_987654321');
+    expect(redacted).not.toContain('my_raw_tok');
+    expect(redacted).not.toContain('s3cr3t');
+    expect(redacted).toContain('Bearer [REDACTED]');
+    expect(redacted).toContain('FlyV1 [REDACTED]');
+  });
+
+  it('recursively redacts sensitive values in nested objects, arrays, and circular references', () => {
+    const nested: Record<string, unknown> = {
+      upstreamStatus: 401,
+      authorization: 'Bearer raw-secret-value',
+      nested: {
+        message: 'failed with Bearer%20encodedSecret123',
+        items: ['ok', { password: 'hidden-password', note: 'FlyV1 fm2_1234567890abcdef' }],
+      },
+    };
+    nested.self = nested;
+
+    const redacted = redactSensitiveValue(nested) as Record<string, unknown>;
+    expect(redacted.upstreamStatus).toBe(401);
+    expect(redacted.authorization).toBe('[REDACTED]');
+    expect(redacted.self).toBe('[Circular]');
+    const inner = redacted.nested as { message: string; items: unknown[] };
+    expect(inner.message).not.toContain('encodedSecret123');
+    expect(inner.items[1]).toEqual({
+      password: '[REDACTED]',
+      note: 'FlyV1 [REDACTED]',
+    });
   });
 });

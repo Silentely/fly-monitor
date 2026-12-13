@@ -108,6 +108,7 @@ export function AppsPage({ locale }: { locale: Locale }) {
   const [deployImage, setDeployImage] = useState('');
   const [deployRef, setDeployRef] = useState('');
   const [pullingLatest, setPullingLatest] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
   const [showCreate, setShowCreate] = useState(false);
   const [newAppAccountId, setNewAppAccountId] = useState('');
   const [newAppOrgSlug, setNewAppOrgSlug] = useState('');
@@ -131,7 +132,8 @@ export function AppsPage({ locale }: { locale: Locale }) {
   }, [search]);
 
   useEffect(() => {
-    void apiRequest<{ items: AccountOpt[] }>('/api/v1/accounts')
+    const controller = new AbortController();
+    void apiRequest<{ items: AccountOpt[] }>('/api/v1/accounts', { signal: controller.signal })
       .then((res) => {
         setAccounts(res.items);
         if (res.items[0]) {
@@ -141,7 +143,11 @@ export function AppsPage({ locale }: { locale: Locale }) {
           }
         }
       })
-      .catch(() => {});
+      .catch((err) => {
+        if ((err instanceof DOMException || err instanceof Error) && err.name === 'AbortError') return;
+        setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+      });
+    return () => controller.abort();
   }, []);
 
   const openApp = async (appName: string, keepSubTab = false) => {
@@ -162,7 +168,9 @@ export function AppsPage({ locale }: { locale: Locale }) {
 
   const handleCreateApp = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busyAction === 'create-app') return;
     setMsg(null);
+    setBusyAction('create-app');
     try {
       await apiRequest('/api/v1/apps', {
         method: 'POST',
@@ -174,15 +182,18 @@ export function AppsPage({ locale }: { locale: Locale }) {
       await loadApps();
     } catch (err) {
       setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusyAction((prev) => (prev === 'create-app' ? null : prev));
     }
   };
 
   const handleDeleteApp = async () => {
-    if (!detail) return;
+    if (!detail || busyAction === 'delete-app') return;
     const appName = detail.app.app_name;
     const typed = window.prompt(t(locale, 'appsDeletePrompt', { app: appName }));
     if (typed !== appName) return;
     setMsg(null);
+    setBusyAction('delete-app');
     try {
       await apiRequest(`/api/v1/apps/${encodeURIComponent(appName)}?accountId=${encodeURIComponent(detail.app.account_id)}`, {
         method: 'DELETE',
@@ -193,6 +204,8 @@ export function AppsPage({ locale }: { locale: Locale }) {
       await loadApps();
     } catch (err) {
       setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusyAction((prev) => (prev === 'delete-app' ? null : prev));
     }
   };
 
@@ -200,7 +213,8 @@ export function AppsPage({ locale }: { locale: Locale }) {
     machineId: string,
     action: 'start' | 'stop' | 'restart' | 'suspend' | 'cordon' | 'uncordon',
   ) => {
-    if (!detail) return;
+    const key = `machine:${machineId}`;
+    if (!detail || busyAction === key) return;
     const actionLabelMap = {
       start: t(locale, 'appsActionStart'),
       stop: t(locale, 'appsActionStop'),
@@ -217,6 +231,7 @@ export function AppsPage({ locale }: { locale: Locale }) {
       return;
     }
     setMsg(null);
+    setBusyAction(key);
     try {
       await apiRequest(`/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/machines/${machineId}/action`, {
         method: 'POST',
@@ -226,13 +241,17 @@ export function AppsPage({ locale }: { locale: Locale }) {
       await openApp(detail.app.app_name, true);
     } catch (err) {
       setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusyAction((prev) => (prev === key ? null : prev));
     }
   };
 
   const cloneMachine = async (machineId: string) => {
-    if (!detail) return;
+    const key = `machine:${machineId}`;
+    if (!detail || busyAction === key) return;
     if (!window.confirm(t(locale, 'appsConfirmClone', { id: machineId, app: detail.app.app_name }))) return;
     setMsg(null);
+    setBusyAction(key);
     try {
       await apiRequest(`/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/machines/${machineId}/clone`, {
         method: 'POST',
@@ -242,12 +261,15 @@ export function AppsPage({ locale }: { locale: Locale }) {
       await openApp(detail.app.app_name, true);
     } catch (err) {
       setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusyAction((prev) => (prev === key ? null : prev));
     }
   };
 
   const loadLogs = async (append = false) => {
-    if (!detail) return;
+    if (!detail || busyAction === 'logs') return;
     setMsg(null);
+    setBusyAction('logs');
     try {
       const qs = new URLSearchParams({ accountId: detail.app.account_id });
       if (append && logsNextToken) qs.set('nextToken', logsNextToken);
@@ -258,6 +280,8 @@ export function AppsPage({ locale }: { locale: Locale }) {
       setLogsNextToken(res.nextToken ?? null);
     } catch (err) {
       setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusyAction((prev) => (prev === 'logs' ? null : prev));
     }
   };
 
@@ -276,8 +300,9 @@ export function AppsPage({ locale }: { locale: Locale }) {
 
   const handleSetSecret = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!detail || !secretKey.trim()) return;
+    if (!detail || !secretKey.trim() || busyAction === 'secret:set') return;
     setMsg(null);
+    setBusyAction('secret:set');
     try {
       await apiRequest(`/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/secrets`, {
         method: 'POST',
@@ -289,13 +314,17 @@ export function AppsPage({ locale }: { locale: Locale }) {
       await loadSecrets();
     } catch (err) {
       setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusyAction((prev) => (prev === 'secret:set' ? null : prev));
     }
   };
 
   const handleDeleteSecret = async (key: string) => {
-    if (!detail) return;
+    const actionKey = `secret:delete:${key}`;
+    if (!detail || busyAction === actionKey) return;
     if (!window.confirm(t(locale, 'appsSecretDeleteConfirm', { key, app: detail.app.app_name }))) return;
     setMsg(null);
+    setBusyAction(actionKey);
     try {
       await apiRequest(
         `/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/secrets/${encodeURIComponent(key)}?accountId=${encodeURIComponent(detail.app.account_id)}`,
@@ -305,6 +334,8 @@ export function AppsPage({ locale }: { locale: Locale }) {
       await loadSecrets();
     } catch (err) {
       setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusyAction((prev) => (prev === actionKey ? null : prev));
     }
   };
 
@@ -343,9 +374,10 @@ export function AppsPage({ locale }: { locale: Locale }) {
 
   const triggerDeploy = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!detail) return;
+    if (!detail || busyAction === 'deploy') return;
     if (!window.confirm(t(locale, 'appsDeployConfirm', { app: detail.app.app_name }))) return;
     setMsg(null);
+    setBusyAction('deploy');
     try {
       await apiRequest(`/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/deployments`, {
         method: 'POST',
@@ -363,6 +395,8 @@ export function AppsPage({ locale }: { locale: Locale }) {
       await loadDeployments();
     } catch (err) {
       setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusyAction((prev) => (prev === 'deploy' ? null : prev));
     }
   };
 
@@ -424,9 +458,10 @@ export function AppsPage({ locale }: { locale: Locale }) {
   };
 
   const triggerRollback = async (targetImage: string) => {
-    if (!detail) return;
+    if (!detail || busyAction === 'rollback') return;
     if (!window.confirm(t(locale, 'appsDeployRollbackConfirm', { app: detail.app.app_name, image: targetImage }))) return;
     setMsg(null);
+    setBusyAction('rollback');
     try {
       await apiRequest(`/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/deployments`, {
         method: 'POST',
@@ -441,12 +476,16 @@ export function AppsPage({ locale }: { locale: Locale }) {
       await loadDeployments();
     } catch (err) {
       setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusyAction((prev) => (prev === 'rollback' ? null : prev));
     }
   };
 
   const remoteDeployAction = async (deploymentId: string, action: 'retry' | 'cancel') => {
-    if (!detail) return;
+    const key = `remote-deploy:${deploymentId}`;
+    if (!detail || busyAction === key) return;
     setMsg(null);
+    setBusyAction(key);
     try {
       await apiRequest(`/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/deployments/${encodeURIComponent(deploymentId)}/${action}`, {
         method: 'POST',
@@ -456,6 +495,8 @@ export function AppsPage({ locale }: { locale: Locale }) {
       await loadDeployments();
     } catch (err) {
       setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusyAction((prev) => (prev === key ? null : prev));
     }
   };
 
@@ -526,8 +567,12 @@ export function AppsPage({ locale }: { locale: Locale }) {
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
-            <button className="btn btn-primary" type="submit">{t(locale, 'appsCreateSubmitBtn')}</button>
-            <button className="btn" type="button" onClick={() => setShowCreate(false)}>{t(locale, 'cancel')}</button>
+            <button className="btn btn-primary" type="submit" disabled={busyAction === 'create-app'}>
+              {t(locale, 'appsCreateSubmitBtn')}
+            </button>
+            <button className="btn" type="button" onClick={() => setShowCreate(false)} disabled={busyAction === 'create-app'}>
+              {t(locale, 'cancel')}
+            </button>
           </div>
         </form>
       )}
@@ -613,7 +658,7 @@ export function AppsPage({ locale }: { locale: Locale }) {
                   {t(locale, 'appsFlyDashboard')} <ExternalLink size={12} />
                 </a>
               )}
-              <button className="btn btn-sm btn-danger" onClick={handleDeleteApp}>
+              <button className="btn btn-sm btn-danger" onClick={handleDeleteApp} disabled={busyAction === 'delete-app'}>
                 <Trash2 size={12} /> {t(locale, 'appsDeleteBtn')}
               </button>
             </div>
@@ -678,13 +723,13 @@ export function AppsPage({ locale }: { locale: Locale }) {
                       <td className="mono">{m.cpus ?? '?'} vCPU · {m.memory_mb ?? '?'} MB</td>
                       <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                         <div style={{ display: 'inline-flex', gap: 4 }}>
-                          <button className="btn btn-sm" onClick={() => machineAction(m.machine_id, 'start')} title={t(locale, 'appsActionStart')} aria-label={t(locale, 'appsActionStart')}><Play size={12} /></button>
-                          <button className="btn btn-sm" onClick={() => machineAction(m.machine_id, 'restart')} title={t(locale, 'appsActionRestart')} aria-label={t(locale, 'appsActionRestart')}><RotateCw size={12} /></button>
-                          <button className="btn btn-sm" onClick={() => machineAction(m.machine_id, 'suspend')} title={t(locale, 'appsActionSuspend')} aria-label={t(locale, 'appsActionSuspend')}><Pause size={12} /></button>
-                          <button className="btn btn-sm" onClick={() => machineAction(m.machine_id, 'cordon')} title={t(locale, 'appsActionCordon')} aria-label={t(locale, 'appsActionCordon')}><ShieldOff size={12} /></button>
-                          <button className="btn btn-sm" onClick={() => machineAction(m.machine_id, 'uncordon')} title={t(locale, 'appsActionUncordon')} aria-label={t(locale, 'appsActionUncordon')}><ShieldCheck size={12} /></button>
-                          <button className="btn btn-sm" onClick={() => cloneMachine(m.machine_id)} title={t(locale, 'appsActionClone')} aria-label={t(locale, 'appsActionClone')}><Copy size={12} /></button>
-                          <button className="btn btn-sm btn-danger" onClick={() => machineAction(m.machine_id, 'stop')} title={t(locale, 'appsActionStop')} aria-label={t(locale, 'appsActionStop')}><Square size={12} /></button>
+                          <button className="btn btn-sm" onClick={() => machineAction(m.machine_id, 'start')} disabled={busyAction === `machine:${m.machine_id}`} title={t(locale, 'appsActionStart')} aria-label={t(locale, 'appsActionStart')}><Play size={12} /></button>
+                          <button className="btn btn-sm" onClick={() => machineAction(m.machine_id, 'restart')} disabled={busyAction === `machine:${m.machine_id}`} title={t(locale, 'appsActionRestart')} aria-label={t(locale, 'appsActionRestart')}><RotateCw size={12} /></button>
+                          <button className="btn btn-sm" onClick={() => machineAction(m.machine_id, 'suspend')} disabled={busyAction === `machine:${m.machine_id}`} title={t(locale, 'appsActionSuspend')} aria-label={t(locale, 'appsActionSuspend')}><Pause size={12} /></button>
+                          <button className="btn btn-sm" onClick={() => machineAction(m.machine_id, 'cordon')} disabled={busyAction === `machine:${m.machine_id}`} title={t(locale, 'appsActionCordon')} aria-label={t(locale, 'appsActionCordon')}><ShieldOff size={12} /></button>
+                          <button className="btn btn-sm" onClick={() => machineAction(m.machine_id, 'uncordon')} disabled={busyAction === `machine:${m.machine_id}`} title={t(locale, 'appsActionUncordon')} aria-label={t(locale, 'appsActionUncordon')}><ShieldCheck size={12} /></button>
+                          <button className="btn btn-sm" onClick={() => cloneMachine(m.machine_id)} disabled={busyAction === `machine:${m.machine_id}`} title={t(locale, 'appsActionClone')} aria-label={t(locale, 'appsActionClone')}><Copy size={12} /></button>
+                          <button className="btn btn-sm btn-danger" onClick={() => machineAction(m.machine_id, 'stop')} disabled={busyAction === `machine:${m.machine_id}`} title={t(locale, 'appsActionStop')} aria-label={t(locale, 'appsActionStop')}><Square size={12} /></button>
                         </div>
                       </td>
                     </tr>
@@ -781,7 +826,9 @@ export function AppsPage({ locale }: { locale: Locale }) {
                   placeholder={t(locale, 'appsSecretValueLabel')}
                   required
                 />
-                <button className="btn btn-primary" type="submit">{t(locale, 'appsSecretSetBtn')}</button>
+                <button className="btn btn-primary" type="submit" disabled={busyAction === 'secret:set'}>
+                  {t(locale, 'appsSecretSetBtn')}
+                </button>
               </form>
               <div className="table-wrap">
                 <table>
@@ -802,7 +849,7 @@ export function AppsPage({ locale }: { locale: Locale }) {
                         <td className="mono" style={{ fontSize: 11 }}>{s.digest ?? '—'}</td>
                         <td>{formatRelativeTime(s.created_at, locale)}</td>
                         <td style={{ textAlign: 'right' }}>
-                          <button className="btn btn-sm btn-danger" onClick={() => handleDeleteSecret(s.name)} title={t(locale, 'delete')} aria-label={t(locale, 'delete')}>
+                          <button className="btn btn-sm btn-danger" onClick={() => handleDeleteSecret(s.name)} disabled={busyAction === `secret:delete:${s.name}`} title={t(locale, 'delete')} aria-label={t(locale, 'delete')}>
                             <Trash2 size={12} />
                           </button>
                         </td>
@@ -817,9 +864,9 @@ export function AppsPage({ locale }: { locale: Locale }) {
           {subTab === 'logs' && (
             <div>
               <div style={{ marginBottom: 10, display: 'flex', gap: 8 }}>
-                <button className="btn btn-sm" onClick={() => loadLogs(false)}>{t(locale, 'appsPollLogsBtn')}</button>
+                <button className="btn btn-sm" onClick={() => loadLogs(false)} disabled={busyAction === 'logs'}>{t(locale, 'appsPollLogsBtn')}</button>
                 {logsNextToken && (
-                  <button className="btn btn-sm" onClick={() => loadLogs(true)}>{t(locale, 'appsLogsLoadMoreBtn')}</button>
+                  <button className="btn btn-sm" onClick={() => loadLogs(true)} disabled={busyAction === 'logs'}>{t(locale, 'appsLogsLoadMoreBtn')}</button>
                 )}
               </div>
               <pre className="code-block mono">
@@ -845,7 +892,9 @@ export function AppsPage({ locale }: { locale: Locale }) {
                   </div>
                 </div>
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                  <button className="btn btn-primary" type="submit">{t(locale, 'appsDeployTriggerBtn')}</button>
+                  <button className="btn btn-primary" type="submit" disabled={busyAction === 'deploy'}>
+                    {t(locale, 'appsDeployTriggerBtn')}
+                  </button>
                   <button
                     type="button"
                     className="btn"
@@ -860,7 +909,7 @@ export function AppsPage({ locale }: { locale: Locale }) {
                     <RefreshCw size={13} /> {pullingLatest ? t(locale, 'appsPullLatestChecking') : t(locale, 'appsPullLatestBtn')}
                   </button>
                   {previousRollbackImage && (
-                    <button type="button" className="btn" onClick={() => triggerRollback(previousRollbackImage)}>
+                    <button type="button" className="btn" onClick={() => triggerRollback(previousRollbackImage)} disabled={busyAction === 'rollback'}>
                       <RotateCcw size={13} /> {t(locale, 'appsDeployRollbackBtn')} ({previousRollbackImage})
                     </button>
                   )}
@@ -928,9 +977,9 @@ export function AppsPage({ locale }: { locale: Locale }) {
                                 <td><span className="badge badge-neutral">{translateStatus(locale, rStatus)}</span></td>
                                 <td style={{ textAlign: 'right' }}>
                                   <div style={{ display: 'inline-flex', gap: 6 }}>
-                                    <button className="btn btn-sm" onClick={() => remoteDeployAction(rId, 'retry')}>{t(locale, 'appsDeployRetryBtn')}</button>
+                                    <button className="btn btn-sm" onClick={() => remoteDeployAction(rId, 'retry')} disabled={busyAction === `remote-deploy:${rId}`}>{t(locale, 'appsDeployRetryBtn')}</button>
                                     {['running', 'pending', 'queued'].includes(rStatus.toLowerCase()) && (
-                                      <button className="btn btn-sm btn-danger" onClick={() => remoteDeployAction(rId, 'cancel')}>{t(locale, 'appsDeployCancelBtn')}</button>
+                                      <button className="btn btn-sm btn-danger" onClick={() => remoteDeployAction(rId, 'cancel')} disabled={busyAction === `remote-deploy:${rId}`}>{t(locale, 'appsDeployCancelBtn')}</button>
                                     )}
                                   </div>
                                 </td>
