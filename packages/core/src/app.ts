@@ -177,14 +177,16 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
   // ==================== PUBLIC AUTH ROUTES ====================
 
   app.get('/api/v1/auth/status', async (c) => {
-    const initialized = await auth.isInitialized();
     const cookieToken = getCookie(c, SESSION_COOKIE);
     const user = cookieToken ? await auth.authenticateSession(cookieToken) : null;
+    // Skip redundant D1 query when session already proves an admin user exists
+    const initialized = user ? true : await auth.isInitialized();
     return c.json({
       initialized,
       authenticated: Boolean(user),
       user,
       runtime: runtime.capabilities.runtime,
+      ...(user ? { capabilities: runtime.capabilities } : {}),
     });
   });
 
@@ -439,29 +441,45 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     const cached = await runtime.cache.get<Record<string, unknown>>('overview:summary');
     if (cached) return c.json({ ...cached, cached: true });
 
-    const [accStats, appStats, mchStats, volStats, billingOverview, jobStats, recentAlerts] = await Promise.all([
-      runtime.db.queryOne<{ total: number; active: number; error: number }>(
-        `SELECT COUNT(*) AS total,
-           SUM(CASE WHEN enabled = 1 AND status = 'active' THEN 1 ELSE 0 END) AS active,
-           SUM(CASE WHEN status IN ('error', 'unauthorized') THEN 1 ELSE 0 END) AS error
-         FROM accounts`,
+    const since24h = new Date(Date.now() - 86_400_000).toISOString();
+    // Consolidate 10 separate D1 queries into 3 parallel queries (KPI summary + billing totals + recent alerts)
+    const [kpiRow, billingTotals, recentAlerts] = await Promise.all([
+      runtime.db.queryOne<{
+        acc_total: number;
+        acc_active: number;
+        acc_error: number;
+        app_total: number;
+        app_running: number;
+        mch_total: number;
+        mch_started: number;
+        mch_stopped: number;
+        mch_suspended: number;
+        mch_unhealthy: number;
+        vol_total: number;
+        vol_gb: number;
+        job_pending: number;
+        job_running: number;
+        job_failed24h: number;
+      }>(
+        `SELECT
+           (SELECT COUNT(*) FROM accounts) AS acc_total,
+           (SELECT COUNT(*) FROM accounts WHERE enabled = 1 AND status = 'active') AS acc_active,
+           (SELECT COUNT(*) FROM accounts WHERE status IN ('error', 'unauthorized')) AS acc_error,
+           (SELECT COUNT(*) FROM apps_snapshot) AS app_total,
+           (SELECT COUNT(*) FROM apps_snapshot WHERE running_machine_count > 0) AS app_running,
+           (SELECT COUNT(*) FROM machines_snapshot) AS mch_total,
+           (SELECT COUNT(*) FROM machines_snapshot WHERE state = 'started') AS mch_started,
+           (SELECT COUNT(*) FROM machines_snapshot WHERE state = 'stopped') AS mch_stopped,
+           (SELECT COUNT(*) FROM machines_snapshot WHERE state = 'suspended') AS mch_suspended,
+           (SELECT COUNT(*) FROM machines_snapshot WHERE state = 'failed' OR (state = 'started' AND health_status = 'critical')) AS mch_unhealthy,
+           (SELECT COUNT(*) FROM volumes_snapshot) AS vol_total,
+           (SELECT COALESCE(SUM(size_gb), 0) FROM volumes_snapshot) AS vol_gb,
+           (SELECT COUNT(*) FROM jobs WHERE status IN ('pending', 'retry_scheduled', 'waiting')) AS job_pending,
+           (SELECT COUNT(*) FROM jobs WHERE status = 'running') AS job_running,
+           (SELECT COUNT(*) FROM jobs WHERE status = 'failed' AND updated_at >= ?) AS job_failed24h`,
+        [since24h],
       ),
-      runtime.db.queryOne<{ total: number; running: number }>(
-        `SELECT COUNT(*) AS total, SUM(CASE WHEN running_machine_count > 0 THEN 1 ELSE 0 END) AS running FROM apps_snapshot`,
-      ),
-      runtime.db.queryOne<{ total: number; started: number; stopped: number; suspended: number; unhealthy: number }>(
-        `SELECT COUNT(*) AS total,
-           SUM(CASE WHEN state = 'started' THEN 1 ELSE 0 END) AS started,
-           SUM(CASE WHEN state = 'stopped' THEN 1 ELSE 0 END) AS stopped,
-           SUM(CASE WHEN state = 'suspended' THEN 1 ELSE 0 END) AS suspended,
-           SUM(CASE WHEN state = 'failed' OR (state = 'started' AND health_status = 'critical') THEN 1 ELSE 0 END) AS unhealthy
-         FROM machines_snapshot`,
-      ),
-      runtime.db.queryOne<{ total: number; total_gb: number }>(
-        `SELECT COUNT(*) AS total, COALESCE(SUM(size_gb), 0) AS total_gb FROM volumes_snapshot`,
-      ),
-      billing.getBillingOverview(),
-      jobs.getStats(),
+      billing.getBillingTotals(),
       runtime.db.query(
         `SELECT id, event_type, severity, title, body, status, created_at FROM notification_logs ORDER BY created_at DESC LIMIT 8`,
       ),
@@ -469,33 +487,43 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
 
     const summary = {
       accounts: {
-        total: Number(accStats?.total ?? 0),
-        active: Number(accStats?.active ?? 0),
-        error: Number(accStats?.error ?? 0),
+        total: Number(kpiRow?.acc_total ?? 0),
+        active: Number(kpiRow?.acc_active ?? 0),
+        error: Number(kpiRow?.acc_error ?? 0),
       },
       apps: {
-        total: Number(appStats?.total ?? 0),
-        running: Number(appStats?.running ?? 0),
+        total: Number(kpiRow?.app_total ?? 0),
+        running: Number(kpiRow?.app_running ?? 0),
       },
       machines: {
-        total: Number(mchStats?.total ?? 0),
-        started: Number(mchStats?.started ?? 0),
-        stopped: Number(mchStats?.stopped ?? 0),
-        suspended: Number(mchStats?.suspended ?? 0),
-        unhealthy: Number(mchStats?.unhealthy ?? 0),
+        total: Number(kpiRow?.mch_total ?? 0),
+        started: Number(kpiRow?.mch_started ?? 0),
+        stopped: Number(kpiRow?.mch_stopped ?? 0),
+        suspended: Number(kpiRow?.mch_suspended ?? 0),
+        unhealthy: Number(kpiRow?.mch_unhealthy ?? 0),
       },
       volumes: {
-        total: Number(volStats?.total ?? 0),
-        totalGb: Number(volStats?.total_gb ?? 0),
+        total: Number(kpiRow?.vol_total ?? 0),
+        totalGb: Number(kpiRow?.vol_gb ?? 0),
       },
-      billing: billingOverview.totals,
-      jobs: jobStats,
+      billing: billingTotals,
+      jobs: {
+        pending: Number(kpiRow?.job_pending ?? 0),
+        running: Number(kpiRow?.job_running ?? 0),
+        failed24h: Number(kpiRow?.job_failed24h ?? 0),
+      },
       recentAlerts,
       runtime: runtime.capabilities.runtime,
       generatedAt: nowIso(),
     };
 
-    await runtime.cache.set('overview:summary', summary, 30);
+    // Populate KV cache without blocking the HTTP response on Cloudflare Workers
+    const cacheWrite = runtime.cache.set('overview:summary', summary, 60).catch(() => {});
+    try {
+      c.executionCtx.waitUntil(cacheWrite);
+    } catch {
+      await cacheWrite;
+    }
     return c.json({ ...summary, cached: false });
   });
 
@@ -1361,8 +1389,11 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
   // ==================== JOBS, AUTOMATION, NOTIFICATIONS, AUDIT ====================
 
   app.get('/api/v1/jobs', async (c) => {
-    const items = await runtime.db.query('SELECT * FROM jobs ORDER BY created_at DESC LIMIT 100');
-    return c.json({ items, stats: await jobs.getStats() });
+    const [items, stats] = await Promise.all([
+      runtime.db.query('SELECT * FROM jobs ORDER BY created_at DESC LIMIT 100'),
+      jobs.getStats(),
+    ]);
+    return c.json({ items, stats });
   });
 
   app.post('/api/v1/jobs/run', async (c) => {

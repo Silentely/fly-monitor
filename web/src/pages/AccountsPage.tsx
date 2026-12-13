@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, RefreshCw, CheckCircle, Trash2, Shield } from 'lucide-react';
-import { apiRequest, formatRelativeTime } from '../lib/api';
+import { apiRequest, formatRelativeTime, getCachedResponse } from '../lib/api';
 import { t, translateStatus, translateTokenType, type Locale } from '../lib/i18n';
 
 interface AccountItem {
@@ -24,8 +24,8 @@ interface ProxyItem {
 }
 
 export function AccountsPage({ locale }: { locale: Locale }) {
-  const [items, setItems] = useState<AccountItem[]>([]);
-  const [proxies, setProxies] = useState<ProxyItem[]>([]);
+  const [items, setItems] = useState<AccountItem[]>(() => getCachedResponse<{ items: AccountItem[] }>('/api/v1/accounts')?.items ?? []);
+  const [proxies, setProxies] = useState<ProxyItem[]>(() => getCachedResponse<{ items: ProxyItem[] }>('/api/v1/proxies')?.items ?? []);
   const [showAdd, setShowAdd] = useState(false);
   const [name, setName] = useState('');
   const [token, setToken] = useState('');

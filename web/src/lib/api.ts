@@ -1,30 +1,90 @@
 import { t, type Locale } from './i18n';
 
+const MAX_CACHE_ENTRIES = 80;
+const DEFAULT_CACHE_MAX_AGE_MS = 120_000;
+const responseCache = new Map<string, { data: unknown; storedAt: number }>();
+const inFlightGets = new Map<string, Promise<unknown>>();
+
+export function getCachedResponse<T>(path: string, maxAgeMs = DEFAULT_CACHE_MAX_AGE_MS): T | null {
+  const entry = responseCache.get(path);
+  if (!entry) return null;
+  if (Date.now() - entry.storedAt > maxAgeMs) {
+    responseCache.delete(path);
+    return null;
+  }
+  return entry.data as T;
+}
+
+export function setCachedResponse<T>(path: string, data: T): void {
+  if (responseCache.size >= MAX_CACHE_ENTRIES && !responseCache.has(path)) {
+    const oldestKey = responseCache.keys().next().value;
+    if (oldestKey !== undefined) responseCache.delete(oldestKey);
+  }
+  responseCache.set(path, { data, storedAt: Date.now() });
+}
+
+export function clearApiCache(prefix?: string): void {
+  if (!prefix) {
+    responseCache.clear();
+    return;
+  }
+  for (const key of responseCache.keys()) {
+    if (key.startsWith(prefix)) responseCache.delete(key);
+  }
+}
+
 export async function apiRequest<T = unknown>(
   path: string,
-  options?: { method?: string; body?: unknown; signal?: AbortSignal },
+  options?: { method?: string; body?: unknown; signal?: AbortSignal; skipCache?: boolean },
 ): Promise<T> {
-  const res = await fetch(path, {
-    method: options?.method ?? 'GET',
-    headers: options?.body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
-    body: options?.body !== undefined ? JSON.stringify(options.body) : undefined,
-    credentials: 'include',
-    signal: options?.signal,
-  });
+  const method = (options?.method ?? 'GET').toUpperCase();
+  const isGet = method === 'GET';
 
-  const text = await res.text();
-  let json: Record<string, unknown> = {};
-  try {
-    json = text ? (JSON.parse(text) as Record<string, unknown>) : {};
-  } catch {
-    // Non-JSON response
+  if (isGet && !options?.signal && !options?.skipCache) {
+    const existing = inFlightGets.get(path);
+    if (existing) return existing as Promise<T>;
   }
 
-  if (!res.ok) {
-    const errObj = json.error as { message?: string; code?: string } | undefined;
-    throw new Error(errObj?.message ?? `Request failed (${res.status})`);
+  const exec = (async () => {
+    const res = await fetch(path, {
+      method,
+      headers: options?.body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      body: options?.body !== undefined ? JSON.stringify(options.body) : undefined,
+      credentials: 'include',
+      signal: options?.signal,
+    });
+
+    const text = await res.text();
+    let json: Record<string, unknown> = {};
+    try {
+      json = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    } catch {
+      // Non-JSON response
+    }
+
+    if (!res.ok) {
+      const errObj = json.error as { message?: string; code?: string } | undefined;
+      throw new Error(errObj?.message ?? `Request failed (${res.status})`);
+    }
+
+    if (isGet && !options?.skipCache) {
+      setCachedResponse(path, json);
+    } else if (!isGet) {
+      clearApiCache();
+    }
+
+    return json as T;
+  })();
+
+  if (isGet && !options?.signal && !options?.skipCache) {
+    inFlightGets.set(path, exec);
+    const cleanup = () => {
+      inFlightGets.delete(path);
+    };
+    exec.then(cleanup, cleanup);
   }
-  return json as T;
+
+  return exec;
 }
 
 export function formatUsd(cents: number | null | undefined): string {

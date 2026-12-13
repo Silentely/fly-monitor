@@ -500,91 +500,132 @@ export class BillingService {
     return { synced, failed, total: results.length, results };
   }
 
+  async getBillingTotals(): Promise<{ usageCents: number; dueCents: number; creditBalanceCents: number }> {
+    const row = await this.runtime.db.queryOne<{
+      usage_cents: number;
+      due_cents: number;
+      credit_balance_cents: number;
+    }>(
+      `SELECT
+         COALESCE(SUM(CASE WHEN bs.billed_by_parent = 0 AND bs.data_source != 'unavailable' THEN bs.usage_cents ELSE 0 END), 0) AS usage_cents,
+         COALESCE(SUM(CASE WHEN bs.billed_by_parent = 0 AND bs.data_source != 'unavailable' THEN bs.total_due_cents ELSE 0 END), 0) AS due_cents,
+         COALESCE(SUM(CASE WHEN bs.billed_by_parent = 0 AND bs.data_source != 'unavailable' THEN bs.credit_balance_cents ELSE 0 END), 0) AS credit_balance_cents
+       FROM billing_snapshots bs
+       INNER JOIN (
+         SELECT organization_id, MAX(period_start) AS max_period
+         FROM billing_snapshots
+         GROUP BY organization_id
+       ) latest ON bs.organization_id = latest.organization_id AND bs.period_start = latest.max_period`,
+    );
+    return {
+      usageCents: Number(row?.usage_cents ?? 0),
+      dueCents: Number(row?.due_cents ?? 0),
+      creditBalanceCents: Number(row?.credit_balance_cents ?? 0),
+    };
+  }
+
   async getBillingOverview() {
     const now = nowIso();
     const defaultStart = `${now.slice(0, 7)}-01T00:00:00.000Z`;
     const nextMonth = new Date(Date.UTC(Number(now.slice(0, 4)), Number(now.slice(5, 7)), 1)).toISOString();
 
-    // Include ALL organizations (whether or not a billing snapshot has been synced yet), deduplicated per org
-    const rows = await this.runtime.db.query<{
-      snapshot_id: string | null;
-      organization_id: string;
-      account_id: string | null;
-      org_slug: string;
-      org_name: string | null;
-      period_start: string | null;
-      period_end: string | null;
-      plan_name: string | null;
-      billing_status: string | null;
-      billed_by_parent: number;
-      usage_cents: number;
-      credit_used_cents: number;
-      total_due_cents: number;
-      credit_balance_cents: number;
-      credits_json: string | null;
-      spend_alert_cents: number | null;
-      spend_alert_reached: number;
-      data_source: DataConfidence | null;
-      policy_version: string | null;
-      breakdown_json: string | null;
-      unavailable_fields: string | null;
-      synced_at: string | null;
-      last_attempt_at: string | null;
-    }>(
-      `SELECT
-         bs.id AS snapshot_id,
-         o.id AS organization_id,
-         COALESCE(
-           bs.account_id,
-           o.primary_account_id,
-           (SELECT ao.account_id FROM account_organizations ao WHERE ao.organization_id = o.id ORDER BY ao.is_primary DESC LIMIT 1)
-         ) AS account_id,
-         o.fly_org_slug AS org_slug,
-         o.name AS org_name,
-         bs.period_start,
-         bs.period_end,
-         COALESCE(bs.plan_name, o.plan_name) AS plan_name,
-         COALESCE(bs.billing_status, o.billing_status) AS billing_status,
-         COALESCE(bs.billed_by_parent, o.billed_by_parent, 0) AS billed_by_parent,
-         COALESCE(bs.usage_cents, 0) AS usage_cents,
-         COALESCE(bs.credit_used_cents, 0) AS credit_used_cents,
-         COALESCE(bs.total_due_cents, 0) AS total_due_cents,
-         COALESCE(bs.credit_balance_cents, 0) AS credit_balance_cents,
-         bs.credits_json,
-         bs.spend_alert_cents,
-         COALESCE(bs.spend_alert_reached, 0) AS spend_alert_reached,
-         bs.data_source,
-         bs.policy_version,
-         bs.breakdown_json,
-         bs.unavailable_fields,
-         bs.synced_at,
-         (SELECT updated_at FROM system_settings WHERE key = 'billing_attempt:' || o.id) AS last_attempt_at
-       FROM organizations o
-       LEFT JOIN (
-         SELECT bs1.*
-         FROM billing_snapshots bs1
-         INNER JOIN (
-           SELECT organization_id, MAX(period_start) AS max_period
-           FROM billing_snapshots
-           GROUP BY organization_id
-         ) latest ON bs1.organization_id = latest.organization_id AND bs1.period_start = latest.max_period
-       ) bs ON bs.organization_id = o.id
-       WHERE bs.id IS NOT NULL
-          OR EXISTS (SELECT 1 FROM account_organizations ao JOIN accounts a ON a.id = ao.account_id WHERE ao.organization_id = o.id)
-          OR EXISTS (SELECT 1 FROM accounts a WHERE a.id = o.primary_account_id)
-       ORDER BY CASE WHEN bs.id IS NULL THEN 1 ELSE 0 END ASC, COALESCE(bs.usage_cents, 0) DESC, o.fly_org_slug ASC`,
-    );
-
-    const orgAccountLinks = await this.runtime.db.query<{
-      organization_id: string;
-      account_id: string;
-      account_name: string;
-    }>(
-      `SELECT ao.organization_id, a.id AS account_id, a.name AS account_name
-       FROM account_organizations ao
-       JOIN accounts a ON a.id = ao.account_id
-       ORDER BY ao.is_primary DESC, a.created_at ASC`,
-    );
+    // Run all 4 independent read queries in parallel to cut remote D1 latency from 4 RTTs to 1 RTT
+    const [rows, orgAccountLinks, unlinkedAccounts, budgets] = await Promise.all([
+      this.runtime.db.query<{
+        snapshot_id: string | null;
+        organization_id: string;
+        account_id: string | null;
+        org_slug: string;
+        org_name: string | null;
+        period_start: string | null;
+        period_end: string | null;
+        plan_name: string | null;
+        billing_status: string | null;
+        billed_by_parent: number;
+        usage_cents: number;
+        credit_used_cents: number;
+        total_due_cents: number;
+        credit_balance_cents: number;
+        credits_json: string | null;
+        spend_alert_cents: number | null;
+        spend_alert_reached: number;
+        data_source: DataConfidence | null;
+        policy_version: string | null;
+        breakdown_json: string | null;
+        unavailable_fields: string | null;
+        synced_at: string | null;
+        last_attempt_at: string | null;
+      }>(
+        `SELECT
+           bs.id AS snapshot_id,
+           o.id AS organization_id,
+           COALESCE(
+             bs.account_id,
+             o.primary_account_id,
+             (SELECT ao.account_id FROM account_organizations ao WHERE ao.organization_id = o.id ORDER BY ao.is_primary DESC LIMIT 1)
+           ) AS account_id,
+           o.fly_org_slug AS org_slug,
+           o.name AS org_name,
+           bs.period_start,
+           bs.period_end,
+           COALESCE(bs.plan_name, o.plan_name) AS plan_name,
+           COALESCE(bs.billing_status, o.billing_status) AS billing_status,
+           COALESCE(bs.billed_by_parent, o.billed_by_parent, 0) AS billed_by_parent,
+           COALESCE(bs.usage_cents, 0) AS usage_cents,
+           COALESCE(bs.credit_used_cents, 0) AS credit_used_cents,
+           COALESCE(bs.total_due_cents, 0) AS total_due_cents,
+           COALESCE(bs.credit_balance_cents, 0) AS credit_balance_cents,
+           bs.credits_json,
+           bs.spend_alert_cents,
+           COALESCE(bs.spend_alert_reached, 0) AS spend_alert_reached,
+           bs.data_source,
+           bs.policy_version,
+           bs.breakdown_json,
+           bs.unavailable_fields,
+           bs.synced_at,
+           (SELECT updated_at FROM system_settings WHERE key = 'billing_attempt:' || o.id) AS last_attempt_at
+         FROM organizations o
+         LEFT JOIN (
+           SELECT bs1.*
+           FROM billing_snapshots bs1
+           INNER JOIN (
+             SELECT organization_id, MAX(period_start) AS max_period
+             FROM billing_snapshots
+             GROUP BY organization_id
+           ) latest ON bs1.organization_id = latest.organization_id AND bs1.period_start = latest.max_period
+         ) bs ON bs.organization_id = o.id
+         WHERE bs.id IS NOT NULL
+            OR EXISTS (SELECT 1 FROM account_organizations ao JOIN accounts a ON a.id = ao.account_id WHERE ao.organization_id = o.id)
+            OR EXISTS (SELECT 1 FROM accounts a WHERE a.id = o.primary_account_id)
+         ORDER BY CASE WHEN bs.id IS NULL THEN 1 ELSE 0 END ASC, COALESCE(bs.usage_cents, 0) DESC, o.fly_org_slug ASC`,
+      ),
+      this.runtime.db.query<{
+        organization_id: string;
+        account_id: string;
+        account_name: string;
+      }>(
+        `SELECT ao.organization_id, a.id AS account_id, a.name AS account_name
+         FROM account_organizations ao
+         JOIN accounts a ON a.id = ao.account_id
+         ORDER BY ao.is_primary DESC, a.created_at ASC`,
+      ),
+      this.runtime.db.query<{
+        id: string;
+        name: string;
+        email: string | null;
+        status: string;
+        enabled: number;
+        last_error: string | null;
+      }>(
+        `SELECT a.id, a.name, a.email, a.status, a.enabled, a.last_error
+         FROM accounts a
+         WHERE NOT EXISTS (SELECT 1 FROM account_organizations ao WHERE ao.account_id = a.id)
+           AND NOT EXISTS (SELECT 1 FROM organizations o WHERE o.primary_account_id = a.id)
+           AND NOT EXISTS (SELECT 1 FROM billing_snapshots bs WHERE bs.account_id = a.id)
+         ORDER BY a.created_at DESC`,
+      ),
+      this.runtime.db.query<Record<string, unknown>>('SELECT * FROM budgets ORDER BY created_at DESC'),
+    ]);
 
     const accountsByOrg = new Map<string, Array<{ id: string; name: string }>>();
     for (const link of orgAccountLinks) {
@@ -651,24 +692,6 @@ export class BillingService {
         officialDashboardUrl: `https://fly.io/dashboard/${encodeURIComponent(r.org_slug)}/billing`,
       };
     });
-
-    const unlinkedAccounts = await this.runtime.db.query<{
-      id: string;
-      name: string;
-      email: string | null;
-      status: string;
-      enabled: number;
-      last_error: string | null;
-    }>(
-      `SELECT a.id, a.name, a.email, a.status, a.enabled, a.last_error
-       FROM accounts a
-       WHERE NOT EXISTS (SELECT 1 FROM account_organizations ao WHERE ao.account_id = a.id)
-         AND NOT EXISTS (SELECT 1 FROM organizations o WHERE o.primary_account_id = a.id)
-         AND NOT EXISTS (SELECT 1 FROM billing_snapshots bs WHERE bs.account_id = a.id)
-       ORDER BY a.created_at DESC`,
-    );
-
-    const budgets = await this.runtime.db.query<Record<string, unknown>>('SELECT * FROM budgets ORDER BY created_at DESC');
 
     return {
       policyVersion: '2026-12',

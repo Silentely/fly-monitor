@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Download, RefreshCw, Trash2, Search, ChevronDown, ChevronRight } from 'lucide-react';
-import { apiRequest, formatRelativeTime } from '../lib/api';
+import { apiRequest, formatRelativeTime, getCachedResponse } from '../lib/api';
 import { t, type Locale } from '../lib/i18n';
 
 interface SystemLogItem {
@@ -31,9 +31,10 @@ function levelBadgeClass(level: string): string {
 }
 
 export function SystemLogsPage({ locale }: { locale: Locale }) {
-  const [items, setItems] = useState<SystemLogItem[]>([]);
-  const [total, setTotal] = useState(0);
-  const [counts, setCounts] = useState({ debug: 0, info: 0, warn: 0, error: 0 });
+  const initialCached = getCachedResponse<SystemLogsResponse>('/api/v1/system/logs?limit=100');
+  const [items, setItems] = useState<SystemLogItem[]>(() => initialCached?.items ?? []);
+  const [total, setTotal] = useState(() => initialCached?.total ?? 0);
+  const [counts, setCounts] = useState(() => initialCached?.countsByLevel ?? { debug: 0, info: 0, warn: 0, error: 0 });
   const [level, setLevel] = useState('all');
   const [category, setCategory] = useState('all');
   const [searchInput, setSearchInput] = useState('');

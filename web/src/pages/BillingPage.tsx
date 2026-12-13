@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { RefreshCw, Plus, ExternalLink, Trash2 } from 'lucide-react';
-import { apiRequest, formatRelativeTime, formatUsd } from '../lib/api';
+import { apiRequest, formatRelativeTime, formatUsd, getCachedResponse } from '../lib/api';
 import { t, translateProtectionMode, translateStatus, type Locale } from '../lib/i18n';
 
 interface BillingOverview {
@@ -57,7 +57,7 @@ function isAbortError(err: unknown): boolean {
 }
 
 export function BillingPage({ locale }: { locale: Locale }) {
-  const [data, setData] = useState<BillingOverview | null>(null);
+  const [data, setData] = useState<BillingOverview | null>(() => getCachedResponse<BillingOverview>('/api/v1/billing/overview'));
   const [budgetName, setBudgetName] = useState('');
   const [scopeId, setScopeId] = useState('');
   const [limitUsd, setLimitUsd] = useState('5');

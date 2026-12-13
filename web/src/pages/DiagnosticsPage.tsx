@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Download, Key, RefreshCw, Trash2 } from 'lucide-react';
-import { apiRequest, formatBytes, formatRelativeTime } from '../lib/api';
+import { apiRequest, formatBytes, formatRelativeTime, getCachedResponse } from '../lib/api';
 import { formatBuildTime, resolveDisplayBuildInfo } from '../lib/buildInfo';
 import { t, translateCapabilityFeature, translateKnownBackendText, translateStatus, type Locale } from '../lib/i18n';
 
@@ -28,9 +28,9 @@ interface Diagnostics {
 }
 
 export function DiagnosticsPage({ locale, capabilities }: { locale: Locale; capabilities: Record<string, unknown> | null }) {
-  const [diag, setDiag] = useState<Diagnostics | null>(null);
-  const [audits, setAudits] = useState<Array<Record<string, unknown>>>([]);
-  const [tokens, setTokens] = useState<Array<Record<string, unknown>>>([]);
+  const [diag, setDiag] = useState<Diagnostics | null>(() => getCachedResponse<Diagnostics>('/api/v1/system/diagnostics'));
+  const [audits, setAudits] = useState<Array<Record<string, unknown>>>(() => getCachedResponse<{ items: Array<Record<string, unknown>> }>('/api/v1/audit')?.items ?? []);
+  const [tokens, setTokens] = useState<Array<Record<string, unknown>>>(() => getCachedResponse<{ items: Array<Record<string, unknown>> }>('/api/v1/auth/tokens')?.items ?? []);
   const [tokenName, setTokenName] = useState('');
   const [newToken, setNewToken] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'info' | 'err'; text: string } | null>(null);

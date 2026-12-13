@@ -17,7 +17,7 @@ import {
   RotateCcw,
   RefreshCw,
 } from 'lucide-react';
-import { apiRequest, formatRelativeTime } from '../lib/api';
+import { apiRequest, formatRelativeTime, getCachedResponse } from '../lib/api';
 import { t, translateAutoStop, translateStatus, type Locale } from '../lib/i18n';
 
 interface AppRow {
@@ -80,8 +80,8 @@ function getMachineBadgeClass(m: MachineRow): string {
 }
 
 export function AppsPage({ locale }: { locale: Locale }) {
-  const [apps, setApps] = useState<AppRow[]>([]);
-  const [accounts, setAccounts] = useState<AccountOpt[]>([]);
+  const [apps, setApps] = useState<AppRow[]>(() => getCachedResponse<{ items: AppRow[] }>('/api/v1/apps?pageSize=100')?.items ?? []);
+  const [accounts, setAccounts] = useState<AccountOpt[]>(() => getCachedResponse<{ items: AccountOpt[] }>('/api/v1/accounts')?.items ?? []);
   const [search, setSearch] = useState('');
   const [selectedApp, setSelectedApp] = useState<string | null>(null);
   const selection = useRef<{ name: string; accountId: string; controller: AbortController } | null>(null);

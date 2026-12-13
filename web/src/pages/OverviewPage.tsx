@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { RefreshCw, Play, AlertTriangle, CheckCircle2, Server, CreditCard, Layers, Cpu } from 'lucide-react';
-import { apiRequest, formatRelativeTime, formatUsd } from '../lib/api';
+import { apiRequest, formatRelativeTime, formatUsd, getCachedResponse } from '../lib/api';
 import { t, type Locale } from '../lib/i18n';
 
 interface OverviewData {
@@ -17,8 +17,8 @@ interface OverviewData {
 }
 
 export function OverviewPage({ locale, onNavigate }: { locale: Locale; onNavigate: (tab: string) => void }) {
-  const [data, setData] = useState<OverviewData | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [data, setData] = useState<OverviewData | null>(() => getCachedResponse<OverviewData>('/api/v1/overview'));
+  const [loading, setLoading] = useState(() => !getCachedResponse<OverviewData>('/api/v1/overview'));
   const [error, setError] = useState<string | null>(null);
   const [runningJobs, setRunningJobs] = useState(false);
 

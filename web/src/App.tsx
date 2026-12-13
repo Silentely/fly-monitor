@@ -18,7 +18,7 @@ import {
   Menu,
   X,
 } from 'lucide-react';
-import { apiRequest } from './lib/api';
+import { apiRequest, clearApiCache } from './lib/api';
 import { formatBuildTime, resolveDisplayBuildInfo } from './lib/buildInfo';
 import { GITHUB_REPO_URL } from './lib/constants';
 import { getInitialLocale, persistLocale, t, type Locale } from './lib/i18n';
@@ -84,7 +84,8 @@ export function App() {
         authenticated: boolean;
         runtime: string;
         user?: { username: string };
-      }>('/api/v1/auth/status');
+        capabilities?: Record<string, unknown>;
+      }>('/api/v1/auth/status', { skipCache: true });
       setAuthState({
         loading: false,
         initialized: res.initialized,
@@ -93,8 +94,12 @@ export function App() {
         username: res.user?.username,
       });
       if (res.authenticated) {
-        const cap = await apiRequest<Record<string, unknown>>('/api/v1/system/capabilities');
-        setCapabilities(cap);
+        if (res.capabilities) {
+          setCapabilities(res.capabilities);
+        } else {
+          const cap = await apiRequest<Record<string, unknown>>('/api/v1/system/capabilities');
+          setCapabilities(cap);
+        }
       }
     } catch {
       setAuthState((s) => ({ ...s, loading: false }));
@@ -115,6 +120,7 @@ export function App() {
   }, [locale]);
 
   const logout = async () => {
+    clearApiCache();
     await apiRequest('/api/v1/auth/logout', { method: 'POST' });
     await checkAuth();
   };
