@@ -137,6 +137,9 @@ export async function verifyPassword(password: string, storedHash: string): Prom
 }
 
 export async function signHmacToken(payload: string, secret: string): Promise<string> {
+  if (!secret || secret.length < 16) {
+    throw new AppError('INTERNAL_ERROR', 'SESSION_SECRET must be at least 16 characters', 500);
+  }
   const key = await crypto.subtle.importKey(
     'raw',
     encoder.encode(secret),

@@ -183,11 +183,18 @@ export class BillingService {
           const creditBalanceCents = (s.credits ?? []).reduce((sum, c) => sum + (c.remaining_cents ?? 0), 0);
 
           let breakdown: Record<string, number> = {};
+          const unavailableFields = [...(s.unavailable ?? [])];
           try {
             const usageRes = await client.getBillingUsage(orgSlug, { by: 'service' });
-            for (const entry of usageRes.data.usage ?? []) {
-              const key = entry.service || entry.name || 'other';
-              breakdown[key] = (breakdown[key] ?? 0) + (entry.amount_cents ?? 0);
+            if (usageRes.status === 202 || usageRes.data.status === 'pending') {
+              const ready = usageRes.data.days_ready ?? 0;
+              const total = usageRes.data.days_total ?? 0;
+              unavailableFields.push(`usage_breakdown_pending (${ready}/${total} days ready)`);
+            } else {
+              for (const entry of usageRes.data.usage ?? []) {
+                const key = entry.service || entry.name || 'other';
+                breakdown[key] = (breakdown[key] ?? 0) + (entry.amount_cents ?? 0);
+              }
             }
           } catch {
             // Usage endpoint may require higher permissions
@@ -232,7 +239,7 @@ export class BillingService {
               s.spend_alert?.amount_cents ?? null,
               s.spend_alert?.reached ? 1 : 0,
               JSON.stringify(breakdown),
-              JSON.stringify(s.unavailable ?? []),
+              JSON.stringify(unavailableFields),
               now,
             ],
           );

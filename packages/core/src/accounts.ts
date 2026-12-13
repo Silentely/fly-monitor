@@ -253,11 +253,17 @@ export class AccountService {
       const tokRes = await client.getCurrentToken();
       const first = tokRes.data.tokens?.[0];
       if (first) {
-        tokenType = first.type ?? 'org';
+        tokenType = first.type ?? (first.user ? 'user' : 'org');
         tokenScopes = first.capabilities ?? [];
         tokenExpiresAt = first.expiry ?? null;
+        if (first.user && first.user.includes('@')) {
+          email = first.user;
+        }
         if (first.org_slug) {
-          discoveredOrgs.push({ slug: first.org_slug, name: first.org_slug });
+          discoveredOrgs.push({
+            slug: first.org_slug,
+            name: first.organization || first.org_slug,
+          });
         }
       }
     } catch (err) {
@@ -273,14 +279,23 @@ export class AccountService {
 
     try {
       const gql = await client.discoverOrganizations();
-      email = gql.data?.viewer?.email ?? null;
+      email = gql.data?.viewer?.email ?? email;
       const nodes = gql.data?.organizations?.nodes ?? [];
       for (const n of nodes) {
-        if (!discoveredOrgs.some((o) => o.slug === n.slug)) {
+        // Prefer rawSlug over "personal" alias so Billing REST API, Machines API, and token org_slug match cleanly
+        const canonicalSlug = n.rawSlug || n.slug;
+        const existing = discoveredOrgs.find((o) => o.slug === canonicalSlug || o.slug === n.slug);
+        if (existing) {
+          existing.slug = canonicalSlug;
+          existing.id = n.id;
+          existing.name = n.name || existing.name || canonicalSlug;
+          existing.type = n.type;
+          existing.billingStatus = n.billingStatus;
+        } else {
           discoveredOrgs.push({
-            slug: n.slug,
+            slug: canonicalSlug,
             id: n.id,
-            name: n.name || n.slug,
+            name: n.name || canonicalSlug,
             type: n.type,
             billingStatus: n.billingStatus,
           });

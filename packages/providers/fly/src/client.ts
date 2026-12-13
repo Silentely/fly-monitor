@@ -84,7 +84,10 @@ export class FlyApiClient {
     const execPromise = this.executeWithRetry<T>(fullUrl, method, opts);
     if (method === 'GET' && !opts.headers) {
       this.inFlightGets.set(fullUrl, execPromise as Promise<FlyRequestResult<unknown>>);
-      execPromise.finally(() => this.inFlightGets.delete(fullUrl));
+      const cleanup = () => {
+        this.inFlightGets.delete(fullUrl);
+      };
+      execPromise.then(cleanup, cleanup);
     }
     return execPromise;
   }
@@ -196,7 +199,18 @@ export class FlyApiClient {
   // ==================== TOKENS & ORGANIZATIONS ====================
 
   async getCurrentToken() {
-    return this.request<{ tokens?: Array<{ type?: string; org_slug?: string; app_name?: string; expiry?: string; capabilities?: string[] }> }>({
+    return this.request<{
+      tokens?: Array<{
+        type?: string;
+        organization?: string;
+        org_slug?: string;
+        token_id?: string;
+        user?: string;
+        app_name?: string;
+        expiry?: string;
+        capabilities?: string[];
+      }>;
+    }>({
       baseUrl: FLY_BASE_URLS.machines,
       path: '/v1/tokens/current',
     });
@@ -223,10 +237,13 @@ export class FlyApiClient {
           nodes {
             id
             slug
+            rawSlug
             name
             type
             billingStatus
             creditBalance
+            paidPlan
+            billable
           }
         }
       }
@@ -237,10 +254,13 @@ export class FlyApiClient {
         nodes: Array<{
           id: string;
           slug: string;
+          rawSlug?: string;
           name: string;
           type?: string;
           billingStatus?: string;
           creditBalance?: number;
+          paidPlan?: boolean;
+          billable?: boolean;
         }>;
       };
     }>(query);
@@ -597,6 +617,9 @@ export class FlyApiClient {
   ) {
     return this.request<{
       organization?: string;
+      status?: 'pending' | 'ready' | string;
+      days_ready?: number;
+      days_total?: number;
       usage?: Array<{
         name?: string;
         service?: string;
@@ -612,7 +635,15 @@ export class FlyApiClient {
   }
 
   async getSpendAlert(orgSlug: string) {
-    return this.request<{ amount_cents: number; approaching_cents: number; reached: boolean; approaching_reached: boolean }>({
+    return this.request<{
+      organization?: string;
+      spend_alert: {
+        amount_cents: number;
+        approaching_cents: number;
+        reached: boolean;
+        approaching_reached: boolean;
+      } | null;
+    }>({
       baseUrl: FLY_BASE_URLS.billing,
       path: `/api/v1/organizations/${encodeURIComponent(orgSlug)}/billing/spend_alert`,
     });
@@ -666,10 +697,11 @@ export class FlyApiClient {
 
   // ==================== MANAGED POSTGRES, SPRITES, PLATFORM ====================
 
-  async listPostgresClusters() {
-    return this.request<Array<Record<string, unknown>>>({
+  async listPostgresClusters(orgSlug: string) {
+    return this.request<{ data?: Array<Record<string, unknown>> }>({
       baseUrl: FLY_BASE_URLS.machines,
       path: '/v1/postgres',
+      query: { org_slug: orgSlug },
     });
   }
 

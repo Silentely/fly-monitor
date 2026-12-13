@@ -673,9 +673,20 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
   app.get('/api/v1/postgres', async (c) => {
     const accountId = c.req.query('accountId');
     if (!accountId) return c.json({ items: [] });
+    let orgSlug = c.req.query('orgSlug')?.trim() || '';
+    if (!orgSlug) {
+      const firstOrg = await runtime.db.queryOne<{ fly_org_slug: string }>(
+        `SELECT o.fly_org_slug FROM account_organizations ao
+         JOIN organizations o ON o.id = ao.organization_id
+         WHERE ao.account_id = ? LIMIT 1`,
+        [accountId],
+      );
+      orgSlug = firstOrg?.fly_org_slug ?? '';
+    }
+    if (!orgSlug) return c.json({ items: [] });
     const { client } = await accounts.createFlyClient(accountId);
-    const res = await client.listPostgresClusters();
-    return c.json({ items: res.data ?? [] });
+    const res = await client.listPostgresClusters(orgSlug);
+    return c.json({ items: res.data.data ?? [] });
   });
 
   app.get('/api/v1/sprites', async (c) => {
