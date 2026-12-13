@@ -1,13 +1,64 @@
 # Backup, Restore & Cross-Runtime Migration
 
+Fly Monitor uses an identical database schema and encrypted backup envelope (`fly-monitor-backup-v1`) on both **Cloudflare Native** and **Docker Standalone**, enabling straightforward disaster recovery and bidirectional migration between runtimes.
+
+## What Is Included in a Backup
+
+- Encrypted Fly.io accounts and tokens
+- Discovered organizations and deduplication metadata
+- Proxy configurations (with encrypted credentials)
+- Budget rules and billing snapshots
+- Automation rules and notification channels (with encrypted secrets)
+
+Session cookies and transient in-memory cache entries are intentionally excluded.
+
 ## Exporting an Encrypted Backup
 
-1. Open **Diagnostics & Settings -> Export Encrypted Backup** (or `POST /api/v1/system/backup/export` as `admin`).
-2. The exported JSON envelope (`fly-monitor-backup-v1`) encrypts all accounts, organizations, proxies, budgets, automation rules, notification channels, and billing snapshots using `MASTER_ENCRYPTION_KEY`.
+### Via Web Console (Recommended)
 
-## Cross-Runtime Migration (Cloudflare <-> Docker)
+1. Sign in as an `admin` user.
+2. Go to **Diagnostics & Settings -> Export Encrypted Backup**.
+3. Save the downloaded JSON file (`fly-monitor-backup-v1`) in a secure location.
 
-1. Ensure the target environment (Cloudflare Worker Secrets or Docker `.env`) is configured with the **exact same `MASTER_ENCRYPTION_KEY`**.
-2. Initialize the target deployment and run `POST /api/v1/system/backup/restore` with the exported JSON envelope.
-3. Verify account connectivity (`POST /api/v1/accounts/:id/verify`) to confirm encrypted Fly.io tokens decrypted cleanly.
-4. Decommission the old runtime so only one backend runs at a time.
+### Via API
+
+```bash
+curl -fsS -X POST https://your-host/api/v1/system/backup/export \
+  -H "Authorization: Bearer fm_your_admin_token" \
+  -o fly-monitor-backup.json
+```
+
+> [!NOTE]
+> On Docker Standalone, you can also back up `/data/fly-monitor.sqlite` directly for file-level snapshots, though the JSON envelope is required when migrating to or from Cloudflare D1.
+
+## Restoring a Backup
+
+### Prerequisites
+
+The target deployment **must** be configured with the **exact same `MASTER_ENCRYPTION_KEY`** that was active when the backup was exported.
+
+### Steps
+
+1. Start the target deployment (Cloudflare Native or Docker Standalone) and complete initial admin setup.
+2. Restore the backup envelope via API (as `admin`):
+   ```bash
+   curl -fsS -X POST https://your-target-host/api/v1/system/backup/restore \
+     -H "Authorization: Bearer fm_your_admin_token" \
+     -H "Content-Type: application/json" \
+     --data-binary @fly-monitor-backup.json
+   ```
+3. Verify account decryption and upstream connectivity:
+   ```bash
+   curl -fsS -X POST https://your-target-host/api/v1/accounts/<account-id>/verify \
+     -H "Authorization: Bearer fm_your_admin_token"
+   ```
+
+## Migrating Between Cloudflare Native and Docker Standalone
+
+1. Export an encrypted backup from the source runtime.
+2. Provision the target runtime with the **same `MASTER_ENCRYPTION_KEY`**.
+3. Restore the backup on the target runtime and verify each account under **Accounts**.
+4. Review proxy bindings:
+   - **Docker -> Cloudflare**: Reassign any account using an HTTP/HTTPS/SOCKS5 proxy to Direct egress (proxies are Docker Only and will otherwise return `PROXY_UNSUPPORTED`).
+   - **Cloudflare -> Docker**: Optionally attach per-account proxies under **Proxies**.
+5. Stop or remove the old runtime so only one instance runs scheduled syncs and notifications.

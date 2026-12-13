@@ -1,6 +1,51 @@
 # Troubleshooting
 
-- **`PROXY_UNSUPPORTED` on Cloudflare Native**: HTTP/HTTPS/SOCKS5 proxies are `Docker Only`. Fly Monitor intentionally refuses to silently fall back to Direct egress when a proxy is bound to an account. Either switch the account to Direct or deploy via Docker Standalone.
-- **`Billing Unavailable` / HTTP 403**: Ensure the Fly.io token has organization-level permissions. App-scoped deploy tokens cannot query `/api/v1/organizations/{slug}/billing`.
-- **Failed to decrypt stored credential**: `MASTER_ENCRYPTION_KEY` changed since the token was saved. Restore the original key or re-save the account token.
-- **High D1 Writes on Cloudflare Free Plan**: Increase `syncIntervalSec` per account (e.g., `600` seconds) and bind an optional KV namespace (`CACHE`) to absorb dashboard reads.
+Quick diagnostics and fixes for the most common deployment and runtime issues.
+
+## Health Endpoints
+
+Before digging into logs, check the built-in health endpoints:
+
+- `GET /healthz` — Confirms the HTTP server / Worker is reachable.
+- `GET /readyz` — Confirms database connectivity (D1 or `node:sqlite`).
+- `GET /api/v1/system/capabilities` (authenticated) — Confirms active runtime (`cloudflare` vs `docker`), version, schema version, and enabled optional features.
+
+---
+
+## Common Issues
+
+### `PROXY_UNSUPPORTED` on Cloudflare Native
+
+- **Cause**: An account is bound to an HTTP, HTTPS, or SOCKS5 proxy, which is a **Docker Only** capability. Fly Monitor intentionally blocks the request instead of silently falling back to Direct egress.
+- **Fix**: Either switch the account transport to **Direct** under **Accounts**, or migrate the instance to [Docker Standalone](./deployment-docker.md).
+
+### `Billing Unavailable` or HTTP `403` on Billing Page
+
+- **Cause**: The configured Fly.io token lacks organization-level billing permissions. App-scoped deploy tokens cannot query `https://fly.io/api/v1/organizations/{slug}/billing`.
+- **Fix**: Replace the token with an organization-scoped or personal Fly.io token, then run **Accounts -> Verify** and **Billing -> Sync**.
+
+### Failed to Decrypt Stored Credential
+
+- **Cause**: `MASTER_ENCRYPTION_KEY` was changed after the account token, proxy password, or notification channel secret was saved.
+- **Fix**: Restore the original `MASTER_ENCRYPTION_KEY` in Cloudflare Secrets or `.env`. If the original key is lost, re-enter and save the affected credentials.
+
+### High D1 Write Usage on Cloudflare Free Plan
+
+- **Cause**: Aggressive sync intervals across many accounts can consume the 100k rows/day D1 write quota.
+- **Fix**:
+  1. Increase `syncIntervalSec` per account (for example, `600` seconds or higher).
+  2. Bind an optional KV namespace (`CACHE`) in `wrangler.jsonc` to offload repeated dashboard reads.
+  3. Check **Diagnostics & Settings** to confirm whether `ResourceBudgetManager` entered degraded mode.
+
+### Container Fails Health Check or Exits on Startup (Docker)
+
+- **Cause**: Missing required secrets (`MASTER_ENCRYPTION_KEY`, `SESSION_SECRET`), unwritable `/data` mount permissions, or insufficient memory.
+- **Fix**:
+  1. Inspect container logs: `docker compose logs --tail=100 fly-monitor`.
+  2. Verify `.env` defines both `MASTER_ENCRYPTION_KEY` and `SESSION_SECRET` (at least 32 characters each).
+  3. Ensure the `/data` volume is writable by container user `flymon` and the container has at least 256MB RAM available.
+
+### Session Cookie Not Persisting Behind a Reverse Proxy
+
+- **Cause**: Missing `X-Forwarded-Proto` header or accessing an HTTPS-configured setup over plain HTTP.
+- **Fix**: Forward `Host`, `X-Forwarded-For`, and `X-Forwarded-Proto` in Caddy or Nginx as shown in the [Docker Deployment Guide](./deployment-docker.md#reverse-proxy-examples).
