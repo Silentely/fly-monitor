@@ -5,13 +5,71 @@ import {
   type TransportRequest,
   type TransportResponse,
 } from '@fly-monitor/shared';
-import { assertSafeExternalUrl } from '@fly-monitor/security';
+import { assertSafeExternalUrl, assertSafeIpAddress } from '@fly-monitor/security';
 
 const DEFAULT_TIMEOUT_MS = 12_000;
 const DEFAULT_MAX_BYTES = 2 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const SENSITIVE_REDIRECT_HEADERS = new Set(['authorization', 'cookie', 'proxy-authorization']);
+const DEFAULT_DOH_ENDPOINT = 'https://cloudflare-dns.com/dns-query';
+
+export type CloudflareDnsResolver = (hostname: string, signal?: AbortSignal) => Promise<string[]>;
+
+export interface CloudflareAccountTransportOptions {
+  dnsResolver?: CloudflareDnsResolver;
+  dohEndpoint?: string;
+}
+
+interface DohJsonResponse {
+  Status?: number;
+  Answer?: Array<{ type?: number; data?: string }>;
+}
+
+function isIpLiteral(hostname: string): boolean {
+  const clean = hostname.trim().replace(/^\[|\]$/g, '');
+  if (clean.includes(':')) return true;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(clean)) return true;
+  if (/^(0x[0-9a-f]+|\d+)$/i.test(clean)) return true;
+  return false;
+}
+
+async function queryDohRecord(
+  endpoint: string,
+  hostname: string,
+  recordType: 'A' | 'AAAA',
+  signal?: AbortSignal,
+): Promise<string[]> {
+  const url = `${endpoint}?name=${encodeURIComponent(hostname)}&type=${recordType}`;
+  const res = await fetch(url, {
+    method: 'GET',
+    headers: { Accept: 'application/dns-json' },
+    signal,
+    redirect: 'manual',
+  });
+  if (!res.ok) {
+    throw new AppError('UPSTREAM_ERROR', `DNS-over-HTTPS query failed with status ${res.status}`, 502);
+  }
+  const data = (await res.json()) as DohJsonResponse;
+  const expectedType = recordType === 'A' ? 1 : 28;
+  const ips: string[] = [];
+  for (const ans of data.Answer ?? []) {
+    if (ans.type === expectedType && typeof ans.data === 'string' && ans.data.trim()) {
+      ips.push(ans.data.trim());
+    }
+  }
+  return ips;
+}
+
+function createDohResolver(endpoint: string): CloudflareDnsResolver {
+  return async (hostname: string, signal?: AbortSignal): Promise<string[]> => {
+    const [v4, v6] = await Promise.all([
+      queryDohRecord(endpoint, hostname, 'A', signal),
+      queryDohRecord(endpoint, hostname, 'AAAA', signal),
+    ]);
+    return [...v4, ...v6];
+  };
+}
 
 function stripHeaders(
   headers: Record<string, string> | undefined,
@@ -29,6 +87,40 @@ function stripHeaders(
 
 export class CloudflareAccountTransport implements AccountTransport {
   readonly supportedProtocols = ['direct'] as const;
+  private readonly dnsResolver: CloudflareDnsResolver;
+
+  constructor(opts: CloudflareAccountTransportOptions = {}) {
+    this.dnsResolver = opts.dnsResolver ?? createDohResolver(opts.dohEndpoint ?? DEFAULT_DOH_ENDPOINT);
+  }
+
+  private async resolveAndAssertSafeHost(hostname: string, signal?: AbortSignal): Promise<void> {
+    const clean = hostname.trim().replace(/^\[|\]$/g, '');
+    if (isIpLiteral(clean)) {
+      assertSafeIpAddress(clean, 'external');
+      return;
+    }
+
+    let ips: string[];
+    try {
+      ips = await this.dnsResolver(clean, signal);
+    } catch (err) {
+      if (err instanceof AppError) throw err;
+      if (err instanceof Error && err.name === 'AbortError') throw err;
+      throw new AppError(
+        'UPSTREAM_ERROR',
+        `DNS resolution failed for ${clean}: ${err instanceof Error ? err.message : String(err)}`,
+        502,
+      );
+    }
+
+    if (!Array.isArray(ips) || ips.length === 0) {
+      throw new AppError('UPSTREAM_ERROR', `DNS resolution returned no addresses for ${clean}`, 502);
+    }
+
+    for (const ip of ips) {
+      assertSafeIpAddress(ip, 'external');
+    }
+  }
 
   async request(req: TransportRequest): Promise<TransportResponse> {
     let currentParsed = assertSafeExternalUrl(req.url);
@@ -46,6 +138,8 @@ export class CloudflareAccountTransport implements AccountTransport {
     const maxBytes = req.maxResponseBytes ?? DEFAULT_MAX_BYTES;
     const controller = new AbortController();
     let timedOut = false;
+    const started = Date.now();
+    const deadline = started + timeoutMs;
     const timer = setTimeout(() => {
       timedOut = true;
       controller.abort();
@@ -58,7 +152,6 @@ export class CloudflareAccountTransport implements AccountTransport {
         req.signal.addEventListener('abort', onExternalAbort, { once: true });
       }
     }
-    const started = Date.now();
 
     let currentUrl = currentParsed.toString();
     let currentMethod = req.method ?? 'GET';
@@ -67,6 +160,18 @@ export class CloudflareAccountTransport implements AccountTransport {
 
     try {
       for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+        if (Date.now() >= deadline) {
+          timedOut = true;
+          throw new AppError('UPSTREAM_TIMEOUT', `Cloudflare fetch timed out after ${timeoutMs}ms`, 504);
+        }
+
+        await this.resolveAndAssertSafeHost(currentParsed.hostname, controller.signal);
+
+        if (Date.now() >= deadline) {
+          timedOut = true;
+          throw new AppError('UPSTREAM_TIMEOUT', `Cloudflare fetch timed out after ${timeoutMs}ms`, 504);
+        }
+
         const response = await fetch(currentUrl, {
           method: currentMethod,
           headers: currentHeaders,

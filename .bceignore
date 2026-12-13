@@ -33,3 +33,5 @@ secrets.json
 *.sqlite
 *.sqlite3
 *.db
+# Local review notes
+docs/pain-points/

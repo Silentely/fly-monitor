@@ -37,6 +37,8 @@ export interface AccountRow {
 
 const DEFAULT_LIST_ACCOUNTS_LIMIT = 200;
 const MAX_LIST_ACCOUNTS_LIMIT = 500;
+// Stay well below Cloudflare D1's 100 bound-parameter limit per query
+const ACCOUNT_ORG_QUERY_CHUNK_SIZE = 50;
 
 type AccountSummaryRow = Omit<AccountRow, 'token_enc' | 'token_key_version'>;
 
@@ -79,26 +81,30 @@ export class AccountService {
     >();
 
     if (rows.length > 0) {
-      const placeholders = rows.map(() => '?').join(', ');
-      const orgLinks = await this.runtime.db.query<{
-        account_id: string;
-        organization_id: string;
-        fly_org_slug: string;
-        name: string;
-        plan_name: string | null;
-        billing_status: string | null;
-      }>(
-        `SELECT ao.account_id, o.id AS organization_id, o.fly_org_slug, o.name, o.plan_name, o.billing_status
-         FROM account_organizations ao
-         JOIN organizations o ON o.id = ao.organization_id
-         WHERE ao.account_id IN (${placeholders})`,
-        rows.map((r) => r.id),
-      );
+      const accountIds = rows.map((r) => r.id);
+      for (let i = 0; i < accountIds.length; i += ACCOUNT_ORG_QUERY_CHUNK_SIZE) {
+        const chunk = accountIds.slice(i, i + ACCOUNT_ORG_QUERY_CHUNK_SIZE);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const orgLinks = await this.runtime.db.query<{
+          account_id: string;
+          organization_id: string;
+          fly_org_slug: string;
+          name: string;
+          plan_name: string | null;
+          billing_status: string | null;
+        }>(
+          `SELECT ao.account_id, o.id AS organization_id, o.fly_org_slug, o.name, o.plan_name, o.billing_status
+           FROM account_organizations ao
+           JOIN organizations o ON o.id = ao.organization_id
+           WHERE ao.account_id IN (${placeholders})`,
+          chunk,
+        );
 
-      for (const link of orgLinks) {
-        const list = orgsByAcc.get(link.account_id) ?? [];
-        list.push(link);
-        orgsByAcc.set(link.account_id, list);
+        for (const link of orgLinks) {
+          const list = orgsByAcc.get(link.account_id) ?? [];
+          list.push(link);
+          orgsByAcc.set(link.account_id, list);
+        }
       }
     }
 
@@ -125,6 +131,30 @@ export class AccountService {
       createdAt: r.created_at,
       updatedAt: r.updated_at,
     }));
+  }
+
+  async countAccounts(): Promise<number> {
+    const row = await this.runtime.db.queryOne<{ total: number }>('SELECT COUNT(*) AS total FROM accounts');
+    return Number(row?.total ?? 0);
+  }
+
+  async listAccountsPage(options?: { limit?: number; offset?: number }) {
+    const limit = Math.max(
+      1,
+      Math.min(MAX_LIST_ACCOUNTS_LIMIT, Math.trunc(options?.limit ?? DEFAULT_LIST_ACCOUNTS_LIMIT)),
+    );
+    const offset = Math.max(0, Math.trunc(options?.offset ?? 0));
+    const [items, total] = await Promise.all([
+      this.listAccounts({ limit, offset }),
+      this.countAccounts(),
+    ]);
+    return {
+      items,
+      total,
+      limit,
+      offset,
+      hasMore: offset + items.length < total,
+    };
   }
 
   async createAccount(input: {

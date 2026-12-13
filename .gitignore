@@ -90,6 +90,7 @@ skills/
 .full-review/
 .evolver/
 docs/plans/
+docs/pain-points/
 .evolver.lock
 evolver.pid
 coding-trajectories.jsonl

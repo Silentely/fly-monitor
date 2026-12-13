@@ -352,6 +352,7 @@ export class PersistentJobEngine {
        WHERE id = ? AND status = 'running' AND lease_owner = ?`,
       [nextLeaseUntil, now, jobId, this.workerId],
     );
+    if (res.changes > 0) this.budget.recordDbWrite(1);
     return res.changes > 0;
   }
 
@@ -384,6 +385,7 @@ export class PersistentJobEngine {
         now,
       ],
     );
+    this.budget.recordDbWrite(1);
     return { id, deduplicated: false };
   }
 
@@ -399,6 +401,7 @@ export class PersistentJobEngine {
        WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?`,
       [now, now],
     );
+    if (res.changes > 0) this.budget.recordDbWrite(1);
     return res.changes;
   }
 
@@ -447,6 +450,7 @@ export class PersistentJobEngine {
           [this.workerId, leaseUntil, now, now, job.id],
         );
         if (claimed.changes === 0) continue;
+        this.budget.recordDbWrite(1);
 
         processed++;
         const renewEveryMs =
@@ -470,16 +474,19 @@ export class PersistentJobEngine {
              WHERE id = ?`,
             [JSON.stringify(result), nowIso(), nowIso(), job.id],
           );
+          this.budget.recordDbWrite(1);
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          const msg = redactSensitiveText(rawMsg).slice(0, 500);
           const nextStatus: JobStatus = job.attempts + 1 >= job.max_attempts ? 'failed' : 'retry_scheduled';
           const backoffMs = Math.min(300_000, 15_000 * Math.pow(2, job.attempts));
           await this.runtime.db.execute(
             `UPDATE jobs SET status = ?, error_message = ?, lease_owner = NULL, lease_expires_at = NULL,
                run_after = ?, updated_at = ?
              WHERE id = ?`,
-            [nextStatus, msg.slice(0, 500), new Date(Date.now() + backoffMs).toISOString(), nowIso(), job.id],
+            [nextStatus, msg, new Date(Date.now() + backoffMs).toISOString(), nowIso(), job.id],
           );
+          this.budget.recordDbWrite(1);
         } finally {
           if (heartbeat) clearInterval(heartbeat);
         }
@@ -699,24 +706,79 @@ export class PersistentJobEngine {
       opts?.maxEnqueue !== undefined && Number.isFinite(opts.maxEnqueue)
         ? Math.max(0, Math.floor(opts.maxEnqueue))
         : undefined;
-    let remaining = cap;
-    const consume = (n: number) => {
-      if (remaining !== undefined) remaining = Math.max(0, remaining - n);
-      return n;
+
+    if (cap === undefined) {
+      const accountSyncs = await this.scheduleDueAccountSyncs();
+      const billingSyncs = await this.scheduleDueBillingSyncs();
+      const metricsSyncs = await this.scheduleDueMetricsSyncs(opts?.metricsIntervalSec);
+      const imageChecks = await this.scheduleDueImageChecks();
+      const retentionCleanups = await this.scheduleDueRetentionCleanup();
+      return {
+        total: accountSyncs + billingSyncs + metricsSyncs + imageChecks + retentionCleanups,
+        accountSyncs,
+        billingSyncs,
+        metricsSyncs,
+        imageChecks,
+        retentionCleanups,
+      };
+    }
+
+    if (cap === 0) {
+      return {
+        total: 0,
+        accountSyncs: 0,
+        billingSyncs: 0,
+        metricsSyncs: 0,
+        imageChecks: 0,
+        retentionCleanups: 0,
+      };
+    }
+
+    const counts = {
+      accountSyncs: 0,
+      billingSyncs: 0,
+      metricsSyncs: 0,
+      imageChecks: 0,
+      retentionCleanups: 0,
     };
 
-    const accountSyncs = consume(await this.scheduleDueAccountSyncs(remaining));
-    const billingSyncs = consume(await this.scheduleDueBillingSyncs(remaining));
-    const metricsSyncs = consume(await this.scheduleDueMetricsSyncs(opts?.metricsIntervalSec, remaining));
-    const imageChecks = consume(await this.scheduleDueImageChecks(remaining));
-    const retentionCleanups = consume(await this.scheduleDueRetentionCleanup(remaining));
+    const schedulers: Array<{ key: keyof typeof counts; run: (limit: number) => Promise<number> }> = [
+      { key: 'accountSyncs', run: (limit) => this.scheduleDueAccountSyncs(limit) },
+      { key: 'billingSyncs', run: (limit) => this.scheduleDueBillingSyncs(limit) },
+      { key: 'metricsSyncs', run: (limit) => this.scheduleDueMetricsSyncs(opts?.metricsIntervalSec, limit) },
+      { key: 'imageChecks', run: (limit) => this.scheduleDueImageChecks(limit) },
+      { key: 'retentionCleanups', run: (limit) => this.scheduleDueRetentionCleanup(limit) },
+    ];
+
+    let remaining = cap;
+    // Pass 1: fair per-type base quota so high-volume job types (e.g. account_sync) cannot starve other job types
+    const baseQuota = Math.max(1, Math.floor(cap / schedulers.length));
+    for (const s of schedulers) {
+      if (remaining <= 0) break;
+      const quota = Math.min(baseQuota, remaining);
+      const added = await s.run(quota);
+      counts[s.key] += added;
+      remaining = Math.max(0, remaining - added);
+    }
+
+    // Pass 2: redistribute any unused budget across remaining due jobs
+    if (remaining > 0) {
+      for (const s of schedulers) {
+        if (remaining <= 0) break;
+        const added = await s.run(remaining);
+        counts[s.key] += added;
+        remaining = Math.max(0, remaining - added);
+      }
+    }
+
     return {
-      total: accountSyncs + billingSyncs + metricsSyncs + imageChecks + retentionCleanups,
-      accountSyncs,
-      billingSyncs,
-      metricsSyncs,
-      imageChecks,
-      retentionCleanups,
+      total:
+        counts.accountSyncs +
+        counts.billingSyncs +
+        counts.metricsSyncs +
+        counts.imageChecks +
+        counts.retentionCleanups,
+      ...counts,
     };
   }
 

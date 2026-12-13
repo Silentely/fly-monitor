@@ -32,6 +32,45 @@ export interface NodeAccountTransportOptions {
   dnsLookup?: DnsLookupFn;
 }
 
+export function createPinnedLookup(resolvedTargets: ResolvedAddress[]): net.LookupFunction {
+  return ((
+    _hostname: string,
+    options:
+      | dns.LookupOptions
+      | number
+      | ((err: NodeJS.ErrnoException | null, address: string | dns.LookupAddress[], family?: number) => void),
+    callback?: (
+      err: NodeJS.ErrnoException | null,
+      address: string | dns.LookupAddress[],
+      family?: number,
+    ) => void,
+  ) => {
+    const cb = typeof options === 'function' ? options : callback!;
+    const opts: dns.LookupOptions =
+      typeof options === 'number'
+        ? { family: options }
+        : typeof options === 'object' && options !== null
+          ? options
+          : {};
+    const requestedFamily = opts.family === 4 || opts.family === 6 ? opts.family : undefined;
+    const matching = requestedFamily
+      ? resolvedTargets.filter((t) => t.family === requestedFamily)
+      : resolvedTargets;
+    const candidates = matching.length > 0 ? matching : resolvedTargets;
+
+    if (opts.all) {
+      cb(
+        null,
+        candidates.map((t) => ({ address: t.address, family: t.family })),
+      );
+      return;
+    }
+
+    const selected = candidates[0]!;
+    cb(null, selected.address, selected.family);
+  }) as unknown as net.LookupFunction;
+}
+
 function stripHeaders(
   headers: Record<string, string> | undefined,
   names: Set<string>,
@@ -172,6 +211,7 @@ export function connectSocks5Tunnel(
 
     let stage: 'greeting' | 'auth' | 'connect' = 'greeting';
     let settled = false;
+    let buffer: Buffer = Buffer.alloc(0);
     const hasAuth = Boolean(proxy.username);
 
     const cleanup = () => {
@@ -221,39 +261,93 @@ export function connectSocks5Tunnel(
 
     socket.on('data', (chunk: Buffer) => {
       if (settled) return;
-      if (stage === 'greeting') {
-        if (chunk.length < 2 || chunk[0] !== 0x05) return fail('Invalid SOCKS5 greeting response');
-        const chosen = chunk[1];
-        if (chosen === 0x00) {
+      buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk]);
+
+      while (!settled) {
+        if (stage === 'greeting') {
+          if (buffer.length < 2) return;
+          const ver = buffer[0];
+          const chosen = buffer[1];
+          buffer = buffer.subarray(2);
+          if (ver !== 0x05) return fail('Invalid SOCKS5 greeting response');
+          if (chosen === 0x00) {
+            sendConnect();
+          } else if (chosen === 0x02 && hasAuth) {
+            stage = 'auth';
+            const u = Buffer.from(proxy.username ?? '', 'utf8');
+            const p = Buffer.from(proxy.password ?? '', 'utf8');
+            const buf = Buffer.alloc(3 + u.length + p.length);
+            buf[0] = 0x01;
+            buf[1] = u.length;
+            u.copy(buf, 2);
+            buf[2 + u.length] = p.length;
+            p.copy(buf, 3 + u.length);
+            socket.write(buf);
+          } else {
+            return fail('SOCKS5 proxy rejected authentication methods');
+          }
+          continue;
+        }
+
+        if (stage === 'auth') {
+          if (buffer.length < 2) return;
+          const status = buffer[1];
+          buffer = buffer.subarray(2);
+          if (status !== 0x00) return fail('SOCKS5 authentication failed');
           sendConnect();
-        } else if (chosen === 0x02 && hasAuth) {
-          stage = 'auth';
-          const u = Buffer.from(proxy.username ?? '', 'utf8');
-          const p = Buffer.from(proxy.password ?? '', 'utf8');
-          const buf = Buffer.alloc(3 + u.length + p.length);
-          buf[0] = 0x01;
-          buf[1] = u.length;
-          u.copy(buf, 2);
-          buf[2 + u.length] = p.length;
-          p.copy(buf, 3 + u.length);
-          socket.write(buf);
-        } else {
-          fail('SOCKS5 proxy rejected authentication methods');
+          continue;
         }
-      } else if (stage === 'auth') {
-        if (chunk.length < 2 || chunk[1] !== 0x00) return fail('SOCKS5 authentication failed');
-        sendConnect();
-      } else if (stage === 'connect') {
-        if (chunk.length < 2 || chunk[0] !== 0x05 || chunk[1] !== 0x00) {
-          return fail(`SOCKS5 CONNECT failed with code ${chunk[1] ?? 'unknown'}`);
+
+        if (stage === 'connect') {
+          if (buffer.length < 4) return;
+          const ver = buffer[0];
+          const rep = buffer[1];
+          const atyp = buffer[3];
+          if (ver !== 0x05 || rep !== 0x00) {
+            return fail(`SOCKS5 CONNECT failed with code ${rep ?? 'unknown'}`);
+          }
+
+          let expectedLen: number;
+          if (atyp === 0x01) {
+            expectedLen = 10; // VER(1)+REP(1)+RSV(1)+ATYP(1)+IPv4(4)+PORT(2)
+          } else if (atyp === 0x03) {
+            if (buffer.length < 5) return;
+            expectedLen = 7 + buffer[4]!; // VER(1)+REP(1)+RSV(1)+ATYP(1)+LEN(1)+DOMAIN(N)+PORT(2)
+          } else if (atyp === 0x04) {
+            expectedLen = 22; // VER(1)+REP(1)+RSV(1)+ATYP(1)+IPv6(16)+PORT(2)
+          } else {
+            return fail(`Invalid SOCKS5 CONNECT address type: ${atyp}`);
+          }
+
+          if (buffer.length < expectedLen) return;
+          const extra = buffer.length > expectedLen ? Buffer.from(buffer.subarray(expectedLen)) : null;
+          buffer = Buffer.alloc(0);
+
+          settled = true;
+          cleanup();
+          socket.setTimeout(0);
+          socket.pause();
+          socket.removeAllListeners('data');
+          socket.removeAllListeners('timeout');
+          socket.removeAllListeners('error');
+          if (extra && extra.length > 0) {
+            socket.unshift(extra);
+          }
+          // Re-arm flowing mode once the next consumer (http.request / tls.connect / caller) attaches a 'data' listener
+          const onNextConsumer = (event: string | symbol) => {
+            if (event === 'data') {
+              socket.removeListener('newListener', onNextConsumer);
+              process.nextTick(() => {
+                if (!socket.destroyed) socket.resume();
+              });
+            } else if (event === 'readable') {
+              socket.removeListener('newListener', onNextConsumer);
+            }
+          };
+          socket.on('newListener', onNextConsumer);
+          resolve(socket);
+          return;
         }
-        settled = true;
-        cleanup();
-        socket.setTimeout(0);
-        socket.removeAllListeners('data');
-        socket.removeAllListeners('timeout');
-        socket.removeAllListeners('error');
-        resolve(socket);
       }
     });
   });
@@ -269,12 +363,12 @@ export class NodeAccountTransport implements AccountTransport {
     this.dnsLookup = opts.dnsLookup ?? ((hostname, options) => dns.promises.lookup(hostname, options));
   }
 
-  private async resolveSafeHost(hostname: string, context: string): Promise<ResolvedAddress> {
+  private async resolveSafeHost(hostname: string, context: string): Promise<ResolvedAddress[]> {
     const clean = hostname.trim().replace(/^\[|\]$/g, '');
     const ipFamily = net.isIP(clean);
     if (ipFamily === 4 || ipFamily === 6) {
       assertSafeIpAddress(clean, context);
-      return { address: clean, family: ipFamily };
+      return [{ address: clean, family: ipFamily }];
     }
 
     let records: Array<{ address: string; family: number }>;
@@ -292,15 +386,16 @@ export class NodeAccountTransport implements AccountTransport {
       throw new AppError('UPSTREAM_ERROR', `DNS resolution returned no addresses for ${clean}`, 502);
     }
 
+    const resolved: ResolvedAddress[] = [];
     for (const rec of records) {
       assertSafeIpAddress(rec.address, context);
+      resolved.push({
+        address: rec.address,
+        family: rec.family === 6 ? 6 : 4,
+      });
     }
 
-    const first = records[0]!;
-    return {
-      address: first.address,
-      family: first.family === 6 ? 6 : 4,
-    };
+    return resolved;
   }
 
   async request(req: TransportRequest): Promise<TransportResponse> {
@@ -308,6 +403,7 @@ export class NodeAccountTransport implements AccountTransport {
     const timeoutMs = req.timeoutMs ?? req.proxy?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const maxBytes = req.maxResponseBytes ?? DEFAULT_MAX_BYTES;
     const started = Date.now();
+    const deadline = started + timeoutMs;
 
     let currentReq: TransportRequest = {
       ...req,
@@ -316,7 +412,11 @@ export class NodeAccountTransport implements AccountTransport {
     };
 
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-      const response = await this.executeSingleHop(currentParsed, currentReq, timeoutMs, maxBytes, started);
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        throw new AppError('UPSTREAM_TIMEOUT', `Request timed out after ${timeoutMs}ms`, 504);
+      }
+      const response = await this.executeSingleHop(currentParsed, currentReq, remainingMs, maxBytes, started, deadline);
       const location = response.headers.location;
       if (REDIRECT_STATUSES.has(response.status) && location) {
         if (hop === MAX_REDIRECTS) {
@@ -370,18 +470,33 @@ export class NodeAccountTransport implements AccountTransport {
     timeoutMs: number,
     maxBytes: number,
     started: number,
+    deadline: number,
   ): Promise<TransportResponse> {
     const proxy = req.proxy;
     if (!proxy || proxy.protocol === 'direct') {
-      const resolvedTarget = await this.resolveSafeHost(parsedUrl.hostname, 'external');
-      return this.doDirectRequest(parsedUrl, resolvedTarget, req, timeoutMs, maxBytes, started);
+      const resolvedTargets = await this.resolveSafeHost(parsedUrl.hostname, 'external');
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        throw new AppError('UPSTREAM_TIMEOUT', `Request timed out after ${timeoutMs}ms`, 504);
+      }
+      return this.doDirectRequest(parsedUrl, resolvedTargets, req, remainingMs, maxBytes, started);
     }
 
     if (!proxy.host || !proxy.port) {
       throw new AppError('BAD_REQUEST', 'Proxy host and port are required', 400);
     }
     assertSafeProxyHost(proxy.host, proxy.port);
-    const resolvedProxy = await this.resolveSafeHost(proxy.host, 'proxy');
+    // Validate both proxy host and target host DNS before opening any tunnel
+    const [resolvedProxyList] = await Promise.all([
+      this.resolveSafeHost(proxy.host, 'proxy'),
+      this.resolveSafeHost(parsedUrl.hostname, 'external'),
+    ]);
+    const resolvedProxy = resolvedProxyList[0]!;
+
+    const connectRemainingMs = deadline - Date.now();
+    if (connectRemainingMs <= 0) {
+      throw new AppError('UPSTREAM_TIMEOUT', `Proxied request timed out after ${timeoutMs}ms`, 504);
+    }
 
     // Strictly fail if proxy fails — NEVER silently fall back to direct!
     const isHttps = parsedUrl.protocol === 'https:';
@@ -389,8 +504,8 @@ export class NodeAccountTransport implements AccountTransport {
 
     const rawSocket =
       proxy.protocol === 'socks5'
-        ? await connectSocks5Tunnel(proxy, resolvedProxy, parsedUrl.hostname, targetPort, timeoutMs, req.signal)
-        : await connectHttpTunnel(proxy, resolvedProxy, parsedUrl.hostname, targetPort, timeoutMs, req.signal);
+        ? await connectSocks5Tunnel(proxy, resolvedProxy, parsedUrl.hostname, targetPort, connectRemainingMs, req.signal)
+        : await connectHttpTunnel(proxy, resolvedProxy, parsedUrl.hostname, targetPort, connectRemainingMs, req.signal);
 
     let transportSocket: net.Socket = rawSocket;
     let earlyError: Error | null = null;
@@ -416,13 +531,18 @@ export class NodeAccountTransport implements AccountTransport {
         throw new AppError('UPSTREAM_ERROR', `TLS tunnel setup failed: ${(earlyError as Error).message}`, 502);
       }
 
+      const sendRemainingMs = deadline - Date.now();
+      if (sendRemainingMs <= 0) {
+        throw new AppError('UPSTREAM_TIMEOUT', `Proxied request timed out after ${timeoutMs}ms`, 504);
+      }
+
       return await this.sendOverSocket(
         parsedUrl,
         req,
         transportSocket,
         rawSocket,
         isHttps,
-        timeoutMs,
+        sendRemainingMs,
         maxBytes,
         started,
         onEarlyError,
@@ -443,7 +563,7 @@ export class NodeAccountTransport implements AccountTransport {
 
   private doDirectRequest(
     parsedUrl: URL,
-    resolvedTarget: ResolvedAddress,
+    resolvedTargets: ResolvedAddress[],
     req: TransportRequest,
     timeoutMs: number,
     maxBytes: number,
@@ -463,9 +583,7 @@ export class NodeAccountTransport implements AccountTransport {
           agent: isHttps ? this.directHttpsAgent : this.directHttpAgent,
           timeout: timeoutMs,
           signal: req.signal,
-          lookup: (_hostname, _options, callback) => {
-            callback(null, resolvedTarget.address, resolvedTarget.family);
-          },
+          lookup: createPinnedLookup(resolvedTargets),
           ...(isHttps ? { servername: parsedUrl.hostname } : {}),
         } as https.RequestOptions,
         async (res) => {

@@ -88,7 +88,7 @@ export default {
       (async () => {
         try {
           // Bound both enqueue fan-out and batch execution to stay well within Cloudflare Free 50 subrequests / 10ms CPU
-          await jobs.scheduleDueJobs({ maxEnqueue: 5 });
+          await jobs.scheduleDueJobs({ maxEnqueue: 10 });
           await jobs.processBatch(1);
         } finally {
           await budget.flushDbWrites();

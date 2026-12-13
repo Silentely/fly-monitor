@@ -227,7 +227,9 @@ describe('P1-2: Transport SSRF, DNS rebinding, and redirect validation', () => {
     );
     vi.stubGlobal('fetch', fetchMock);
 
-    const transport = new CloudflareAccountTransport();
+    const transport = new CloudflareAccountTransport({
+      dnsResolver: async () => ['93.184.216.34'],
+    });
     await expect(
       transport.request({ url: 'https://api.example.com/start', headers: { Authorization: 'Bearer secret' } }),
     ).rejects.toMatchObject({ code: 'SSRF_BLOCKED' });
@@ -248,7 +250,9 @@ describe('P1-2: Transport SSRF, DNS rebinding, and redirect validation', () => {
       .mockResolvedValueOnce(new Response('{"ok":true}', { status: 200 }));
     vi.stubGlobal('fetch', fetchMock);
 
-    const transport = new CloudflareAccountTransport();
+    const transport = new CloudflareAccountTransport({
+      dnsResolver: async () => ['93.184.216.34'],
+    });
     const res = await transport.request({
       url: 'https://api.example.com/start',
       headers: { Authorization: 'Bearer top-secret', Accept: 'application/json' },
@@ -289,14 +293,14 @@ describe('P1-4: Budget persistence, bounded scheduling, and job lease renewal', 
       await runMigrations(db);
       const smallBudget = { ...DOCKER_DEFAULT_BUDGET, dailyDbWriteBudget: 100 };
 
-      // Node/DB persistence
+      // Node/DB persistence (includes +1 DB write overhead per flush to system_settings)
       const m1 = new ResourceBudgetManager(smallBudget, { db, runtimeMode: 'docker' });
       m1.recordDbWrite(60);
       await m1.flushDbWrites();
 
       const m2 = new ResourceBudgetManager(smallBudget, { db, runtimeMode: 'docker' });
       await m2.loadPersistedDbWrites();
-      expect(m2.getStats().dbWritesToday).toBe(60);
+      expect(m2.getStats().dbWritesToday).toBe(61);
       expect(m2.canRunBackgroundSync()).toBe(true);
 
       m2.recordDbWrite(35);
@@ -304,7 +308,7 @@ describe('P1-4: Budget persistence, bounded scheduling, and job lease renewal', 
 
       const m3 = new ResourceBudgetManager(smallBudget, { db, runtimeMode: 'docker' });
       await m3.loadPersistedDbWrites();
-      expect(m3.getStats().dbWritesToday).toBe(95);
+      expect(m3.getStats().dbWritesToday).toBe(97);
       expect(m3.canRunBackgroundSync()).toBe(false);
       expect(m3.isDegraded()).toBe(true);
 

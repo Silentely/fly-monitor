@@ -262,7 +262,10 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
 
   app.post('/api/v1/auth/tokens', async (c) => {
     const user = requireRole(['admin', 'operator'])(c.get('user'));
-    const body = await c.req.json<{ name: string; scopes?: string[]; expiresInDays?: number }>();
+    const body = await c.req.json<{ name: string; scopes?: unknown; expiresInDays?: number }>();
+    if (body.scopes !== undefined && !Array.isArray(body.scopes)) {
+      throw new AppError('BAD_REQUEST', 'scopes must be an array of strings', 400);
+    }
     const requestedScopes = (body.scopes && body.scopes.length > 0 ? body.scopes : ['read'])
       .map((s) => String(s).trim().toLowerCase())
       .filter(Boolean);
@@ -355,7 +358,19 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
 
   // ==================== ACCOUNTS & PROXIES ====================
 
-  app.get('/api/v1/accounts', async (c) => c.json({ items: await accounts.listAccounts() }));
+  app.get('/api/v1/accounts', async (c) => {
+    const rawLimit = c.req.query('limit');
+    const rawOffset = c.req.query('offset');
+    const parsedLimit = rawLimit !== undefined ? Number(rawLimit) : undefined;
+    const parsedOffset = rawOffset !== undefined ? Number(rawOffset) : undefined;
+    if (parsedLimit !== undefined && (!Number.isFinite(parsedLimit) || parsedLimit < 1)) {
+      throw new AppError('BAD_REQUEST', 'limit must be a positive integer', 400);
+    }
+    if (parsedOffset !== undefined && (!Number.isFinite(parsedOffset) || parsedOffset < 0)) {
+      throw new AppError('BAD_REQUEST', 'offset must be a non-negative integer', 400);
+    }
+    return c.json(await accounts.listAccountsPage({ limit: parsedLimit, offset: parsedOffset }));
+  });
 
   app.post('/api/v1/accounts', async (c) => {
     const user = requireRole(['admin', 'operator'])(c.get('user'));

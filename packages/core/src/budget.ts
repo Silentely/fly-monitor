@@ -31,6 +31,8 @@ export class ResourceBudgetManager {
   private activeGlobal = 0;
   private readonly activeByKey = new Map<string, number>();
   private activeFlush: Promise<number> | null = null;
+  private activeStaleFlush: Promise<void> | null = null;
+  private readonly staleDayPending = new Map<string, { snapshotTotal: number; delta: number }>();
 
   constructor(config: ResourceBudgetConfig, persistence?: BudgetPersistenceOptions) {
     this.config = config;
@@ -40,9 +42,68 @@ export class ResourceBudgetManager {
   private rollDayIfNeeded(): void {
     const today = new Date().toISOString().slice(0, 10);
     if (today !== this.dayKey) {
+      if (this.pendingDelta > 0 && (this.persistence?.cache || this.persistence?.db)) {
+        const prev = this.staleDayPending.get(this.dayKey);
+        this.staleDayPending.set(this.dayKey, {
+          snapshotTotal: Math.max(prev?.snapshotTotal ?? 0, this.dbWritesToday),
+          delta: (prev?.delta ?? 0) + this.pendingDelta,
+        });
+        void this.flushStaleDays().catch(() => {});
+      }
       this.dayKey = today;
       this.dbWritesToday = 0;
       this.pendingDelta = 0;
+    }
+  }
+
+  private async flushStaleDays(): Promise<void> {
+    if (this.activeStaleFlush) {
+      await this.activeStaleFlush;
+    }
+    if (this.staleDayPending.size === 0 || (!this.persistence?.cache && !this.persistence?.db)) {
+      return;
+    }
+
+    const run = (async () => {
+      const entries = Array.from(this.staleDayPending.entries());
+      this.staleDayPending.clear();
+      const dbWriteOverhead = this.useKvStorage() ? 0 : this.persistence?.db ? 1 : 0;
+
+      for (const [staleDay, { snapshotTotal, delta }] of entries) {
+        try {
+          if (!this.useKvStorage() && this.persistence?.db) {
+            // In single-row DB mode, avoid overwriting a newer day already persisted
+            const row = await this.persistence.db.queryOne<{ value_json: string }>(
+              'SELECT value_json FROM system_settings WHERE key = ?',
+              [DB_SETTINGS_KEY],
+            );
+            const parsed = row?.value_json
+              ? safeJsonParse<PersistedDailyWrites | null>(row.value_json, null)
+              : null;
+            if (parsed && parsed.day > staleDay) {
+              continue;
+            }
+          }
+          const persisted = await this.readPersistedCount(staleDay);
+          const nextCount = Math.max(snapshotTotal, persisted + delta) + dbWriteOverhead;
+          await this.writePersistedCount(staleDay, nextCount);
+        } catch {
+          const existing = this.staleDayPending.get(staleDay);
+          this.staleDayPending.set(staleDay, {
+            snapshotTotal: Math.max(existing?.snapshotTotal ?? 0, snapshotTotal),
+            delta: (existing?.delta ?? 0) + delta,
+          });
+        }
+      }
+    })();
+
+    this.activeStaleFlush = run;
+    try {
+      await run;
+    } finally {
+      if (this.activeStaleFlush === run) {
+        this.activeStaleFlush = null;
+      }
     }
   }
 
@@ -117,6 +178,7 @@ export class ResourceBudgetManager {
 
   async flushDbWrites(): Promise<number> {
     this.rollDayIfNeeded();
+    await this.flushStaleDays();
     if ((!this.persistence?.cache && !this.persistence?.db) || this.pendingDelta <= 0) {
       return this.dbWritesToday;
     }
@@ -128,14 +190,18 @@ export class ResourceBudgetManager {
 
     const run = (async (): Promise<number> => {
       const targetDay = this.dayKey;
+      const snapshotTotal = this.dbWritesToday;
       const delta = this.pendingDelta;
       this.pendingDelta = 0;
+      // Persisting budget stats to SQLite/D1 consumes 1 real DB write (KV does not)
+      const dbWriteOverhead = this.useKvStorage() ? 0 : this.persistence?.db ? 1 : 0;
       try {
         const persisted = await this.readPersistedCount(targetDay);
-        const nextCount = Math.max(this.dbWritesToday, persisted + delta);
+        const nextCount = Math.max(snapshotTotal, persisted + delta) + dbWriteOverhead;
         await this.writePersistedCount(targetDay, nextCount);
         if (this.dayKey === targetDay) {
-          this.dbWritesToday = Math.max(this.dbWritesToday, nextCount + this.pendingDelta);
+          // Only add writes recorded after the snapshot (current this.pendingDelta) to avoid double-counting
+          this.dbWritesToday = Math.max(this.dbWritesToday + dbWriteOverhead, nextCount + this.pendingDelta);
         }
         return this.dbWritesToday;
       } catch {
