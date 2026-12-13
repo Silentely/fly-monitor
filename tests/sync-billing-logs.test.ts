@@ -323,4 +323,74 @@ describe('App sync reconciliation, multi-account billing visibility, and system 
       await db.close();
     }
   });
+
+  it('cleans up stale local app when remote delete returns 404 and awaits API error logs before response', async () => {
+    const db = new NodeSqliteProvider(':memory:');
+    try {
+      await runMigrations(db);
+      const transport: AccountTransport = {
+        supportedProtocols: ['direct'],
+        async request(req) {
+          const url = new URL(req.url);
+          if (req.method === 'DELETE' && url.pathname === '/v1/apps/stale-app') {
+            return {
+              status: 404,
+              statusText: 'Not Found',
+              headers: {},
+              bodyText: JSON.stringify({ error: 'app not found' }),
+              latencyMs: 1,
+            };
+          }
+          return { status: 200, statusText: 'OK', headers: {}, bodyText: '{}', latencyMs: 1 };
+        },
+        async testProxy() {
+          return { ok: true, latencyMs: 1 };
+        },
+      };
+
+      const runtime = createTestRuntime(db, transport);
+      const { app } = createCoreApp(runtime);
+      const cookie = await setupAdminAndCookie(app);
+
+      const acc = (await (
+        await app.request('/api/v1/accounts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: cookie },
+          body: JSON.stringify({ name: 'Acc', token: 'fo1_tok', orgSlug: 'david-pandur' }),
+        })
+      ).json()) as { id: string };
+
+      const orgRow = await db.queryOne<{ id: string }>(
+        'SELECT id FROM organizations WHERE fly_org_slug = ?',
+        ['david-pandur'],
+      );
+      await db.execute(
+        `INSERT INTO apps_snapshot (id, account_id, organization_id, org_slug, app_name, status)
+         VALUES ('app_stale', ?, ?, 'david-pandur', 'stale-app', 'deployed')`,
+        [acc.id, orgRow!.id],
+      );
+
+      // Deleting an already-deleted remote app should succeed and remove local snapshot
+      const delRes = await app.request('/api/v1/apps/stale-app', {
+        method: 'DELETE',
+        headers: { Cookie: cookie },
+      });
+      expect(delRes.status).toBe(200);
+      expect(await delRes.json()).toMatchObject({ ok: true, alreadyDeletedRemotely: true });
+      expect(await db.query('SELECT id FROM apps_snapshot WHERE app_name = ?', ['stale-app'])).toHaveLength(0);
+
+      // Awaiting API error log in app.onError ensures immediate persistence (critical on Cloudflare Workers)
+      const notFoundRes = await app.request('/api/v1/apps/does-not-exist', {
+        headers: { Cookie: cookie },
+      });
+      expect(notFoundRes.status).toBe(404);
+
+      const apiLogs = (await (
+        await app.request('/api/v1/system/logs?category=api&level=warn', { headers: { Cookie: cookie } })
+      ).json()) as { items: Array<{ message: string }> };
+      expect(apiLogs.items.some((l) => l.message.includes('/api/v1/apps/does-not-exist'))).toBe(true);
+    } finally {
+      await db.close();
+    }
+  });
 });

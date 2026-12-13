@@ -21,6 +21,7 @@ interface BillingOverview {
     creditUsedCents: number;
     totalDueCents: number;
     creditBalanceCents: number;
+    credits?: Array<{ kind?: string; name?: string; remaining_cents?: number; granted_cents?: number | null; expires_at?: string | null }>;
     dataSource: string;
     unavailableFields?: string[];
     forecast: {
@@ -303,7 +304,21 @@ export function BillingPage({ locale }: { locale: Locale }) {
                   <td className="mono">
                     {org.dataSource === 'unavailable' ? t(locale, 'unavailable') : `${formatUsd(org.usageCents)} / ${formatUsd(org.totalDueCents)}`}
                   </td>
-                  <td className="mono">{org.dataSource === 'unavailable' ? '—' : formatUsd(org.creditBalanceCents)}</td>
+                  <td className="mono">
+                    {org.dataSource === 'unavailable' ? '—' : formatUsd(org.creditBalanceCents)}
+                    {org.dataSource !== 'unavailable' && org.credits && org.credits.length > 0 && (
+                      <div
+                        style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2, maxWidth: 210, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                        title={org.credits
+                          .map((c) => `${c.name || c.kind || 'credit'}: ${formatUsd(c.remaining_cents ?? 0)}`)
+                          .join(' · ')}
+                      >
+                        {org.credits
+                          .map((c) => `${c.name || c.kind || 'credit'} ${formatUsd(c.remaining_cents ?? 0)}`)
+                          .join(' + ')}
+                      </div>
+                    )}
+                  </td>
                   <td className="mono">
                     {org.forecast.confidence === 'unavailable' ? '—' : formatUsd(org.forecast.projectedMonthEndCents)}
                     {org.forecast.estimatedExhaustionDate && (

@@ -93,17 +93,17 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
   const jobs = new PersistentJobEngine(runtime, sync, billing, budget, monitoring, imageUpdate, { systemLogs });
 
   // Global error handler
-  app.onError((err, c) => {
+  app.onError(async (err, c) => {
     const method = c.req.method;
     const path = c.req.path;
     if (err instanceof AppError) {
       const safeMessage = redactSensitiveText(err.message);
       if (err.statusCode >= 500) {
-        void systemLogs.error('api', `${method} ${path} -> ${err.statusCode} ${err.code}: ${safeMessage}`, {
+        await systemLogs.error('api', `${method} ${path} -> ${err.statusCode} ${err.code}: ${safeMessage}`, {
           details: { statusCode: err.statusCode, code: err.code, details: err.details },
         });
       } else if (err.statusCode >= 400 && err.statusCode !== 401) {
-        void systemLogs.warn('api', `${method} ${path} -> ${err.statusCode} ${err.code}: ${safeMessage}`, {
+        await systemLogs.warn('api', `${method} ${path} -> ${err.statusCode} ${err.code}: ${safeMessage}`, {
           details: { statusCode: err.statusCode, code: err.code },
         });
       }
@@ -113,7 +113,7 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
       );
     }
     const msg = err instanceof Error ? redactSensitiveText(err.message) : 'Internal Server Error';
-    void systemLogs.error('api', `${method} ${path} -> 500 INTERNAL_ERROR: ${msg}`, {
+    await systemLogs.error('api', `${method} ${path} -> 500 INTERNAL_ERROR: ${msg}`, {
       details: { statusCode: 500, name: err instanceof Error ? err.name : 'Error' },
     });
     return c.json({ error: { code: 'INTERNAL_ERROR', message: msg } }, 500);
@@ -673,12 +673,33 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     const accountId = await resolveAppAccountId(appName, c.req.query('accountId'));
     const force = c.req.query('force') === 'true';
     const { client } = await accounts.createFlyClient(accountId);
-    await client.deleteApp(appName, force);
+    let alreadyDeletedRemotely = false;
+    try {
+      await client.deleteApp(appName, force);
+    } catch (err) {
+      if (err instanceof AppError && err.code === 'NOT_FOUND') {
+        alreadyDeletedRemotely = true;
+      } else {
+        throw err;
+      }
+    }
 
     await runtime.db.execute('DELETE FROM machines_snapshot WHERE app_name = ?', [appName]);
     await runtime.db.execute('DELETE FROM volumes_snapshot WHERE app_name = ?', [appName]);
     await runtime.db.execute('DELETE FROM apps_snapshot WHERE app_name = ?', [appName]);
     await runtime.cache.delete('overview:summary');
+
+    await systemLogs.info(
+      'system',
+      alreadyDeletedRemotely
+        ? `App "${appName}" was already absent on Fly.io; removed stale local snapshot`
+        : `Deleted app "${appName}" and local snapshot`,
+      {
+        accountId,
+        appName,
+        details: { force, alreadyDeletedRemotely, actor: user.username },
+      },
+    );
 
     await auth.writeAudit({
       actor: user,
@@ -686,9 +707,9 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
       resourceType: 'app',
       resourceId: appName,
       accountId,
-      details: { force },
+      details: { force, alreadyDeletedRemotely },
     });
-    return c.json({ ok: true });
+    return c.json({ ok: true, alreadyDeletedRemotely });
   });
 
   app.get('/api/v1/apps/:appName', async (c) => {

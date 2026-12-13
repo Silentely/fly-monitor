@@ -592,7 +592,8 @@ export class PersistentJobEngine {
         WHERE a.enabled = 1 AND NOT EXISTS (
           SELECT 1 FROM jobs j WHERE j.scope_key = 'account:' || a.id
             AND j.job_type = 'account_sync' AND j.status IN ('pending', 'running', 'retry_scheduled')
-        )`);
+        )
+        ORDER BY CASE WHEN p.org_slug IS NOT NULL THEN 0 ELSE 1 END, COALESCE(a.last_synced_at, '') ASC`);
 
     let enqueued = 0;
     const nowMs = Date.now();
@@ -639,7 +640,11 @@ export class PersistentJobEngine {
          SELECT 1 FROM jobs j WHERE j.scope_key = 'billing:' || o.fly_org_slug
            AND j.job_type = 'billing_sync' AND j.status IN ('pending', 'running', 'retry_scheduled')
        )
-       ORDER BY CASE WHEN o.primary_account_id = a.id THEN 0 ELSE 1 END, ao.is_primary DESC, a.created_at ASC`,
+       ORDER BY
+         CASE WHEN (SELECT MAX(bs.synced_at) FROM billing_snapshots bs WHERE bs.organization_id = o.id) IS NULL THEN 0 ELSE 1 END,
+         CASE WHEN o.primary_account_id = a.id THEN 0 ELSE 1 END,
+         ao.is_primary DESC,
+         a.created_at ASC`,
     );
 
     const seenOrgs = new Set<string>();
@@ -659,7 +664,8 @@ export class PersistentJobEngine {
           jobType: 'billing_sync',
           scopeKey: `billing:${row.org_slug}`,
           idempotencyKey: `billing:${row.org_slug}:${bucket}`,
-          priority: 55,
+          // Never-synced orgs share priority 50 with account_sync so subsequent sync ticks cannot starve them
+          priority: row.last_billing_synced_at ? 55 : 50,
           coalesce: true,
           payload: { accountId: row.account_id, orgSlug: row.org_slug },
         });
