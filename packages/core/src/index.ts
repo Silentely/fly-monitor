@@ -6,4 +6,5 @@ export * from './billing.js';
 export * from './monitoring.js';
 export * from './jobs.js';
 export * from './registry.js';
+export * from './image-update.js';
 export * from './app.js';

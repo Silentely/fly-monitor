@@ -5,6 +5,8 @@ const REDACT_PATTERNS: Array<[RegExp, string]> = [
   [/(authorization["']?\s*[:=]\s*["']?)([^"'\r\n]+)/gi, '$1[REDACTED]'],
   [/(password|passwd|secret|token|api_key|apikey)(["']?\s*[:=]\s*["']?)([^"'\s,&}\]]+)/gi, '$1$2[REDACTED]'],
   [/((?:https?|socks5):\/\/[^:\s/@]+:)([^@\s/]+)(@)/gi, '$1[REDACTED]$3'],
+  [/(\/bot)\d+(?::|%3a)[A-Za-z0-9_%-]{10,}/gi, '$1[REDACTED]'],
+  [/\b\d{6,12}(?::|%3a)[A-Za-z0-9_-]{20,}\b/gi, '[REDACTED_BOT_TOKEN]'],
 ];
 
 export function redactSensitiveText(input: string): string {

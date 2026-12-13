@@ -19,12 +19,12 @@ import { BillingService, BILLING_POLICIES_2026_12 } from './billing.js';
 import { MonitoringService, type MetricWindow } from './monitoring.js';
 import { NotificationService, PersistentJobEngine } from './jobs.js';
 import {
-  buildPinnedImageRef,
-  isDigestUpToDate,
-  parseImageReference,
-  resolveLatestImageDigest,
-  type RegistryCredentials,
-} from './registry.js';
+  ImageUpdateService,
+  parseImageCheckRule,
+  validateAndNormalizeImageCheckRuleInput,
+  type ImageCheckRuleRow,
+} from './image-update.js';
+import { parseImageReference, type RegistryCredentials } from './registry.js';
 
 const SESSION_COOKIE = 'fm_session';
 
@@ -35,6 +35,7 @@ export interface CoreAppBundle {
   billing: BillingService;
   monitoring: MonitoringService;
   notifications: NotificationService;
+  imageUpdate: ImageUpdateService;
   budget: ResourceBudgetManager;
 }
 
@@ -47,7 +48,8 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
   const billing = new BillingService(runtime, accounts, budget);
   const monitoring = new MonitoringService(runtime, accounts, budget);
   const notifications = new NotificationService(runtime);
-  const jobs = new PersistentJobEngine(runtime, sync, billing, budget, monitoring);
+  const imageUpdate = new ImageUpdateService(runtime, accounts, notifications, auth);
+  const jobs = new PersistentJobEngine(runtime, sync, billing, budget, monitoring, imageUpdate);
 
   // Global error handler
   app.onError((err, c) => {
@@ -783,195 +785,20 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
       body.deployType === 'pull_latest' || (body.deployType === 'image' && !body.image?.trim());
 
     if (isPullLatest) {
-      const machines = (await client.listMachines(appName)).data ?? [];
-      if (machines.length === 0) {
-        throw new AppError('BAD_REQUEST', `App "${appName}" has no existing machines to update.`, 400);
-      }
-
-      const firstMachine = machines[0] as {
-        config?: { image?: string };
-        image_ref?: { digest?: string };
-      };
-      const currentImage = prevApp?.current_image?.trim() || firstMachine?.config?.image?.trim() || '';
-      if (!currentImage) {
-        throw new AppError(
-          'BAD_REQUEST',
-          `App "${appName}" has no recorded container image; specify an explicit image reference first.`,
-          400,
-        );
-      }
-
-      const parsed = parseImageReference(currentImage);
-
-      // Collect current digest per machine (explicit @digest in config.image -> machine.image_ref.digest -> apps_snapshot.current_digest)
-      const machineDigests: Array<string | null> = machines.map((m) => {
-        const cfg = (m.config ?? {}) as { image?: string };
-        const imgRef = (m.image_ref ?? {}) as { digest?: string };
-        let fromConfig: string | null = null;
-        if (cfg.image) {
-          try {
-            fromConfig = parseImageReference(cfg.image).digest;
-          } catch {
-            fromConfig = null;
-          }
-        }
-        return fromConfig ?? imgRef.digest ?? prevApp?.current_digest ?? null;
-      });
-      const knownDigests = machineDigests.filter((d): d is string => Boolean(d));
-
-      const authCtx = await accounts.getAccountAuthContext(accountId);
-      const resolved = await resolveLatestImageDigest({
-        image: currentImage,
-        transport: runtime.transport,
-        proxy: authCtx.proxy,
-        cache: runtime.cache,
-        bypassCache: !body.useCache,
-        // Never leak Fly.io API token to non-Fly registries
-        flyToken: parsed.registry === 'registry.fly.io' ? authCtx.token : undefined,
-        registryCredentials: body.registryCredentials,
-        maxResponseBytes: runtime.budget.maxResponseBytes,
-        signal: c.req.raw.signal,
-        currentDigests: knownDigests,
-      });
-
-      const allUpToDate =
-        machineDigests.length > 0 &&
-        machineDigests.every((d) => isDigestUpToDate(d, resolved));
-
-      if (allUpToDate) {
-        await auth.writeAudit({
-          actor: user,
-          action: 'deployment.pull_latest_noop',
-          resourceType: 'app',
-          resourceId: appName,
-          accountId,
-          details: {
-            image: currentImage,
-            digest: resolved.digest,
-            isMultiArch: resolved.isMultiArch,
-            reason: 'already latest',
-          },
-        });
-
-        return c.json({
-          updated: false,
-          reason: 'already latest',
-          image: currentImage,
-          digest: resolved.digest,
-          isMultiArch: resolved.isMultiArch,
-          updatedMachines: [],
-        });
-      }
-
-      const targetImage = buildPinnedImageRef(parsed, resolved.digest);
-      const previousDigest = prevApp?.current_digest ?? knownDigests[0] ?? null;
-
-      await runtime.db.execute(
-        `INSERT INTO deployments (
-           id, account_id, app_name, remote_deployment_id, deploy_type, status, source_ref,
-           image_ref, image_digest, previous_image_ref, previous_image_digest, triggered_by, idempotency_key, started_at, updated_at
-         ) VALUES (?, ?, ?, NULL, ?, 'running', NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          depId,
-          accountId,
-          appName,
-          body.deployType,
-          targetImage,
-          resolved.digest,
-          prevApp?.current_image ?? currentImage,
-          previousDigest,
-          user.username,
-          body.idempotencyKey ?? null,
-          now,
-          now,
-        ],
-      );
-
-      const updatedMachines: string[] = [];
-      try {
-        for (const m of machines) {
-          const mId = String(m.id ?? '');
-          const cfg = (m.config ?? {}) as Record<string, unknown>;
-          if (!mId) continue;
-          let nonce: string | undefined;
-          try {
-            const lease = await client.acquireLease(appName, mId, 30);
-            nonce = lease.data.data?.nonce;
-            await client.updateMachine(
-              appName,
-              mId,
-              {
-                region: typeof m.region === 'string' ? m.region : undefined,
-                config: { ...cfg, image: targetImage },
-              },
-              nonce,
-            );
-            updatedMachines.push(mId);
-          } finally {
-            if (nonce) {
-              await client.releaseLease(appName, mId, nonce).catch(() => {});
-            }
-          }
-        }
-      } catch (err) {
-        const errMsg = redactSensitiveText(err instanceof Error ? err.message : String(err));
-        const failedAt = nowIso();
-        await runtime.db.execute(
-          `UPDATE deployments SET status = 'failed', remote_deployment_id = ?, error_message = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
-          [updatedMachines.length > 0 ? `machines:${updatedMachines.join(',')}` : null, errMsg, failedAt, failedAt, depId],
-        );
-        await auth.writeAudit({
-          actor: user,
-          action: 'deployment.pull_latest',
-          resourceType: 'app',
-          resourceId: appName,
-          accountId,
-          status: 'failure',
-          details: { depId, image: targetImage, digest: resolved.digest, updatedMachines, error: errMsg },
-        });
-        throw err;
-      }
-
-      const finishedAt = nowIso();
-      await runtime.db.execute(
-        `UPDATE deployments SET status = 'succeeded', remote_deployment_id = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
-        [`machines:${updatedMachines.join(',')}`, finishedAt, finishedAt, depId],
-      );
-      await runtime.db.execute(
-        'UPDATE apps_snapshot SET current_image = ?, current_digest = ?, updated_at = ? WHERE app_name = ?',
-        [targetImage, resolved.digest, finishedAt, appName],
-      );
-      await runtime.cache.delete('overview:summary');
-
-      await auth.writeAudit({
-        actor: user,
-        action: 'deployment.pull_latest',
-        resourceType: 'app',
-        resourceId: appName,
+      const result = await imageUpdate.pullLatestForApp({
+        appName,
         accountId,
-        details: {
-          depId,
-          image: targetImage,
-          previousDigest,
-          digest: resolved.digest,
-          isMultiArch: resolved.isMultiArch,
-          updatedMachines,
-        },
+        deployType: body.deployType === 'image' ? 'image' : 'pull_latest',
+        triggeredBy: user.username,
+        actor: user,
+        replace: body.replace,
+        idempotencyKey: body.idempotencyKey,
+        registryCredentials: body.registryCredentials,
+        useCache: body.useCache,
+        signal: c.req.raw.signal,
+        respectStoppedState: false,
       });
-
-      return c.json(
-        {
-          id: depId,
-          updated: true,
-          mode: 'machines_rolling_image',
-          image: targetImage,
-          previousDigest,
-          digest: resolved.digest,
-          isMultiArch: resolved.isMultiArch,
-          updatedMachines,
-        },
-        201,
-      );
+      return c.json(result, result.updated ? 201 : 200);
     }
 
     if (body.deployType === 'image' || body.deployType === 'rollback') {
@@ -1288,7 +1115,16 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
   });
 
   app.get('/api/v1/automation/rules', async (c) => {
-    const items = await runtime.db.query('SELECT * FROM automation_rules ORDER BY created_at DESC');
+    const rows = await runtime.db.query<ImageCheckRuleRow>('SELECT * FROM automation_rules ORDER BY created_at DESC');
+    const items = rows.map((r) => ({
+      ...r,
+      enabled: Boolean(r.enabled),
+      dry_run: Boolean(r.dry_run),
+      condition: safeJsonParse<Record<string, unknown>>(r.condition_json, {}),
+      action: safeJsonParse<Record<string, unknown>>(r.action_json, {}),
+      lastResultSummary: r.last_result ? safeJsonParse<Record<string, unknown> | null>(r.last_result, null) : null,
+      ...(r.rule_type === 'auto_image_update' ? { imageCheckConfig: parseImageCheckRule(r) } : {}),
+    }));
     return c.json({ items });
   });
 
@@ -1297,8 +1133,9 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     const body = await c.req.json<{
       name: string;
       ruleType: string;
+      enabled?: boolean;
       scopeType?: string;
-      scopeId?: string;
+      scopeId?: string | null;
       cronExpr?: string;
       timezone?: string;
       cooldownSec?: number;
@@ -1306,14 +1143,55 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
       condition?: Record<string, unknown>;
       action?: Record<string, unknown>;
     }>();
+    if (!body.name?.trim()) {
+      throw new AppError('BAD_REQUEST', 'Rule name is required', 400);
+    }
+
     const id = generateId('rul');
+    const enabledInt = body.enabled === false ? 0 : 1;
+
+    if (body.ruleType === 'auto_image_update') {
+      const normalized = validateAndNormalizeImageCheckRuleInput(body);
+      await runtime.db.execute(
+        `INSERT INTO automation_rules (id, name, rule_type, enabled, scope_type, scope_id, cron_expr, timezone, condition_json, action_json, cooldown_sec, dry_run)
+         VALUES (?, ?, 'auto_image_update', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          id,
+          body.name.trim(),
+          enabledInt,
+          normalized.scopeType,
+          normalized.scopeId,
+          normalized.cronExpr,
+          body.timezone ?? 'UTC',
+          JSON.stringify(normalized.condition),
+          JSON.stringify(normalized.action),
+          normalized.cooldownSec,
+          normalized.dryRun ? 1 : 0,
+        ],
+      );
+      await auth.writeAudit({
+        actor: user,
+        action: 'automation.create',
+        resourceType: 'automation_rule',
+        resourceId: id,
+        details: {
+          ruleType: 'auto_image_update',
+          scopeType: normalized.scopeType,
+          mode: normalized.action.mode,
+          enabled: Boolean(enabledInt),
+        },
+      });
+      return c.json({ id }, 201);
+    }
+
     await runtime.db.execute(
       `INSERT INTO automation_rules (id, name, rule_type, enabled, scope_type, scope_id, cron_expr, timezone, condition_json, action_json, cooldown_sec, dry_run)
-       VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         body.name.trim(),
         body.ruleType,
+        enabledInt,
         body.scopeType ?? 'app',
         body.scopeId ?? null,
         body.cronExpr ?? '*/15 * * * *',
@@ -1328,9 +1206,138 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     return c.json({ id }, 201);
   });
 
+  app.patch('/api/v1/automation/rules/:id', async (c) => {
+    const user = requireRole(['admin', 'operator'])(c.get('user'));
+    const id = c.req.param('id');
+    const existing = await runtime.db.queryOne<ImageCheckRuleRow>(
+      'SELECT * FROM automation_rules WHERE id = ? LIMIT 1',
+      [id],
+    );
+    if (!existing) {
+      throw new AppError('NOT_FOUND', `Automation rule ${id} not found`, 404);
+    }
+
+    const body = await c.req.json<{
+      name?: string;
+      enabled?: boolean;
+      scopeType?: string;
+      scopeId?: string | null;
+      cronExpr?: string;
+      timezone?: string;
+      cooldownSec?: number;
+      dryRun?: boolean;
+      condition?: Record<string, unknown>;
+      action?: Record<string, unknown>;
+    }>();
+
+    const nextName = body.name !== undefined ? body.name.trim() : existing.name;
+    if (!nextName) {
+      throw new AppError('BAD_REQUEST', 'Rule name cannot be empty', 400);
+    }
+    const nextEnabled = body.enabled !== undefined ? (body.enabled ? 1 : 0) : existing.enabled;
+    const now = nowIso();
+
+    if (existing.rule_type === 'auto_image_update') {
+      const prevCond = safeJsonParse<Record<string, unknown>>(existing.condition_json, {});
+      const prevAct = safeJsonParse<Record<string, unknown>>(existing.action_json, {});
+      const normalized = validateAndNormalizeImageCheckRuleInput({
+        scopeType: body.scopeType ?? existing.scope_type,
+        scopeId: body.scopeId !== undefined ? body.scopeId : existing.scope_id,
+        cronExpr: body.cronExpr ?? existing.cron_expr ?? undefined,
+        cooldownSec: body.cooldownSec ?? existing.cooldown_sec,
+        dryRun: body.dryRun !== undefined ? body.dryRun : Boolean(existing.dry_run),
+        condition: body.condition !== undefined ? { ...prevCond, ...body.condition } : prevCond,
+        action: body.action !== undefined ? { ...prevAct, ...body.action } : prevAct,
+      });
+
+      await runtime.db.execute(
+        `UPDATE automation_rules
+         SET name = ?, enabled = ?, scope_type = ?, scope_id = ?, cron_expr = ?, timezone = ?,
+             condition_json = ?, action_json = ?, cooldown_sec = ?, dry_run = ?, updated_at = ?
+         WHERE id = ?`,
+        [
+          nextName,
+          nextEnabled,
+          normalized.scopeType,
+          normalized.scopeId,
+          normalized.cronExpr,
+          body.timezone ?? existing.timezone,
+          JSON.stringify(normalized.condition),
+          JSON.stringify(normalized.action),
+          normalized.cooldownSec,
+          normalized.dryRun ? 1 : 0,
+          now,
+          id,
+        ],
+      );
+      await auth.writeAudit({
+        actor: user,
+        action: 'automation.update',
+        resourceType: 'automation_rule',
+        resourceId: id,
+        details: { enabled: Boolean(nextEnabled), mode: normalized.action.mode, scopeType: normalized.scopeType },
+      });
+      return c.json({ ok: true, id });
+    }
+
+    await runtime.db.execute(
+      `UPDATE automation_rules
+       SET name = ?, enabled = ?, scope_type = ?, scope_id = ?, cron_expr = ?, timezone = ?,
+           condition_json = ?, action_json = ?, cooldown_sec = ?, dry_run = ?, updated_at = ?
+       WHERE id = ?`,
+      [
+        nextName,
+        nextEnabled,
+        body.scopeType ?? existing.scope_type,
+        body.scopeId !== undefined ? body.scopeId : existing.scope_id,
+        body.cronExpr ?? existing.cron_expr,
+        body.timezone ?? existing.timezone,
+        body.condition !== undefined ? JSON.stringify(body.condition) : existing.condition_json,
+        body.action !== undefined ? JSON.stringify(body.action) : existing.action_json,
+        body.cooldownSec !== undefined ? Math.max(60, body.cooldownSec) : existing.cooldown_sec,
+        body.dryRun !== undefined ? (body.dryRun ? 1 : 0) : existing.dry_run,
+        now,
+        id,
+      ],
+    );
+    await auth.writeAudit({
+      actor: user,
+      action: 'automation.update',
+      resourceType: 'automation_rule',
+      resourceId: id,
+      details: { enabled: Boolean(nextEnabled) },
+    });
+    return c.json({ ok: true, id });
+  });
+
+  app.post('/api/v1/automation/rules/:id/run', async (c) => {
+    const user = requireRole(['admin', 'operator'])(c.get('user'));
+    const id = c.req.param('id');
+    const row = await runtime.db.queryOne<ImageCheckRuleRow>(
+      'SELECT * FROM automation_rules WHERE id = ? LIMIT 1',
+      [id],
+    );
+    if (!row) {
+      throw new AppError('NOT_FOUND', `Automation rule ${id} not found`, 404);
+    }
+    if (row.rule_type !== 'auto_image_update') {
+      throw new AppError('UNSUPPORTED_CAPABILITY', `Manual run is only supported for auto_image_update rules.`, 422);
+    }
+    const summary = await imageUpdate.runImageCheckRule(id);
+    await auth.writeAudit({
+      actor: user,
+      action: 'automation.manual_run',
+      resourceType: 'automation_rule',
+      resourceId: id,
+    });
+    return c.json(summary);
+  });
+
   app.delete('/api/v1/automation/rules/:id', async (c) => {
-    requireRole(['admin', 'operator'])(c.get('user'));
-    await runtime.db.execute('DELETE FROM automation_rules WHERE id = ?', [c.req.param('id')]);
+    const user = requireRole(['admin', 'operator'])(c.get('user'));
+    const id = c.req.param('id');
+    await runtime.db.execute('DELETE FROM automation_rules WHERE id = ?', [id]);
+    await auth.writeAudit({ actor: user, action: 'automation.delete', resourceType: 'automation_rule', resourceId: id });
     return c.json({ ok: true });
   });
 
@@ -1354,11 +1361,14 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
 
   app.post('/api/v1/notifications/test', async (c) => {
     requireRole(['admin', 'operator'])(c.get('user'));
+    const body = await c.req.json<{ channelId?: string }>().catch(() => ({} as { channelId?: string }));
     const res = await notifications.dispatch({
       eventType: 'system.test',
       severity: 'info',
       title: 'Fly Monitor Test Notification',
       body: `Test notification from ${runtime.capabilities.runtime} runtime at ${nowIso()}.`,
+      channelIds: body.channelId ? [body.channelId] : undefined,
+      cooldownOverrideSec: 0,
     });
     return c.json(res);
   });
@@ -1459,5 +1469,5 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     }),
   );
 
-  return { app, jobs, sync, billing, monitoring, notifications, budget };
+  return { app, jobs, sync, billing, monitoring, notifications, imageUpdate, budget };
 }

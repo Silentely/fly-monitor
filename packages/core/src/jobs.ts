@@ -6,12 +6,13 @@ import {
   type JobStatus,
   type RuntimeContext,
 } from '@fly-monitor/shared';
-import { assertSafeExternalUrl, decryptSecret, encryptSecret } from '@fly-monitor/security';
+import { assertSafeExternalUrl, decryptSecret, encryptSecret, redactSensitiveText } from '@fly-monitor/security';
 import { runRetentionCleanup } from '@fly-monitor/database';
 import type { ResourceSyncEngine } from './sync.js';
 import type { BillingService } from './billing.js';
 import type { MonitoringService } from './monitoring.js';
 import type { ResourceBudgetManager } from './budget.js';
+import { parseImageCheckRule, type ImageCheckRuleRow, type ImageUpdateService } from './image-update.js';
 
 export interface EnqueueJobInput {
   jobType: string;
@@ -53,13 +54,29 @@ export class NotificationService {
     quietHours?: { start: string; end: string; tz?: string } | null;
   }) {
     if (!input.name?.trim()) throw new AppError('BAD_REQUEST', 'Channel name is required', 400);
+    const normalizedConfig: Record<string, unknown> = { ...input.config };
     if (input.channelType === 'webhook' || input.channelType === 'discord' || input.channelType === 'wecom') {
-      const url = String(input.config.webhookUrl ?? input.config.url ?? '');
-      if (url) assertSafeExternalUrl(url);
+      const url = String(normalizedConfig.webhookUrl ?? normalizedConfig.url ?? '').trim();
+      if (!url) {
+        throw new AppError('BAD_REQUEST', `Webhook URL is required for ${input.channelType} channel`, 400);
+      }
+      assertSafeExternalUrl(url);
+      normalizedConfig.webhookUrl = url;
+    } else if (input.channelType === 'telegram') {
+      const botToken = String(normalizedConfig.botToken ?? '').trim();
+      const chatId = String(normalizedConfig.chatId ?? '').trim();
+      if (!botToken || !chatId) {
+        throw new AppError('BAD_REQUEST', 'Telegram botToken and chatId are required', 400);
+      }
+      if (/\s/.test(botToken) || !botToken.includes(':')) {
+        throw new AppError('BAD_REQUEST', 'Invalid Telegram botToken format', 400);
+      }
+      normalizedConfig.botToken = botToken;
+      normalizedConfig.chatId = chatId;
     }
 
     const id = generateId('ntf');
-    const configEnc = await encryptSecret(JSON.stringify(input.config), this.runtime.masterEncryptionKey, 'v1');
+    const configEnc = await encryptSecret(JSON.stringify(normalizedConfig), this.runtime.masterEncryptionKey, 'v1');
     await this.runtime.db.execute(
       `INSERT INTO notification_channels (id, name, channel_type, config_enc, account_id, event_types, cooldown_sec, quiet_hours_json, enabled)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`,
@@ -84,8 +101,15 @@ export class NotificationService {
     body: string;
     dedupKey?: string;
     accountId?: string | null;
-  }): Promise<{ sent: number; suppressed: number; failed: number }> {
-    const channels = await this.runtime.db.query<{
+    channelIds?: string[];
+    cooldownOverrideSec?: number;
+  }): Promise<{
+    sent: number;
+    suppressed: number;
+    failed: number;
+    errors: Array<{ channelId: string; channelType: string; message: string }>;
+  }> {
+    const allChannels = await this.runtime.db.query<{
       id: string;
       channel_type: string;
       config_enc: string;
@@ -94,18 +118,40 @@ export class NotificationService {
       cooldown_sec: number;
     }>('SELECT * FROM notification_channels WHERE enabled = 1');
 
+    const requestedIds =
+      Array.isArray(event.channelIds) && event.channelIds.length > 0
+        ? new Set(event.channelIds.map((id) => String(id).trim()).filter(Boolean))
+        : null;
+
+    const channels = requestedIds
+      ? allChannels.filter((ch) => requestedIds.has(ch.id))
+      : allChannels;
+
     let sent = 0;
     let suppressed = 0;
     let failed = 0;
+    const errors: Array<{ channelId: string; channelType: string; message: string }> = [];
 
-    // Always store an in-app notification record if no external channel or as audit trail
-    if (channels.length === 0) {
+    // Always store an in-app notification record if no external channel configured (when no specific channelIds forced)
+    if (channels.length === 0 && !requestedIds) {
+      const effectiveCooldown =
+        event.cooldownOverrideSec !== undefined ? Math.max(0, event.cooldownOverrideSec) : 300;
+      if (event.dedupKey && effectiveCooldown > 0 && event.severity !== 'recovery') {
+        const since = new Date(Date.now() - effectiveCooldown * 1000).toISOString();
+        const recent = await this.runtime.db.queryOne<{ id: string }>(
+          `SELECT id FROM notification_logs WHERE channel_id IS NULL AND dedup_key = ? AND status IN ('sent', 'unread') AND created_at >= ? LIMIT 1`,
+          [event.dedupKey, since],
+        );
+        if (recent) {
+          return { sent: 0, suppressed: 1, failed: 0, errors };
+        }
+      }
       await this.runtime.db.execute(
         `INSERT INTO notification_logs (id, channel_id, event_type, dedup_key, severity, title, body, status)
          VALUES (?, NULL, ?, ?, ?, ?, ?, 'unread')`,
         [generateId('nlg'), event.eventType, event.dedupKey ?? null, event.severity, event.title, event.body],
       );
-      return { sent: 1, suppressed: 0, failed: 0 };
+      return { sent: 1, suppressed: 0, failed: 0, errors };
     }
 
     for (const ch of channels) {
@@ -113,8 +159,13 @@ export class NotificationService {
       const types = safeJsonParse<string[]>(ch.event_types, ['*']);
       if (!types.includes('*') && !types.includes(event.eventType)) continue;
 
-      if (event.dedupKey && ch.cooldown_sec > 0 && event.severity !== 'recovery') {
-        const since = new Date(Date.now() - ch.cooldown_sec * 1000).toISOString();
+      const effectiveCooldown =
+        event.cooldownOverrideSec !== undefined
+          ? Math.max(0, event.cooldownOverrideSec)
+          : ch.cooldown_sec;
+
+      if (event.dedupKey && effectiveCooldown > 0 && event.severity !== 'recovery') {
+        const since = new Date(Date.now() - effectiveCooldown * 1000).toISOString();
         const recent = await this.runtime.db.queryOne<{ id: string }>(
           `SELECT id FROM notification_logs WHERE channel_id = ? AND dedup_key = ? AND status = 'sent' AND created_at >= ? LIMIT 1`,
           [ch.id, event.dedupKey, since],
@@ -139,18 +190,20 @@ export class NotificationService {
         ]);
         sent++;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const msg = redactSensitiveText(rawMsg).slice(0, 300);
         await this.runtime.db.execute(
           `INSERT INTO notification_logs (id, channel_id, event_type, dedup_key, severity, title, body, status, error_message)
            VALUES (?, ?, ?, ?, ?, ?, ?, 'failed', ?)`,
-          [generateId('nlg'), ch.id, event.eventType, event.dedupKey ?? null, event.severity, event.title, event.body, msg.slice(0, 300)],
+          [generateId('nlg'), ch.id, event.eventType, event.dedupKey ?? null, event.severity, event.title, event.body, msg],
         );
-        await this.runtime.db.execute('UPDATE notification_channels SET last_error = ? WHERE id = ?', [msg.slice(0, 300), ch.id]);
+        await this.runtime.db.execute('UPDATE notification_channels SET last_error = ? WHERE id = ?', [msg, ch.id]);
+        errors.push({ channelId: ch.id, channelType: ch.channel_type, message: msg });
         failed++;
       }
     }
 
-    return { sent, suppressed, failed };
+    return { sent, suppressed, failed, errors };
   }
 
   private async sendToChannel(
@@ -161,7 +214,13 @@ export class NotificationService {
     if (type === 'in_app') return;
 
     if (type === 'telegram') {
-      const url = `https://api.telegram.org/bot${encodeURIComponent(cfg.botToken ?? '')}/sendMessage`;
+      const rawToken = String(cfg.botToken ?? '').trim();
+      const colonIdx = rawToken.indexOf(':');
+      const safeTokenSegment =
+        colonIdx > 0
+          ? `${encodeURIComponent(rawToken.slice(0, colonIdx))}:${encodeURIComponent(rawToken.slice(colonIdx + 1))}`
+          : encodeURIComponent(rawToken);
+      const url = `https://api.telegram.org/bot${safeTokenSegment}/sendMessage`;
       const res = await this.runtime.transport.request({
         url,
         method: 'POST',
@@ -225,6 +284,7 @@ export class PersistentJobEngine {
   private readonly billing: BillingService;
   private readonly budget: ResourceBudgetManager;
   private readonly monitoring?: MonitoringService;
+  private readonly imageUpdate?: ImageUpdateService;
   private readonly workerId = generateId('wrk');
 
   constructor(
@@ -233,12 +293,14 @@ export class PersistentJobEngine {
     billing: BillingService,
     budget: ResourceBudgetManager,
     monitoring?: MonitoringService,
+    imageUpdate?: ImageUpdateService,
   ) {
     this.runtime = runtime;
     this.sync = sync;
     this.billing = billing;
     this.budget = budget;
     this.monitoring = monitoring;
+    this.imageUpdate = imageUpdate;
   }
 
   async enqueue(input: EnqueueJobInput): Promise<{ id: string; deduplicated: boolean }> {
@@ -376,6 +438,16 @@ export class PersistentJobEngine {
         Number.isFinite(bucketMinutes) ? bucketMinutes : 15,
       );
     }
+    if (jobType === 'image_check') {
+      if (!this.imageUpdate) {
+        return { skipped: true, reason: 'ImageUpdateService not attached to job engine' };
+      }
+      const ruleId = String(payload.ruleId ?? '');
+      if (!ruleId) {
+        return { skipped: true, reason: 'Missing ruleId for image_check job' };
+      }
+      return this.imageUpdate.runImageCheckRule(ruleId);
+    }
     if (jobType === 'retention_cleanup') {
       return runRetentionCleanup(this.runtime.db);
     }
@@ -495,6 +567,33 @@ export class PersistentJobEngine {
     return enqueued;
   }
 
+  async scheduleDueImageChecks(): Promise<number> {
+    if (!this.imageUpdate) return 0;
+
+    const rules = await this.runtime.db.query<ImageCheckRuleRow>(
+      `SELECT * FROM automation_rules WHERE enabled = 1 AND rule_type = 'auto_image_update'`,
+    );
+
+    const nowMs = Date.now();
+    let enqueued = 0;
+    for (const row of rules) {
+      const spec = parseImageCheckRule(row);
+      const lastMs = row.last_run_at ? new Date(row.last_run_at).getTime() : 0;
+      if (nowMs - lastMs >= spec.intervalSec * 1000) {
+        const bucket = Math.floor(nowMs / (spec.intervalSec * 1000));
+        const res = await this.enqueue({
+          jobType: 'image_check',
+          scopeKey: `image_check:${row.id}`,
+          idempotencyKey: `image_check:${row.id}:${bucket}`,
+          priority: 65,
+          payload: { ruleId: row.id },
+        });
+        if (!res.deduplicated) enqueued++;
+      }
+    }
+    return enqueued;
+  }
+
   async scheduleDueRetentionCleanup(): Promise<number> {
     const dayKey = new Date().toISOString().slice(0, 10);
     const res = await this.enqueue({
@@ -512,17 +611,20 @@ export class PersistentJobEngine {
     accountSyncs: number;
     billingSyncs: number;
     metricsSyncs: number;
+    imageChecks: number;
     retentionCleanups: number;
   }> {
     const accountSyncs = await this.scheduleDueAccountSyncs();
     const billingSyncs = await this.scheduleDueBillingSyncs();
     const metricsSyncs = await this.scheduleDueMetricsSyncs(opts?.metricsIntervalSec);
+    const imageChecks = await this.scheduleDueImageChecks();
     const retentionCleanups = await this.scheduleDueRetentionCleanup();
     return {
-      total: accountSyncs + billingSyncs + metricsSyncs + retentionCleanups,
+      total: accountSyncs + billingSyncs + metricsSyncs + imageChecks + retentionCleanups,
       accountSyncs,
       billingSyncs,
       metricsSyncs,
+      imageChecks,
       retentionCleanups,
     };
   }
