@@ -112,7 +112,7 @@ export async function startStandaloneServer(opts: StandaloneServerOptions = {}) 
   if (opts.enableScheduler !== false) {
     schedulerTimer = setInterval(async () => {
       try {
-        await jobs.scheduleDueAccountSyncs();
+        await jobs.scheduleDueJobs();
         await jobs.processBatch(3);
       } catch {
         // Isolated scheduler tick

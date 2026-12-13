@@ -17,6 +17,20 @@ export interface SyncAccountResult {
   errors: string[];
 }
 
+const SENSITIVE_ENV_KEY_RE = /(?:pass|pwd|secret|token|key|private|credential|auth)/i;
+
+function sanitizeMachineConfigForSnapshot(cfg: Record<string, unknown>): Record<string, unknown> {
+  const env = cfg.env;
+  if (!env || typeof env !== 'object' || Array.isArray(env)) {
+    return cfg;
+  }
+  const safeEnv: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(env as Record<string, unknown>)) {
+    safeEnv[k] = SENSITIVE_ENV_KEY_RE.test(k) ? '[REDACTED]' : v;
+  }
+  return { ...cfg, env: safeEnv };
+}
+
 export class ResourceSyncEngine {
   private readonly runtime: RuntimeContext;
   private readonly accounts: AccountService;
@@ -276,7 +290,7 @@ export class ResourceSyncEngine {
                     cfg.services?.[0]?.autostart ? 1 : 0,
                     cfg.metadata?.fly_process_group ?? 'app',
                     healthStatus,
-                    JSON.stringify(cfg),
+                    JSON.stringify(sanitizeMachineConfigForSnapshot(cfg as Record<string, unknown>)),
                     mHash,
                     now,
                     now,
@@ -285,11 +299,36 @@ export class ResourceSyncEngine {
                 this.budget.recordDbWrite(1);
               }
 
-              // Sync volumes
+              // Sync volumes incrementally
               for (const v of volumes) {
                 result.volumesSynced++;
                 const volId = String(v.id ?? '');
                 if (!volId) continue;
+                const volState = String(v.state ?? 'unknown');
+                const volSizeGb = Number(v.size_gb ?? 0);
+                const volAttached = v.attached_machine_id ? String(v.attached_machine_id) : null;
+                const volRetention = Number(v.snapshot_retention ?? 5);
+
+                const existingVol = await this.runtime.db.queryOne<{
+                  state: string | null;
+                  size_gb: number;
+                  attached_machine_id: string | null;
+                  snapshot_retention: number | null;
+                }>(
+                  'SELECT state, size_gb, attached_machine_id, snapshot_retention FROM volumes_snapshot WHERE app_name = ? AND volume_id = ?',
+                  [app.name, volId],
+                );
+                if (
+                  existingVol &&
+                  existingVol.state === volState &&
+                  Number(existingVol.size_gb) === volSizeGb &&
+                  (existingVol.attached_machine_id ?? null) === volAttached &&
+                  Number(existingVol.snapshot_retention ?? 5) === volRetention
+                ) {
+                  result.dbWritesSkipped++;
+                  continue;
+                }
+
                 await this.runtime.db.execute(
                   `INSERT INTO volumes_snapshot (
                      id, account_id, app_name, volume_id, name, state, size_gb, region, zone,
@@ -299,6 +338,7 @@ export class ResourceSyncEngine {
                      state = excluded.state,
                      size_gb = excluded.size_gb,
                      attached_machine_id = excluded.attached_machine_id,
+                     snapshot_retention = excluded.snapshot_retention,
                      last_synced_at = excluded.last_synced_at`,
                   [
                     generateId('vol'),
@@ -306,13 +346,13 @@ export class ResourceSyncEngine {
                     app.name,
                     volId,
                     String(v.name ?? ''),
-                    String(v.state ?? 'unknown'),
-                    Number(v.size_gb ?? 0),
+                    volState,
+                    volSizeGb,
                     String(v.region ?? ''),
                     String(v.zone ?? ''),
                     v.encrypted === false ? 0 : 1,
-                    v.attached_machine_id ? String(v.attached_machine_id) : null,
-                    Number(v.snapshot_retention ?? 5),
+                    volAttached,
+                    volRetention,
                     now,
                   ],
                 );

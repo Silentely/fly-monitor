@@ -26,6 +26,7 @@ export interface CoreAppBundle {
   jobs: PersistentJobEngine;
   sync: ResourceSyncEngine;
   billing: BillingService;
+  monitoring: MonitoringService;
   notifications: NotificationService;
   budget: ResourceBudgetManager;
 }
@@ -37,9 +38,9 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
   const accounts = new AccountService(runtime);
   const sync = new ResourceSyncEngine(runtime, accounts, budget);
   const billing = new BillingService(runtime, accounts, budget);
-  const monitoring = new MonitoringService(runtime, accounts);
+  const monitoring = new MonitoringService(runtime, accounts, budget);
   const notifications = new NotificationService(runtime);
-  const jobs = new PersistentJobEngine(runtime, sync, billing, budget);
+  const jobs = new PersistentJobEngine(runtime, sync, billing, budget, monitoring);
 
   // Global error handler
   app.onError((err, c) => {
@@ -469,10 +470,24 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     }
   });
 
+  const resolveAppAccountId = async (appName: string, providedAccountId?: string | null): Promise<string> => {
+    const trimmed = providedAccountId?.trim();
+    if (trimmed) return trimmed;
+    const row = await runtime.db.queryOne<{ account_id: string }>(
+      'SELECT account_id FROM apps_snapshot WHERE app_name = ? LIMIT 1',
+      [appName],
+    );
+    if (!row?.account_id) {
+      throw new AppError('BAD_REQUEST', `accountId is required for app "${appName}"`, 400);
+    }
+    return row.account_id;
+  };
+
   app.get('/api/v1/apps/:appName/secrets', async (c) => {
-    const accountId = c.req.query('accountId') ?? '';
+    const appName = c.req.param('appName');
+    const accountId = await resolveAppAccountId(appName, c.req.query('accountId'));
     const { client } = await accounts.createFlyClient(accountId);
-    const res = await client.listSecrets(c.req.param('appName'));
+    const res = await client.listSecrets(appName);
     return c.json({ secrets: res.data.secrets ?? [] });
   });
 
@@ -493,8 +508,8 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
   });
 
   app.get('/api/v1/apps/:appName/networking', async (c) => {
-    const accountId = c.req.query('accountId') ?? '';
     const appName = c.req.param('appName');
+    const accountId = await resolveAppAccountId(appName, c.req.query('accountId'));
     const { client } = await accounts.createFlyClient(accountId);
     const [ips, certs] = await Promise.all([
       client.listIpAssignments(appName).catch(() => ({ data: { ips: [] } })),
@@ -504,8 +519,8 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
   });
 
   app.get('/api/v1/apps/:appName/logs', async (c) => {
-    const accountId = c.req.query('accountId') ?? '';
     const appName = c.req.param('appName');
+    const accountId = await resolveAppAccountId(appName, c.req.query('accountId'));
     const { client } = await accounts.createFlyClient(accountId);
     const res = await client.getAppLogs(appName, {
       nextToken: c.req.query('nextToken') ?? undefined,
@@ -668,6 +683,12 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     return c.json(await monitoring.getTrafficSummary(days));
   });
 
+  app.post('/api/v1/monitoring/sync', async (c) => {
+    requireRole(['admin', 'operator'])(c.get('user'));
+    const body = await c.req.json<{ accountId: string; orgSlug: string; bucketMinutes?: number }>();
+    return c.json(await monitoring.syncOrganizationMetrics(body.accountId, body.orgSlug, body.bucketMinutes));
+  });
+
   // ==================== EXTENDED RESOURCES (POSTGRES & SPRITES) ====================
 
   app.get('/api/v1/postgres', async (c) => {
@@ -706,9 +727,9 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
 
   app.post('/api/v1/jobs/run', async (c) => {
     requireRole(['admin', 'operator'])(c.get('user'));
-    const enqueued = await jobs.scheduleDueAccountSyncs();
+    const scheduled = await jobs.scheduleDueJobs();
     const res = await jobs.processBatch(5);
-    return c.json({ enqueued, ...res });
+    return c.json({ enqueued: scheduled.total, scheduled, ...res });
   });
 
   app.get('/api/v1/automation/rules', async (c) => {
@@ -875,5 +896,5 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     }),
   );
 
-  return { app, jobs, sync, billing, notifications, budget };
+  return { app, jobs, sync, billing, monitoring, notifications, budget };
 }

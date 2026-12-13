@@ -78,6 +78,7 @@ export async function collectCloudflareDiagnostics(
     budget: {
       dbWritesToday: budgetStats.dbWritesToday,
       dailyDbWriteBudget: budget.dailyDbWriteBudget,
+      writeQuotaMode: 'd1_daily_limit',
       degradedMode: budgetStats.degradedMode,
     },
   };

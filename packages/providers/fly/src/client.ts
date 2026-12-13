@@ -624,8 +624,18 @@ export class FlyApiClient {
         name?: string;
         service?: string;
         app?: string;
+        organization?: string;
+        usage_cents?: number;
         amount_cents?: number;
-        products?: Array<{ name: string; quantity?: number; unit?: string; amount_cents: number }>;
+        products?: Array<{
+          product?: string;
+          name?: string;
+          quantity?: number;
+          unit?: string | null;
+          usage_cents?: number;
+          amount_cents?: number;
+          unit_price_cents?: number;
+        }>;
       }>;
     }>({
       baseUrl: FLY_BASE_URLS.billing,

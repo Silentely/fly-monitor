@@ -174,7 +174,8 @@ export interface SelfDiagnostics {
   };
   budget: {
     dbWritesToday: number;
-    dailyDbWriteBudget: number;
+    dailyDbWriteBudget: number | null;
+    writeQuotaMode: 'd1_daily_limit' | 'unlimited_local';
     degradedMode: boolean;
   };
 }

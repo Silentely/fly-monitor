@@ -1,5 +1,6 @@
-import type { RuntimeContext } from '@fly-monitor/shared';
+import { AppError, generateId, nowIso, type RuntimeContext } from '@fly-monitor/shared';
 import type { AccountService } from './accounts.js';
+import type { ResourceBudgetManager } from './budget.js';
 
 export type MetricWindow = '1h' | '24h' | '7d' | '30d';
 
@@ -11,14 +12,27 @@ const WINDOW_CONFIG: Record<MetricWindow, { durationSec: number; stepSec: number
 };
 
 const MAX_SERIES = 20;
+const MAX_APPS_PER_METRICS_SYNC = 50;
+const APP_AGGREGATE_MACHINE_KEY = '*';
+
+export interface MetricsSyncResult {
+  accountId: string;
+  orgSlug: string;
+  bucketStart: string;
+  bucketMinutes: number;
+  appsSynced: number;
+  errors: string[];
+}
 
 export class MonitoringService {
   private readonly runtime: RuntimeContext;
   private readonly accounts: AccountService;
+  private readonly budget?: ResourceBudgetManager;
 
-  constructor(runtime: RuntimeContext, accounts: AccountService) {
+  constructor(runtime: RuntimeContext, accounts: AccountService, budget?: ResourceBudgetManager) {
     this.runtime = runtime;
     this.accounts = accounts;
+    this.budget = budget;
   }
 
   async queryAppMetrics(input: {
@@ -28,6 +42,9 @@ export class MonitoringService {
     window: MetricWindow;
     metric: 'cpu' | 'memory' | 'net_rx' | 'net_tx' | 'http_requests';
   }) {
+    if (!input.accountId?.trim() || !input.orgSlug?.trim() || !input.appName?.trim()) {
+      throw new AppError('BAD_REQUEST', 'accountId, orgSlug, and appName are required', 400);
+    }
     const cfg = WINDOW_CONFIG[input.window] ?? WINDOW_CONFIG['1h'];
     const endSec = Math.floor(Date.now() / 1000);
     const startSec = endSec - cfg.durationSec;
@@ -41,6 +58,11 @@ export class MonitoringService {
       http_requests: `sum by (status) (rate(fly_edge_http_responses_count{${appFilter}}[5m]))`,
     };
 
+    const promql = promqlMap[input.metric];
+    if (!promql) {
+      throw new AppError('BAD_REQUEST', `Unsupported metric "${String(input.metric)}"`, 400);
+    }
+
     const cacheKey = `prom:${input.orgSlug}:${input.appName}:${input.metric}:${input.window}`;
     const cached = await this.runtime.cache.get<Record<string, unknown>>(cacheKey);
     if (cached) return { ...cached, cached: true };
@@ -48,7 +70,7 @@ export class MonitoringService {
     const { client } = await this.accounts.createFlyClient(input.accountId);
     const res = await client.queryPrometheusRange(
       input.orgSlug,
-      promqlMap[input.metric],
+      promql,
       startSec,
       endSec,
       cfg.stepSec,
@@ -76,6 +98,163 @@ export class MonitoringService {
 
     await this.runtime.cache.set(cacheKey, payload, 60);
     return payload;
+  }
+
+  /**
+   * Memory-bounded org-level Prometheus aggregation: runs compact instant MetricsQL
+   * queries grouped `by (app)` instead of fetching raw time-series matrices, then
+   * upserts one rolled-up bucket row per app into `metrics_aggregates`.
+   */
+  async syncOrganizationMetrics(
+    accountId: string,
+    orgSlug: string,
+    bucketMinutes = 15,
+  ): Promise<MetricsSyncResult> {
+    if (!accountId?.trim() || !orgSlug?.trim()) {
+      throw new AppError('BAD_REQUEST', 'accountId and orgSlug are required for metrics sync', 400);
+    }
+
+    const run = async (): Promise<MetricsSyncResult> => {
+      const clampedMinutes = Math.max(5, Math.min(60, Math.round(bucketMinutes)));
+      const bucketMs = clampedMinutes * 60_000;
+      const bucketStart = new Date(Math.floor(Date.now() / bucketMs) * bucketMs).toISOString();
+      const range = `${clampedMinutes}m`;
+
+      const { client } = await this.accounts.createFlyClient(accountId);
+      const errors: string[] = [];
+
+      const querySpec: Array<{
+        key: 'cpuAvg' | 'cpuMax' | 'memAvg' | 'netRx' | 'netTx' | 'httpReq' | 'httpErr';
+        promql: string;
+      }> = [
+        { key: 'cpuAvg', promql: `avg by (app) (rate(fly_instance_cpu{mode!="idle"}[${range}])) * 100` },
+        { key: 'cpuMax', promql: `max by (app) (rate(fly_instance_cpu{mode!="idle"}[5m])) * 100` },
+        { key: 'memAvg', promql: `avg by (app) (fly_instance_memory_mem_total - fly_instance_memory_mem_available) / 1048576` },
+        { key: 'netRx', promql: `sum by (app) (increase(fly_instance_net_recv_bytes[${range}]))` },
+        { key: 'netTx', promql: `sum by (app) (increase(fly_instance_net_sent_bytes[${range}]))` },
+        { key: 'httpReq', promql: `sum by (app) (increase(fly_edge_http_responses_count[${range}]))` },
+        { key: 'httpErr', promql: `sum by (app) (increase(fly_edge_http_responses_count{status=~"5.."}[${range}]))` },
+      ];
+
+      interface AppBucket {
+        cpuAvg: number | null;
+        cpuMax: number | null;
+        memAvg: number | null;
+        netRx: number;
+        netTx: number;
+        httpReq: number;
+        httpErr: number;
+      }
+
+      const byApp = new Map<string, AppBucket>();
+      const getOrCreate = (appName: string): AppBucket | null => {
+        const existing = byApp.get(appName);
+        if (existing) return existing;
+        if (byApp.size >= MAX_APPS_PER_METRICS_SYNC) return null;
+        const fresh: AppBucket = {
+          cpuAvg: null,
+          cpuMax: null,
+          memAvg: null,
+          netRx: 0,
+          netTx: 0,
+          httpReq: 0,
+          httpErr: 0,
+        };
+        byApp.set(appName, fresh);
+        return fresh;
+      };
+
+      // Execute with bounded concurrency (2 at a time) to stay within Workers & container limits
+      for (let i = 0; i < querySpec.length; i += 2) {
+        const slice = querySpec.slice(i, i + 2);
+        const results = await Promise.all(
+          slice.map(async (item) => {
+            try {
+              const res = await client.queryPrometheus(orgSlug, item.promql);
+              return { key: item.key, result: res.data.data?.result ?? [] };
+            } catch (err) {
+              errors.push(`${item.key}: ${err instanceof Error ? err.message : String(err)}`);
+              return { key: item.key, result: [] };
+            }
+          }),
+        );
+
+        for (const { key, result } of results) {
+          for (const sample of result) {
+            const appName = sample.metric?.app?.trim();
+            if (!appName) continue;
+            const rawVal = Number(sample.value?.[1]);
+            if (!Number.isFinite(rawVal)) continue;
+            const bucket = getOrCreate(appName);
+            if (!bucket) continue;
+
+            if (key === 'cpuAvg') bucket.cpuAvg = Number(Math.max(0, rawVal).toFixed(2));
+            else if (key === 'cpuMax') bucket.cpuMax = Number(Math.max(0, rawVal).toFixed(2));
+            else if (key === 'memAvg') bucket.memAvg = Number(Math.max(0, rawVal).toFixed(2));
+            else if (key === 'netRx') bucket.netRx = Math.max(0, Math.round(rawVal));
+            else if (key === 'netTx') bucket.netTx = Math.max(0, Math.round(rawVal));
+            else if (key === 'httpReq') bucket.httpReq = Math.max(0, Math.round(rawVal));
+            else if (key === 'httpErr') bucket.httpErr = Math.max(0, Math.round(rawVal));
+          }
+        }
+      }
+
+      const now = nowIso();
+      const statements = Array.from(byApp.entries()).map(([appName, b]) => ({
+        sql: `INSERT INTO metrics_aggregates (
+                id, account_id, org_slug, app_name, machine_id, bucket_start, bucket_minutes,
+                cpu_avg_pct, cpu_max_pct, memory_avg_mb, memory_max_mb,
+                net_rx_bytes, net_tx_bytes, http_requests, http_errors, created_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT(app_name, machine_id, bucket_start, bucket_minutes) DO UPDATE SET
+                cpu_avg_pct = excluded.cpu_avg_pct,
+                cpu_max_pct = excluded.cpu_max_pct,
+                memory_avg_mb = excluded.memory_avg_mb,
+                memory_max_mb = excluded.memory_max_mb,
+                net_rx_bytes = excluded.net_rx_bytes,
+                net_tx_bytes = excluded.net_tx_bytes,
+                http_requests = excluded.http_requests,
+                http_errors = excluded.http_errors,
+                created_at = excluded.created_at`,
+        params: [
+          generateId('met'),
+          accountId,
+          orgSlug,
+          appName,
+          APP_AGGREGATE_MACHINE_KEY,
+          bucketStart,
+          clampedMinutes,
+          b.cpuAvg,
+          b.cpuMax,
+          b.memAvg,
+          b.memAvg,
+          b.netRx,
+          b.netTx,
+          b.httpReq,
+          b.httpErr,
+          now,
+        ],
+      }));
+
+      if (statements.length > 0) {
+        await this.runtime.db.batch(statements);
+        this.budget?.recordDbWrite(statements.length);
+      }
+
+      return {
+        accountId,
+        orgSlug,
+        bucketStart,
+        bucketMinutes: clampedMinutes,
+        appsSynced: statements.length,
+        errors,
+      };
+    };
+
+    if (this.budget) {
+      return this.budget.withConcurrency(`metrics:${orgSlug}`, 1, run);
+    }
+    return run();
   }
 
   async getTrafficSummary(days = 30) {

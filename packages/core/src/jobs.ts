@@ -10,6 +10,7 @@ import { assertSafeExternalUrl, decryptSecret, encryptSecret } from '@fly-monito
 import { runRetentionCleanup } from '@fly-monitor/database';
 import type { ResourceSyncEngine } from './sync.js';
 import type { BillingService } from './billing.js';
+import type { MonitoringService } from './monitoring.js';
 import type { ResourceBudgetManager } from './budget.js';
 
 export interface EnqueueJobInput {
@@ -223,6 +224,7 @@ export class PersistentJobEngine {
   private readonly sync: ResourceSyncEngine;
   private readonly billing: BillingService;
   private readonly budget: ResourceBudgetManager;
+  private readonly monitoring?: MonitoringService;
   private readonly workerId = generateId('wrk');
 
   constructor(
@@ -230,11 +232,13 @@ export class PersistentJobEngine {
     sync: ResourceSyncEngine,
     billing: BillingService,
     budget: ResourceBudgetManager,
+    monitoring?: MonitoringService,
   ) {
     this.runtime = runtime;
     this.sync = sync;
     this.billing = billing;
     this.budget = budget;
+    this.monitoring = monitoring;
   }
 
   async enqueue(input: EnqueueJobInput): Promise<{ id: string; deduplicated: boolean }> {
@@ -361,6 +365,17 @@ export class PersistentJobEngine {
     if (jobType === 'billing_sync') {
       return this.billing.syncOrganizationBilling(String(payload.accountId ?? ''), String(payload.orgSlug ?? ''));
     }
+    if (jobType === 'metrics_sync') {
+      if (!this.monitoring) {
+        return { skipped: true, reason: 'MonitoringService not attached to job engine' };
+      }
+      const bucketMinutes = Number(payload.bucketMinutes ?? 15);
+      return this.monitoring.syncOrganizationMetrics(
+        String(payload.accountId ?? ''),
+        String(payload.orgSlug ?? ''),
+        Number.isFinite(bucketMinutes) ? bucketMinutes : 15,
+      );
+    }
     if (jobType === 'retention_cleanup') {
       return runRetentionCleanup(this.runtime.db);
     }
@@ -391,6 +406,125 @@ export class PersistentJobEngine {
       }
     }
     return enqueued;
+  }
+
+  async scheduleDueBillingSyncs(): Promise<number> {
+    const rows = await this.runtime.db.query<{
+      organization_id: string;
+      org_slug: string;
+      account_id: string;
+      billing_interval_sec: number;
+      last_billing_synced_at: string | null;
+    }>(
+      `SELECT
+         o.id AS organization_id,
+         o.fly_org_slug AS org_slug,
+         a.id AS account_id,
+         a.billing_interval_sec AS billing_interval_sec,
+         (SELECT MAX(bs.synced_at) FROM billing_snapshots bs WHERE bs.organization_id = o.id) AS last_billing_synced_at
+       FROM organizations o
+       JOIN account_organizations ao ON ao.organization_id = o.id
+       JOIN accounts a ON a.id = ao.account_id
+       WHERE a.enabled = 1
+       ORDER BY CASE WHEN o.primary_account_id = a.id THEN 0 ELSE 1 END, ao.is_primary DESC, a.created_at ASC`,
+    );
+
+    const seenOrgs = new Set<string>();
+    const nowMs = Date.now();
+    let enqueued = 0;
+
+    for (const row of rows) {
+      if (seenOrgs.has(row.organization_id)) continue;
+      seenOrgs.add(row.organization_id);
+
+      const intervalSec = Math.max(300, Number(row.billing_interval_sec || 3600));
+      const lastMs = row.last_billing_synced_at ? new Date(row.last_billing_synced_at).getTime() : 0;
+      if (nowMs - lastMs >= intervalSec * 1000) {
+        const bucket = Math.floor(nowMs / (intervalSec * 1000));
+        const res = await this.enqueue({
+          jobType: 'billing_sync',
+          scopeKey: `billing:${row.org_slug}`,
+          idempotencyKey: `billing:${row.org_slug}:${bucket}`,
+          priority: 55,
+          payload: { accountId: row.account_id, orgSlug: row.org_slug },
+        });
+        if (!res.deduplicated) enqueued++;
+      }
+    }
+
+    return enqueued;
+  }
+
+  async scheduleDueMetricsSyncs(intervalSec = 900): Promise<number> {
+    if (!this.monitoring) return 0;
+
+    const clampedInterval = Math.max(300, Math.round(intervalSec));
+    const bucketMinutes = Math.max(5, Math.min(60, Math.round(clampedInterval / 60)));
+    const rows = await this.runtime.db.query<{
+      org_slug: string;
+      account_id: string;
+      last_metrics_synced_at: string | null;
+    }>(
+      `SELECT
+         s.org_slug AS org_slug,
+         MIN(s.account_id) AS account_id,
+         (SELECT MAX(m.created_at) FROM metrics_aggregates m WHERE m.org_slug = s.org_slug) AS last_metrics_synced_at
+       FROM apps_snapshot s
+       JOIN accounts a ON a.id = s.account_id
+       WHERE a.enabled = 1
+       GROUP BY s.org_slug`,
+    );
+
+    const nowMs = Date.now();
+    let enqueued = 0;
+    for (const row of rows) {
+      const lastMs = row.last_metrics_synced_at ? new Date(row.last_metrics_synced_at).getTime() : 0;
+      if (nowMs - lastMs >= clampedInterval * 1000) {
+        const bucket = Math.floor(nowMs / (clampedInterval * 1000));
+        const res = await this.enqueue({
+          jobType: 'metrics_sync',
+          scopeKey: `metrics:${row.org_slug}`,
+          idempotencyKey: `metrics:${row.org_slug}:${bucket}`,
+          priority: 60,
+          payload: { accountId: row.account_id, orgSlug: row.org_slug, bucketMinutes },
+        });
+        if (!res.deduplicated) enqueued++;
+      }
+    }
+
+    return enqueued;
+  }
+
+  async scheduleDueRetentionCleanup(): Promise<number> {
+    const dayKey = new Date().toISOString().slice(0, 10);
+    const res = await this.enqueue({
+      jobType: 'retention_cleanup',
+      scopeKey: 'system:retention',
+      idempotencyKey: `retention:${dayKey}`,
+      priority: 90,
+      payload: {},
+    });
+    return res.deduplicated ? 0 : 1;
+  }
+
+  async scheduleDueJobs(opts?: { metricsIntervalSec?: number }): Promise<{
+    total: number;
+    accountSyncs: number;
+    billingSyncs: number;
+    metricsSyncs: number;
+    retentionCleanups: number;
+  }> {
+    const accountSyncs = await this.scheduleDueAccountSyncs();
+    const billingSyncs = await this.scheduleDueBillingSyncs();
+    const metricsSyncs = await this.scheduleDueMetricsSyncs(opts?.metricsIntervalSec);
+    const retentionCleanups = await this.scheduleDueRetentionCleanup();
+    return {
+      total: accountSyncs + billingSyncs + metricsSyncs + retentionCleanups,
+      accountSyncs,
+      billingSyncs,
+      metricsSyncs,
+      retentionCleanups,
+    };
   }
 
   async getStats(): Promise<{ pending: number; running: number; failed24h: number }> {

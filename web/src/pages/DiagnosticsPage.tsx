@@ -18,7 +18,12 @@ interface Diagnostics {
   eventLoopLagMs: number | null;
   cache: { provider: string; entries: number | null; bytes: number | null; hits: number; misses: number };
   database: { provider: string; schemaVersion: string; sizeBytes: number | null; walBytes: number | null };
-  budget: { dbWritesToday: number; dailyDbWriteBudget: number; degradedMode: boolean };
+  budget: {
+    dbWritesToday: number;
+    dailyDbWriteBudget: number | null;
+    writeQuotaMode?: 'd1_daily_limit' | 'unlimited_local';
+    degradedMode: boolean;
+  };
 }
 
 export function DiagnosticsPage({ locale, capabilities }: { locale: Locale; capabilities: Record<string, unknown> | null }) {
@@ -114,9 +119,19 @@ export function DiagnosticsPage({ locale, capabilities }: { locale: Locale; capa
           </div>
         </div>
         <div className="card">
-          <div className="kpi-label">{t(locale, 'diagDbWriteBudget')}</div>
+          <div className="kpi-label">
+            {diag?.budget.writeQuotaMode === 'unlimited_local' || diag?.budget.dailyDbWriteBudget === null
+              ? locale === 'zh'
+                ? '今日本地数据库写入'
+                : 'Local DB Writes (Today)'
+              : t(locale, 'diagDbWriteBudget')}
+          </div>
           <div className="kpi-value mono">
-            {diag ? `${diag.budget.dbWritesToday} / ${diag.budget.dailyDbWriteBudget}` : '—'}
+            {!diag
+              ? '—'
+              : diag.budget.writeQuotaMode === 'unlimited_local' || diag.budget.dailyDbWriteBudget === null
+                ? `${diag.budget.dbWritesToday} (${locale === 'zh' ? '无 D1 限额' : 'Local'})`
+                : `${diag.budget.dbWritesToday} / ${diag.budget.dailyDbWriteBudget}`}
           </div>
           <div className="kpi-meta">
             {t(locale, 'diagEventLoopLag', {

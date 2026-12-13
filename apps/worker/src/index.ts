@@ -86,7 +86,7 @@ export default {
     const { jobs } = createCoreApp(runtime);
     ctx.waitUntil(
       (async () => {
-        await jobs.scheduleDueAccountSyncs();
+        await jobs.scheduleDueJobs();
         // Keep Cron execution strictly bounded for Cloudflare Free 10ms CPU / 50 subrequests
         await jobs.processBatch(2);
       })(),

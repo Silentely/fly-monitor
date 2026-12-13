@@ -148,6 +148,19 @@ export function computeBillingForecast(input: {
   };
 }
 
+function classifyUsageCategory(service: string, productName: string): string {
+  const s = service.toLowerCase();
+  const p = productName.toLowerCase();
+  if (s.includes('sprite') || p.includes('sprite')) return 'sprites';
+  if (p.includes('postgres')) return 'postgres';
+  if (p.includes('snapshot')) return 'snapshots';
+  if (p.includes('volume')) return 'volumes';
+  if (p.includes('bandwidth') || p.includes('egress') || p.includes('transfer')) return 'data_transfer';
+  if (p.includes('ipv4') || p.includes('ip address') || p.includes('dedicated ip')) return 'ipv4';
+  if (p.includes('machine') || p.includes('cpu') || p.includes('ram') || p.includes('gpu')) return 'machines';
+  return 'other';
+}
+
 export class BillingService {
   private readonly runtime: RuntimeContext;
   private readonly accounts: AccountService;
@@ -183,7 +196,16 @@ export class BillingService {
           const creditBalanceCents = (s.credits ?? []).reduce((sum, c) => sum + (c.remaining_cents ?? 0), 0);
 
           let breakdown: Record<string, number> = {};
+          const usageEntryRows: Array<{
+            groupType: string;
+            groupKey: string;
+            category: string;
+            quantity: number;
+            unit: string | null;
+            amountCents: number;
+          }> = [];
           const unavailableFields = [...(s.unavailable ?? [])];
+          let usageReady = false;
           try {
             const usageRes = await client.getBillingUsage(orgSlug, { by: 'service' });
             if (usageRes.status === 202 || usageRes.data.status === 'pending') {
@@ -191,9 +213,41 @@ export class BillingService {
               const total = usageRes.data.days_total ?? 0;
               unavailableFields.push(`usage_breakdown_pending (${ready}/${total} days ready)`);
             } else {
+              usageReady = true;
+              const maxEntries = this.runtime.budget.maxRecordsPerBatch;
               for (const entry of usageRes.data.usage ?? []) {
-                const key = entry.service || entry.name || 'other';
-                breakdown[key] = (breakdown[key] ?? 0) + (entry.amount_cents ?? 0);
+                const key = entry.service || entry.app || entry.name || 'other';
+                const products = entry.products ?? [];
+                const entryCents =
+                  entry.usage_cents ??
+                  entry.amount_cents ??
+                  products.reduce((acc, p) => acc + Number(p.usage_cents ?? p.amount_cents ?? 0), 0);
+                breakdown[key] = Number(((breakdown[key] ?? 0) + Number(entryCents ?? 0)).toFixed(2));
+
+                if (products.length > 0) {
+                  for (const prod of products) {
+                    if (usageEntryRows.length >= maxEntries) break;
+                    const prodName = prod.product || prod.name || key;
+                    const rawCents = Number(prod.usage_cents ?? prod.amount_cents ?? 0);
+                    usageEntryRows.push({
+                      groupType: 'service',
+                      groupKey: `${key}:${prodName}`.slice(0, 180),
+                      category: classifyUsageCategory(key, prodName),
+                      quantity: Number(prod.quantity ?? 0),
+                      unit: prod.unit ?? null,
+                      amountCents: Math.round(rawCents),
+                    });
+                  }
+                } else if (usageEntryRows.length < maxEntries) {
+                  usageEntryRows.push({
+                    groupType: 'service',
+                    groupKey: key,
+                    category: classifyUsageCategory(key, key),
+                    quantity: 0,
+                    unit: null,
+                    amountCents: Math.round(Number(entryCents ?? 0)),
+                  });
+                }
               }
             }
           } catch {
@@ -245,12 +299,47 @@ export class BillingService {
           );
           this.budget.recordDbWrite(1);
 
+          if (usageReady && usageEntryRows.length > 0) {
+            const statements = [
+              {
+                sql: 'DELETE FROM billing_usage_entries WHERE organization_id = ? AND period_start = ?',
+                params: [org.id, periodStart],
+              },
+              ...usageEntryRows.map((row) => ({
+                sql: `INSERT INTO billing_usage_entries (
+                        id, organization_id, period_start, group_type, group_key, category,
+                        quantity, unit, amount_cents, data_source, synced_at
+                      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'official', ?)`,
+                params: [
+                  generateId('bue'),
+                  org.id,
+                  periodStart,
+                  row.groupType,
+                  row.groupKey,
+                  row.category,
+                  row.quantity,
+                  row.unit,
+                  row.amountCents,
+                  now,
+                ],
+              })),
+            ];
+            await this.runtime.db.batch(statements);
+            this.budget.recordDbWrite(usageEntryRows.length + 1);
+          }
+
           await this.runtime.db.execute(
             'UPDATE organizations SET plan_name = COALESCE(?, plan_name), billed_by_parent = ?, updated_at = ? WHERE id = ?',
             [s.plan ?? null, s.billed_by_parent ? 1 : 0, now, org.id],
           );
 
-          return { ok: true, dataSource: 'official' as DataConfidence, orgSlug };
+          await this.runtime.cache.delete('overview:summary');
+          return {
+            ok: true,
+            dataSource: 'official' as DataConfidence,
+            orgSlug,
+            usageEntriesSynced: usageEntryRows.length,
+          };
         } catch (err) {
           // Record unavailable snapshot honestly — NEVER fabricate $0!
           await this.runtime.db.execute(
