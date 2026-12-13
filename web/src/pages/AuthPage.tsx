@@ -45,7 +45,7 @@ export function AuthPage({
     <div className="auth-screen">
       <div className="auth-card">
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 18 }}>
-          <div className="brand-mark">FM</div>
+          <img className="brand-mark" src="/fly-monitor.png" alt="" width="28" height="28" />
           <div style={{ flex: 1 }}>
             <div style={{ fontWeight: 600, fontSize: 16 }}>Fly Monitor</div>
             <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>

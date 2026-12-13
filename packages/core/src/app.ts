@@ -1362,11 +1362,16 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
   app.post('/api/v1/notifications/test', async (c) => {
     requireRole(['admin', 'operator'])(c.get('user'));
     const body = await c.req.json<{ channelId?: string }>().catch(() => ({} as { channelId?: string }));
+    const sentAt = nowIso();
     const res = await notifications.dispatch({
       eventType: 'system.test',
       severity: 'info',
       title: 'Fly Monitor Test Notification',
-      body: `Test notification from ${runtime.capabilities.runtime} runtime at ${nowIso()}.`,
+      body: `Test notification from ${runtime.capabilities.runtime} runtime at ${sentAt}.`,
+      telegram: {
+        title: 'Fly Monitor 测试通知',
+        body: `运行环境：${runtime.capabilities.runtime}\n发送时间：${sentAt}`,
+      },
       channelIds: body.channelId ? [body.channelId] : undefined,
       cooldownOverrideSec: 0,
     });

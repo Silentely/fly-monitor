@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="./web/public/fly-monitor.png" width="88" height="88" alt="" />
+
 # Fly Monitor
 
 **Lightweight, Self-Hosted Multi-Account Fly.io Monitoring & Operations Platform**
@@ -37,6 +39,20 @@ Managing multiple Fly.io personal or team accounts across regions quickly become
 - **Canonical organization deduplication** — Automatically resolves Fly.io `rawSlug` vs `personal` aliases so multiple tokens never double-count apps or billing.
 - **Honest data confidence** — Every billing metric is tagged with `Official`, `Forecast`, `Cached`, or `Unavailable` in exact integer cents. Never fabricates `$0` when upstream billing is unreachable.
 - **Built for free & micro tiers** — Verified Worker bundle is only **48 KiB gzip** (`207 KiB` raw); Docker standalone runs comfortably inside a **256 MB** memory limit.
+
+---
+
+## Console Screenshots
+
+Captured from a running local instance with sample data.
+
+**Overview · Light theme**
+
+![Console overview showing account, machine, billing, and alert summaries](./docs/screenshots/overview.png)
+
+**Applications & Machines · Dark theme**
+
+![Applications and Machines page showing application status and deployment regions](./docs/screenshots/apps-and-machines.png)
 
 ---
 

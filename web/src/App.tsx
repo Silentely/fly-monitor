@@ -155,7 +155,7 @@ export function App() {
     <div className="app-shell">
       <aside className={`sidebar ${mobileOpen ? 'open' : ''}`}>
         <div className="brand">
-          <div className="brand-mark">FM</div>
+          <img className="brand-mark" src="/fly-monitor.png" alt="" width="28" height="28" />
           <div style={{ flex: 1 }}>
             <div className="brand-title">Fly Monitor</div>
             <div className="brand-sub">{t(locale, 'brandSub')}</div>

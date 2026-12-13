@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="./web/public/fly-monitor.png" width="88" height="88" alt="" />
+
 # Fly Monitor
 
 **轻量、自托管的 Fly.io 多账号与多组织监控运维平台**
@@ -37,6 +39,20 @@
 - **组织规范化自动去重** — 自动识别 Fly.io 个人组织的 `rawSlug` 与 `personal` 别名，多 Token 导入绝不重复统计应用或账单。
 - **诚实的账单数据可信度** — 所有金额均以整数美分计算，并显式标注 `Official` / `Forecast` / `Cached` / `Unavailable`，上游不可达时绝不伪造 `$0`。
 - **极致轻量与免费额度友好** — 实测 Cloudflare Worker 打包体积极小（仅 **48 KiB gzip** / `207 KiB` 原始）；Docker 单容器在 **256 MB** 内存上限内稳定运行。
+
+---
+
+## 运行截图
+
+截图来自本地运行的控制台，使用演示数据。
+
+**全局概览 · 浅色主题**
+
+![全局概览展示账号、机器、账单和告警汇总](./docs/screenshots/overview.png)
+
+**应用与机器 · 深色主题**
+
+![应用与机器页面展示应用状态和部署区域](./docs/screenshots/apps-and-machines.png)
 
 ---
 

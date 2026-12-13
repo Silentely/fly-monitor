@@ -6,7 +6,7 @@ export interface Migration {
   sql: string;
 }
 
-export const LATEST_SCHEMA_VERSION = '0001';
+export const LATEST_SCHEMA_VERSION = '0002';
 
 export const MIGRATIONS: Migration[] = [
   {
@@ -378,6 +378,11 @@ CREATE TABLE IF NOT EXISTS system_settings (
   updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 `,
+  },
+  {
+    version: '0002',
+    name: 'metrics_org_created',
+    sql: `CREATE INDEX IF NOT EXISTS idx_metrics_org_created ON metrics_aggregates(org_slug, created_at);`,
   },
 ];
 

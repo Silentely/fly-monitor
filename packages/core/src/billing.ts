@@ -161,6 +161,27 @@ function classifyUsageCategory(service: string, productName: string): string {
   return 'other';
 }
 
+interface BillingUsageEntry {
+  groupType: string;
+  groupKey: string;
+  category: string;
+  quantity: number;
+  unit: string | null;
+  amountCents: number;
+}
+
+function usageEntryKey(entry: BillingUsageEntry, dataSource: string): string {
+  return JSON.stringify([
+    entry.groupType,
+    entry.groupKey,
+    entry.category,
+    entry.quantity,
+    entry.unit,
+    entry.amountCents,
+    dataSource,
+  ]);
+}
+
 export class BillingService {
   private readonly runtime: RuntimeContext;
   private readonly accounts: AccountService;
@@ -196,14 +217,7 @@ export class BillingService {
           const creditBalanceCents = (s.credits ?? []).reduce((sum, c) => sum + (c.remaining_cents ?? 0), 0);
 
           let breakdown: Record<string, number> = {};
-          const usageEntryRows: Array<{
-            groupType: string;
-            groupKey: string;
-            category: string;
-            quantity: number;
-            unit: string | null;
-            amountCents: number;
-          }> = [];
+          const usageEntryRows: BillingUsageEntry[] = [];
           const unavailableFields = [...(s.unavailable ?? [])];
           let usageReady = false;
           try {
@@ -300,32 +314,7 @@ export class BillingService {
           this.budget.recordDbWrite(1);
 
           if (usageReady && usageEntryRows.length > 0) {
-            const statements = [
-              {
-                sql: 'DELETE FROM billing_usage_entries WHERE organization_id = ? AND period_start = ?',
-                params: [org.id, periodStart],
-              },
-              ...usageEntryRows.map((row) => ({
-                sql: `INSERT INTO billing_usage_entries (
-                        id, organization_id, period_start, group_type, group_key, category,
-                        quantity, unit, amount_cents, data_source, synced_at
-                      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'official', ?)`,
-                params: [
-                  generateId('bue'),
-                  org.id,
-                  periodStart,
-                  row.groupType,
-                  row.groupKey,
-                  row.category,
-                  row.quantity,
-                  row.unit,
-                  row.amountCents,
-                  now,
-                ],
-              })),
-            ];
-            await this.runtime.db.batch(statements);
-            this.budget.recordDbWrite(usageEntryRows.length + 1);
+            await this.replaceUsageEntriesIfChanged(org.id, periodStart, usageEntryRows, now);
           }
 
           await this.runtime.db.execute(
@@ -370,6 +359,52 @@ export class BillingService {
         }
       },
     );
+  }
+
+  private async replaceUsageEntriesIfChanged(
+    organizationId: string,
+    periodStart: string,
+    entries: BillingUsageEntry[],
+    syncedAt: string,
+  ): Promise<void> {
+    const existing = await this.runtime.db.query<BillingUsageEntry & { dataSource: string }>(
+      `SELECT group_type AS groupType, group_key AS groupKey, category, quantity, unit,
+              amount_cents AS amountCents, data_source AS dataSource
+       FROM billing_usage_entries
+       WHERE organization_id = ? AND period_start = ?`,
+      [organizationId, periodStart],
+    );
+    if (existing.length === entries.length) {
+      const storedKeys = existing.map((entry) => usageEntryKey(entry, entry.dataSource)).sort();
+      const incomingKeys = entries.map((entry) => usageEntryKey(entry, 'official')).sort();
+      if (storedKeys.every((key, index) => key === incomingKeys[index])) return;
+    }
+
+    await this.runtime.db.batch([
+      {
+        sql: 'DELETE FROM billing_usage_entries WHERE organization_id = ? AND period_start = ?',
+        params: [organizationId, periodStart],
+      },
+      ...entries.map((entry) => ({
+        sql: `INSERT INTO billing_usage_entries (
+                id, organization_id, period_start, group_type, group_key, category,
+                quantity, unit, amount_cents, data_source, synced_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'official', ?)`,
+        params: [
+          generateId('bue'),
+          organizationId,
+          periodStart,
+          entry.groupType,
+          entry.groupKey,
+          entry.category,
+          entry.quantity,
+          entry.unit,
+          entry.amountCents,
+          syncedAt,
+        ],
+      })),
+    ]);
+    this.budget.recordDbWrite(existing.length + entries.length);
   }
 
   async getBillingOverview() {

@@ -798,6 +798,9 @@ export class ImageUpdateService {
 
         updatesFound++;
         const currentDigestDisplay = app.current_digest ?? localDigests[0] ?? null;
+        const currentDigestText = shortDigest(currentDigestDisplay);
+        const latestDigestText = shortDigest(resolved.digest);
+        const telegramCurrentDigest = currentDigestDisplay ? currentDigestText : '未知';
         const dedupKey = `image_update:${app.app_name}:${resolved.digest}`;
 
         if (effectiveMode === 'auto_update' && allowedAppsSet?.has(app.app_name)) {
@@ -820,7 +823,11 @@ export class ImageUpdateService {
                 eventType: 'image.update_available',
                 severity: 'info',
                 title: `New image detected for ${app.app_name} (auto-update skipped: app stopped)`,
-                body: `Image: ${currentImage}\nCurrent: ${shortDigest(currentDigestDisplay)}\nLatest: ${shortDigest(resolved.digest)}\nSkipped auto-update to respect stopped/auto-stop state.`,
+                body: `Image: ${currentImage}\nCurrent: ${currentDigestText}\nLatest: ${latestDigestText}\nSkipped auto-update to respect stopped/auto-stop state.`,
+                telegram: {
+                  title: `应用 ${app.app_name} 有新镜像，已跳过自动更新`,
+                  body: `镜像：${currentImage}\n当前摘要：${telegramCurrentDigest}\n最新摘要：${latestDigestText}\n应用已停止，跳过更新以保留停止或自动停止状态。`,
+                },
                 dedupKey: `${dedupKey}:stopped`,
                 accountId: app.account_id,
                 channelIds: effectiveChannelIds,
@@ -857,7 +864,11 @@ export class ImageUpdateService {
                 eventType: 'image.auto_updated',
                 severity: 'info',
                 title: `Auto-updated ${app.app_name} to latest image`,
-                body: `Image: ${deployRes.image}\nPrevious: ${shortDigest(currentDigestDisplay)}\nLatest: ${shortDigest(resolved.digest)}\nMachines updated: ${deployRes.updatedMachines.length}`,
+                body: `Image: ${deployRes.image}\nPrevious: ${currentDigestText}\nLatest: ${latestDigestText}\nMachines updated: ${deployRes.updatedMachines.length}`,
+                telegram: {
+                  title: `已自动将应用 ${app.app_name} 更新至最新镜像`,
+                  body: `镜像：${deployRes.image}\n更新前摘要：${telegramCurrentDigest}\n最新摘要：${latestDigestText}\n已更新机器数：${deployRes.updatedMachines.length}`,
+                },
                 dedupKey: `${dedupKey}:updated`,
                 accountId: app.account_id,
                 channelIds: effectiveChannelIds,
@@ -910,7 +921,11 @@ export class ImageUpdateService {
               eventType: 'image.auto_update_failed',
               severity: 'warning',
               title: `Auto-update failed for ${app.app_name}`,
-              body: `Image: ${currentImage}\nTarget digest: ${shortDigest(resolved.digest)}\nError: ${errMsg}`,
+              body: `Image: ${currentImage}\nTarget digest: ${latestDigestText}\nError: ${errMsg}`,
+              telegram: {
+                title: `应用 ${app.app_name} 自动更新失败`,
+                body: `镜像：${currentImage}\n目标摘要：${latestDigestText}\n错误：${errMsg}`,
+              },
               dedupKey: `${dedupKey}:failed`,
               accountId: app.account_id,
               channelIds: effectiveChannelIds,
@@ -942,7 +957,11 @@ export class ImageUpdateService {
             eventType: 'image.update_available',
             severity: 'info',
             title: `Image update available for ${app.app_name}`,
-            body: `Image: ${currentImage}\nCurrent: ${shortDigest(currentDigestDisplay)}\nLatest: ${shortDigest(resolved.digest)}\nRule: ${rule.name}`,
+            body: `Image: ${currentImage}\nCurrent: ${currentDigestText}\nLatest: ${latestDigestText}\nRule: ${rule.name}`,
+            telegram: {
+              title: `应用 ${app.app_name} 有可用的镜像更新`,
+              body: `镜像：${currentImage}\n当前摘要：${telegramCurrentDigest}\n最新摘要：${latestDigestText}\n规则：${rule.name}`,
+            },
             dedupKey,
             accountId: app.account_id,
             channelIds: effectiveChannelIds,

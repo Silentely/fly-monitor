@@ -1,0 +1,44 @@
+import { readFile } from 'node:fs/promises';
+import { describe, expect, it } from 'vitest';
+import { getCurrentSchemaVersion, MIGRATIONS, runMigrations } from '../packages/database/src/index.js';
+import { NodeSqliteProvider } from '../packages/runtime/node/src/index.js';
+
+describe('Metrics scheduling index migration', () => {
+  it('upgrades an existing standalone database without losing metric rows', async () => {
+    const db = new NodeSqliteProvider(':memory:');
+    try {
+      await db.execRaw(MIGRATIONS[0]!.sql);
+      await db.execute("INSERT INTO schema_migrations (version, name) VALUES ('0001', 'initial_schema')");
+      await db.execute("INSERT INTO accounts (id, name, token_enc) VALUES ('acc', 'Account', 'token')");
+      await db.execute(
+        "INSERT INTO metrics_aggregates (id, account_id, org_slug, app_name, bucket_start) VALUES ('metric', 'acc', 'org', 'app', '2026-11-01')",
+      );
+
+      expect(await runMigrations(db)).toEqual({ applied: ['0002'], currentVersion: '0002' });
+      expect(await getCurrentSchemaVersion(db)).toBe('0002');
+      expect(await db.query('SELECT id FROM metrics_aggregates')).toEqual([{ id: 'metric' }]);
+      expect(await db.query<{ name: string }>('PRAGMA index_info(idx_metrics_org_created)'))
+        .toMatchObject([{ name: 'org_slug' }, { name: 'created_at' }]);
+      expect(await runMigrations(db)).toEqual({ applied: [], currentVersion: '0002' });
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('adds the same index through the versioned Cloudflare migration', async () => {
+    const db = new NodeSqliteProvider(':memory:');
+    try {
+      await db.execRaw(await readFile(new URL('../migrations/0001_initial.sql', import.meta.url), 'utf8'));
+      await db.execRaw(await readFile(new URL('../migrations/0002_metrics_org_created.sql', import.meta.url), 'utf8'));
+
+      expect(await db.query('PRAGMA index_info(idx_metrics_org_created)'))
+        .toMatchObject([{ name: 'org_slug' }, { name: 'created_at' }]);
+      expect(await db.query(
+        'EXPLAIN QUERY PLAN SELECT MAX(created_at) FROM metrics_aggregates WHERE org_slug = ?',
+        ['org'],
+      )).toMatchObject([{ detail: expect.stringContaining('COVERING INDEX idx_metrics_org_created') }]);
+    } finally {
+      await db.close();
+    }
+  });
+});

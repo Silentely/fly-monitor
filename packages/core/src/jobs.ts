@@ -14,6 +14,15 @@ import type { MonitoringService } from './monitoring.js';
 import type { ResourceBudgetManager } from './budget.js';
 import { parseImageCheckRule, type ImageCheckRuleRow, type ImageUpdateService } from './image-update.js';
 
+const TELEGRAM_SEVERITY_LABELS = {
+  info: '信息',
+  warning: '警告',
+  critical: '严重',
+  recovery: '恢复',
+};
+
+type NotificationSeverity = keyof typeof TELEGRAM_SEVERITY_LABELS;
+
 export interface EnqueueJobInput {
   jobType: string;
   scopeKey?: string;
@@ -94,11 +103,12 @@ export class NotificationService {
     return { id, name: input.name.trim(), channelType: input.channelType };
   }
 
-  async dispatch(event: {
+  async dispatch({ telegram, ...event }: {
     eventType: string;
-    severity: 'info' | 'warning' | 'critical' | 'recovery';
+    severity: NotificationSeverity;
     title: string;
     body: string;
+    telegram?: { title: string; body: string };
     dedupKey?: string;
     accountId?: string | null;
     channelIds?: string[];
@@ -178,7 +188,8 @@ export class NotificationService {
 
       try {
         const cfg = JSON.parse(await decryptSecret(ch.config_enc, this.runtime.masterEncryptionKey)) as Record<string, string>;
-        await this.sendToChannel(ch.channel_type, cfg, event);
+        const channelEvent = ch.channel_type === 'telegram' && telegram ? { ...event, ...telegram } : event;
+        await this.sendToChannel(ch.channel_type, cfg, channelEvent);
         await this.runtime.db.execute(
           `INSERT INTO notification_logs (id, channel_id, event_type, dedup_key, severity, title, body, status)
            VALUES (?, ?, ?, ?, ?, ?, ?, 'sent')`,
@@ -209,7 +220,7 @@ export class NotificationService {
   private async sendToChannel(
     type: string,
     cfg: Record<string, string>,
-    event: { severity: string; title: string; body: string; eventType: string },
+    event: { severity: NotificationSeverity; title: string; body: string; eventType: string },
   ): Promise<void> {
     if (type === 'in_app') return;
 
@@ -227,7 +238,7 @@ export class NotificationService {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           chat_id: cfg.chatId,
-          text: `[Fly Monitor · ${event.severity.toUpperCase()}]\n${event.title}\n${event.body}`,
+          text: `[Fly Monitor · ${TELEGRAM_SEVERITY_LABELS[event.severity]}]\n${event.title}\n${event.body}`,
         }),
         timeoutMs: 10_000,
       });

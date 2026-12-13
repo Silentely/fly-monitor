@@ -44,6 +44,7 @@ interface MockState {
   updateMachineCalls: Array<{ appName: string; machineId: string; body: Record<string, unknown> }>;
   failUpdateForApp?: string;
   telegramCalls: Array<{ url: string; body: Record<string, unknown> }>;
+  webhookCalls: Array<Record<string, unknown>>;
   telegramMode: 'ok' | 'http_error' | 'network_throw';
 }
 
@@ -76,6 +77,11 @@ function createStubTransport(state: MockState): AccountTransport {
           bodyText: JSON.stringify({ ok: true, result: { message_id: state.telegramCalls.length } }),
           latencyMs: 4,
         };
+      }
+
+      if (u.host === 'hooks.example.com') {
+        state.webhookCalls.push(JSON.parse(req.body!) as Record<string, unknown>);
+        return { status: 200, statusText: 'OK', headers: {}, bodyText: '', latencyMs: 1 };
       }
 
       // Registry HTTP v2 stub
@@ -235,6 +241,7 @@ describe('Automated image update detection, Telegram notification & rolling auto
       },
       updateMachineCalls: [],
       telegramCalls: [],
+      webhookCalls: [],
       telegramMode: 'ok',
     };
 
@@ -347,6 +354,36 @@ describe('Automated image update detection, Telegram notification & rolling auto
     expect(testJson.failed).toBe(0);
     expect(state.telegramCalls.length).toBe(1);
     expect(state.telegramCalls[0]!.body.chat_id).toBe('-1001234567890');
+    expect(state.telegramCalls[0]!.body.text).toMatch(
+      /^\[Fly Monitor · 信息\]\nFly Monitor 测试通知\n运行环境：docker\n发送时间：\d{4}-\d{2}-\d{2}T/,
+    );
+
+    const webhook = await app.request('/api/v1/notifications/channels', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        name: 'Webhook',
+        channelType: 'webhook',
+        config: { webhookUrl: 'https://hooks.example.com/fly-monitor' },
+      }),
+    });
+    expect(webhook.status).toBe(201);
+
+    const allChannels = await app.request('/api/v1/notifications/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: '{}',
+    });
+    expect(await allChannels.json()).toMatchObject({ sent: 2, failed: 0 });
+    expect(state.webhookCalls).toEqual([{
+      source: 'fly-monitor',
+      eventType: 'system.test',
+      severity: 'info',
+      title: 'Fly Monitor Test Notification',
+      body: expect.stringMatching(/^Test notification from docker runtime at /),
+      cooldownOverrideSec: 0,
+      timestamp: expect.any(String),
+    }]);
   });
 
   it('detects new/up-to-date/multi-arch/unsupported digests, notifies Telegram by default, and enforces dedup cooldown', async () => {
@@ -385,7 +422,14 @@ describe('Automated image update detection, Telegram notification & rolling auto
 
     // Verify Telegram was notified exactly once (for app-new only)
     expect(state.telegramCalls.length).toBe(1);
-    expect(String(state.telegramCalls[0]!.body.text)).toContain('app-new');
+    expect(String(state.telegramCalls[0]!.body.text)).toBe([
+      '[Fly Monitor · 信息]',
+      '应用 app-new 有可用的镜像更新',
+      `镜像：registry.fly.io/app-new:latest@${DIGEST_OLD}`,
+      '当前摘要：sha256:111111111111...',
+      '最新摘要：sha256:222222222222...',
+      '规则：Hourly Image Check',
+    ].join('\n'));
     expect(state.updateMachineCalls.length).toBe(0); // notify_only never updates machines
 
     // Verify rule last_result recorded all 4 outcomes accurately
@@ -544,6 +588,8 @@ describe('Automated image update detection, Telegram notification & rolling auto
     expect((state.updateMachineCalls[0]?.body.config as { image?: string }).image).toBe(
       `registry.fly.io/app-new:latest@${DIGEST_NEW}`,
     );
+    expect(state.telegramCalls[0]?.body.text).toContain('已自动将应用 app-new 更新至最新镜像');
+    expect(state.telegramCalls[0]?.body.text).toContain('已更新机器数：1');
 
     // Verify apps_snapshot updated and deployment recorded previous digest for rollback
     const snap = await db.queryOne<{ current_digest: string }>(
@@ -562,6 +608,17 @@ describe('Automated image update detection, Telegram notification & rolling auto
   });
 
   it('respects stopped/auto-stop machines, single-app deployment mutex, and preserves snapshot on failure', async () => {
+    const channelRes = await app.request('/api/v1/notifications/channels', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        name: 'TG',
+        channelType: 'telegram',
+        config: { botToken: FAKE_TG_TOKEN, chatId: '-100123' },
+      }),
+    });
+    expect(channelRes.status).toBe(201);
+
     // Seed stopped & mixed apps pointing at registry.fly.io/app-new (which has DIGEST_NEW)
     await db.execute(
       `INSERT INTO apps_snapshot (id, account_id, org_slug, app_name, status, machine_count, running_machine_count, current_image, current_digest)
@@ -610,6 +667,8 @@ describe('Automated image update detection, Telegram notification & rolling auto
     expect(byApp['app-new']).toBe('skipped_conflict');
     // 2. All-stopped app not started
     expect(byApp['app-stopped']).toBe('skipped_stopped');
+    expect(state.telegramCalls[0]?.body.text).toContain('应用 app-stopped 有新镜像，已跳过自动更新');
+    expect(state.telegramCalls[0]?.body.text).toContain('应用已停止，跳过更新以保留停止或自动停止状态。');
     // 3. Mixed app updates started machine normally and sets skip_launch: true on stopped machine
     expect(byApp['app-mixed']).toBe('updated');
     const mixCall1 = state.updateMachineCalls.find((c) => c.machineId === 'm-mix-1');
@@ -643,6 +702,8 @@ describe('Automated image update detection, Telegram notification & rolling auto
     };
     expect(failSummary.failedCount).toBe(1);
     expect(failSummary.items[0]?.status).toBe('update_failed');
+    expect(state.telegramCalls.at(-1)?.body.text).toContain('[Fly Monitor · 警告]\n应用 app-new 自动更新失败');
+    expect(state.telegramCalls.at(-1)?.body.text).toContain('目标摘要：sha256:222222222222...\n错误：');
 
     // Old apps_snapshot must remain intact
     const oldSnap = await db.queryOne<{ current_digest: string; current_image: string }>(
