@@ -26,6 +26,8 @@ export interface WorkerEnv {
   BUILD_TIME?: string;
 }
 
+const WORKER_BOOT_TIME = new Date().toISOString();
+
 function createRuntimeFromEnv(env: WorkerEnv): RuntimeContext {
   const masterEncryptionKey = requireRuntimeSecret('MASTER_ENCRYPTION_KEY', env.MASTER_ENCRYPTION_KEY);
   const sessionSecret = requireRuntimeSecret('SESSION_SECRET', env.SESSION_SECRET);
@@ -35,9 +37,9 @@ function createRuntimeFromEnv(env: WorkerEnv): RuntimeContext {
   const transport = new CloudflareAccountTransport();
   const budget = CLOUDFLARE_DEFAULT_BUDGET;
   const capabilities = createCloudflareCapabilities({
-    version: env.APP_VERSION ?? '1.0.0',
-    gitCommit: env.GIT_COMMIT ?? 'local',
-    buildTime: env.BUILD_TIME ?? new Date().toISOString(),
+    version: env.APP_VERSION?.trim() || '1.0.0',
+    gitCommit: env.GIT_COMMIT?.trim() || 'local',
+    buildTime: env.BUILD_TIME?.trim() || WORKER_BOOT_TIME,
     hasKV: Boolean(env.CACHE),
     hasR2: Boolean(env.BACKUPS),
   });

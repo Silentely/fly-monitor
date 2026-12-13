@@ -19,6 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiRequest } from './lib/api';
+import { formatBuildTime, resolveDisplayBuildInfo } from './lib/buildInfo';
 import { GITHUB_REPO_URL } from './lib/constants';
 import { getInitialLocale, persistLocale, t, type Locale } from './lib/i18n';
 import { applyTheme, getInitialTheme, persistTheme, type Theme } from './lib/theme';
@@ -155,6 +156,8 @@ export function App() {
     setMobileOpen(false);
   };
 
+  const buildInfo = resolveDisplayBuildInfo(capabilities);
+
   return (
     <div className="app-shell">
       <aside className={`sidebar ${mobileOpen ? 'open' : ''}`}>
@@ -193,9 +196,17 @@ export function App() {
           </button>
         ))}
 
-        <div style={{ marginTop: 'auto', paddingTop: 14, borderTop: '1px solid var(--border-subtle)', fontSize: 11, color: 'var(--text-muted)' }}>
-          <div className="mono">v{String(capabilities?.version ?? '1.0.0')}</div>
-          <div>{t(locale, 'schemaVersion', { version: String(capabilities?.schemaVersion ?? '0001') })}</div>
+        <div style={{ marginTop: 'auto', paddingTop: 14, borderTop: '1px solid var(--border-subtle)', fontSize: 11, color: 'var(--text-muted)', display: 'flex', flexDirection: 'column', gap: 2 }}>
+          <div className="mono">
+            v{buildInfo.version}
+            {buildInfo.gitCommit && buildInfo.gitCommit !== 'local' ? ` (${buildInfo.gitCommit.slice(0, 7)})` : ''}
+          </div>
+          {buildInfo.buildTime && (
+            <div className="mono" title={buildInfo.buildTime}>
+              {t(locale, 'builtAt', { time: formatBuildTime(buildInfo.buildTime) })}
+            </div>
+          )}
+          <div>{t(locale, 'schemaVersion', { version: String(capabilities?.schemaVersion ?? '0004') })}</div>
         </div>
       </aside>
 

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Download, Key, RefreshCw, Trash2 } from 'lucide-react';
 import { apiRequest, formatBytes, formatRelativeTime } from '../lib/api';
+import { formatBuildTime, resolveDisplayBuildInfo } from '../lib/buildInfo';
 import { t, translateCapabilityFeature, translateKnownBackendText, translateStatus, type Locale } from '../lib/i18n';
 
 interface Diagnostics {
@@ -98,6 +99,7 @@ export function DiagnosticsPage({ locale, capabilities }: { locale: Locale; capa
   };
 
   const features = (capabilities?.features ?? {}) as Record<string, { status: string; reason?: string }>;
+  const buildInfo = resolveDisplayBuildInfo(capabilities);
 
   return (
     <div>
@@ -173,6 +175,34 @@ export function DiagnosticsPage({ locale, capabilities }: { locale: Locale; capa
                   ? `${diag.eventLoopLagMs} ms`
                   : t(locale, 'notAvailable'),
             })}
+          </div>
+        </div>
+      </div>
+
+      <div className="card" style={{ marginBottom: 16 }}>
+        <div className="card-header">
+          <h2 className="card-title">{t(locale, 'diagBuildInfoTitle')}</h2>
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 12, fontSize: 13 }}>
+          <div>
+            <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{t(locale, 'diagBuildVersion')}</div>
+            <div className="mono" style={{ fontWeight: 600 }}>v{buildInfo.version}</div>
+          </div>
+          <div>
+            <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{t(locale, 'diagBuildCommit')}</div>
+            <div className="mono" style={{ fontWeight: 600 }}>{buildInfo.gitCommit}</div>
+          </div>
+          <div>
+            <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{t(locale, 'diagBuildFrontendTime')}</div>
+            <div className="mono" title={buildInfo.frontendBuildTime ?? undefined}>
+              {formatBuildTime(buildInfo.frontendBuildTime)}
+            </div>
+          </div>
+          <div>
+            <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{t(locale, 'diagBuildBackendTime')}</div>
+            <div className="mono" title={buildInfo.backendBuildTime ?? undefined}>
+              {formatBuildTime(buildInfo.backendBuildTime)}
+            </div>
           </div>
         </div>
       </div>

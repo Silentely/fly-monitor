@@ -9,18 +9,32 @@ COPY apps ./apps
 COPY web ./web
 COPY migrations ./migrations
 
+ARG APP_VERSION=1.0.0
+ARG GIT_COMMIT=local
+ARG BUILD_TIME=""
+ENV APP_VERSION=${APP_VERSION} \
+    GIT_COMMIT=${GIT_COMMIT} \
+    BUILD_TIME=${BUILD_TIME}
+
 RUN pnpm install --frozen-lockfile && pnpm run build
 
 # Production runtime image (lean, non-root, zero devDependencies/build tools)
 FROM node:22-alpine AS runner
 WORKDIR /app
 
+ARG APP_VERSION=1.0.0
+ARG GIT_COMMIT=local
+ARG BUILD_TIME=""
+
 ENV NODE_ENV=production \
     PORT=8080 \
     HOST=0.0.0.0 \
     DATA_DIR=/data \
     STATIC_DIR=/app/web/dist \
-    NODE_OPTIONS="--max-old-space-size=160"
+    NODE_OPTIONS="--max-old-space-size=160" \
+    APP_VERSION=${APP_VERSION} \
+    GIT_COMMIT=${GIT_COMMIT} \
+    BUILD_TIME=${BUILD_TIME}
 
 RUN addgroup -S flymon && adduser -S flymon -G flymon && mkdir -p /data && chown -R flymon:flymon /data
 

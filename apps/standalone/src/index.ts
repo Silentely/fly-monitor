@@ -24,6 +24,8 @@ const MIME_TYPES: Record<string, string> = {
   '.woff2': 'font/woff2',
 };
 
+const SERVER_BOOT_TIME = new Date().toISOString();
+
 export interface StandaloneServerOptions {
   port?: number;
   host?: string;
@@ -63,9 +65,9 @@ export async function startStandaloneServer(opts: StandaloneServerOptions = {}) 
   const selfMonitor = new NodeSelfMonitor();
 
   const capabilities = createNodeCapabilities({
-    version: process.env.APP_VERSION ?? '1.0.0',
-    gitCommit: process.env.GIT_COMMIT ?? 'local',
-    buildTime: process.env.BUILD_TIME ?? new Date().toISOString(),
+    version: process.env.APP_VERSION?.trim() || '1.0.0',
+    gitCommit: process.env.GIT_COMMIT?.trim() || 'local',
+    buildTime: process.env.BUILD_TIME?.trim() || SERVER_BOOT_TIME,
     flyctlVersion,
   });
 

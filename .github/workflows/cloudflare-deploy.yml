@@ -58,6 +58,11 @@ jobs:
 
           database.database_id = d1Id;
           namespace.id = kvId;
+          config.vars = {
+            ...(config.vars ?? {}),
+            GIT_COMMIT: (process.env.GITHUB_SHA ?? "local").slice(0, 7),
+            BUILD_TIME: new Date().toISOString(),
+          };
           writeFileSync("wrangler.ci.json", JSON.stringify(config, null, 2) + "\n");
           NODE
       - run: pnpm run build && pnpm run typecheck && pnpm test

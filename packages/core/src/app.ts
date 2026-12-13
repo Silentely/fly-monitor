@@ -160,7 +160,13 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
   // ==================== HEALTH ENDPOINTS (No Upstream Calls) ====================
 
   app.get('/healthz', (c) =>
-    c.json({ status: 'ok', runtime: runtime.capabilities.runtime, version: runtime.capabilities.version }),
+    c.json({
+      status: 'ok',
+      runtime: runtime.capabilities.runtime,
+      version: runtime.capabilities.version,
+      gitCommit: runtime.capabilities.gitCommit,
+      buildTime: runtime.capabilities.buildTime,
+    }),
   );
 
   app.get('/readyz', async (c) => {
