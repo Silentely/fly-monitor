@@ -89,6 +89,22 @@ Open `https://<your-worker>.workers.dev` in your browser to create the initial a
 
 ---
 
+## Continuous Deployment (GitHub Actions)
+
+In the repository, go to **Settings → Secrets and variables → Actions** and configure:
+
+| Location | Name | Value |
+| --- | --- | --- |
+| Repository variable | `ENABLE_CF_ACTIONS_DEPLOY` | `true` |
+| Repository variable | `CLOUDFLARE_D1_DATABASE_ID` | UUID of the D1 database to migrate and bind as `DB` |
+| Repository variable | `CLOUDFLARE_KV_NAMESPACE_ID` | ID of the Workers KV namespace to bind as `CACHE` |
+| Repository secret | `CLOUDFLARE_ACCOUNT_ID` | Cloudflare account that owns both resources |
+| Repository secret | `CLOUDFLARE_API_TOKEN` | API token with Workers Scripts Edit, D1 Edit, Workers KV Storage Edit, and Account Settings Read for that account |
+
+Create the D1 database and KV namespace in the target account before running the workflow. The workflow generates a Wrangler config from `wrangler.jsonc` and applies both resource IDs to it. D1 migrations and Worker deployment use that generated config.
+
+After saving the settings, open **Actions → Cloudflare Deploy → Run workflow** and select `main` to start a run.
+
 ## Continuous Deployment (Workers Builds)
 
 If you connect your GitHub repository to **Cloudflare Workers Builds**:

@@ -1,5 +1,5 @@
 # Required repository configuration to enable GitHub Actions deployment:
-#   Variable: ENABLE_CF_ACTIONS_DEPLOY=true
+#   Variables: ENABLE_CF_ACTIONS_DEPLOY=true, CLOUDFLARE_D1_DATABASE_ID, CLOUDFLARE_KV_NAMESPACE_ID
 #   Secrets:  CLOUDFLARE_API_TOKEN (Account: Workers Scripts Edit, D1 Edit, Workers KV Storage Edit, Account Settings Read)
 #             CLOUDFLARE_ACCOUNT_ID
 name: Cloudflare Deploy
@@ -26,14 +26,45 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Prepare Wrangler Config
+        env:
+          CLOUDFLARE_D1_DATABASE_ID: ${{ vars.CLOUDFLARE_D1_DATABASE_ID }}
+          CLOUDFLARE_KV_NAMESPACE_ID: ${{ vars.CLOUDFLARE_KV_NAMESPACE_ID }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { writeFileSync } from "node:fs";
+          import ts from "typescript";
+
+          const d1Id = process.env.CLOUDFLARE_D1_DATABASE_ID?.trim();
+          const kvId = process.env.CLOUDFLARE_KV_NAMESPACE_ID?.trim();
+          if (!d1Id || !kvId) {
+            const missing = [
+              !d1Id && "CLOUDFLARE_D1_DATABASE_ID",
+              !kvId && "CLOUDFLARE_KV_NAMESPACE_ID",
+            ].filter(Boolean);
+            console.error(`::error::Missing GitHub Actions repository variables: ${missing.join(", ")}`);
+            process.exit(1);
+          }
+
+          const { config, error } = ts.readConfigFile("wrangler.jsonc", ts.sys.readFile);
+          if (error) throw new Error(ts.flattenDiagnosticMessageText(error.messageText, "\n"));
+
+          const database = config.d1_databases?.find(({ binding }) => binding === "DB");
+          const namespace = config.kv_namespaces?.find(({ binding }) => binding === "CACHE");
+          if (!database || !namespace) throw new Error("wrangler.jsonc must define the DB and CACHE bindings");
+
+          database.database_id = d1Id;
+          namespace.id = kvId;
+          writeFileSync("wrangler.ci.json", JSON.stringify(config, null, 2) + "\n");
+          NODE
       - run: pnpm run build && pnpm run typecheck && pnpm test
       - name: Apply D1 Migrations
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: npx --yes wrangler d1 migrations apply fly-monitor --remote
+        run: npx --yes wrangler d1 migrations apply fly-monitor --remote --config wrangler.ci.json
       - name: Deploy Worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: npx --yes wrangler deploy
+        run: npx --yes wrangler deploy --config wrangler.ci.json
