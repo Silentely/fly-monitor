@@ -38,7 +38,7 @@
 - **零外部重型依赖** — 无需外部 Postgres、无需 Redis、无需拆分前后端服务器，不存在 Hybrid 或 Companion 混合运行时。
 - **组织规范化自动去重** — 自动识别 Fly.io 个人组织的 `rawSlug` 与 `personal` 别名，多 Token 导入绝不重复统计应用或账单。
 - **诚实的账单数据可信度** — 所有金额均以整数美分计算，并显式标注 `Official` / `Forecast` / `Cached` / `Unavailable`，上游不可达时绝不伪造 `$0`。
-- **极致轻量与免费额度友好** — 实测 Cloudflare Worker 打包体积极小（仅 **48 KiB gzip** / `207 KiB` 原始）；Docker 单容器在 **256 MB** 内存上限内稳定运行。
+- **低资源占用** — 参见 [Worker 打包体积](./docs/deployment-cloudflare.md#deployment-footprint)和 [Standalone 基准测试](./docs/performance.md#1-standalone-runtime-benchmark)。随仓库提供的 Compose 配置将容器内存上限设为 **256 MB**。
 
 ---
 
@@ -65,7 +65,7 @@
 | **缓存层** | 可选 KV（无 KV 亦可完整运行） | 有界 LRU + TTL 内存缓存 |
 | **后台调度** | Cron Triggers (`*/5 * * * *`) + D1 任务队列 | 持久化定时调度器 + SQLite 任务队列 |
 | **账号代理隔离** | 仅直连 HTTPS（配置代理时显式拒绝，绝不静默降级） | 支持直连及 HTTP / HTTPS / SOCKS5 独立代理 |
-| **资源占用** | 适配 Cloudflare 免费套餐（约 48 KiB gzip） | 最低 256 MB 内存（推荐 512 MB） |
+| **资源占用** | 适配 Cloudflare 免费套餐 | 最低 256 MB 内存（推荐 512 MB） |
 | **跨模式迁移** | 加密 JSON 备份与还原（与 Docker 双向兼容） | 加密 JSON 备份与还原（与 Cloudflare 双向兼容） |
 
 > 完整能力差异请参阅 [双运行时兼容性矩阵](./docs/runtime-compatibility.md)。
@@ -166,28 +166,29 @@ curl http://localhost:8080/readyz
 pnpm install --frozen-lockfile
 pnpm run build
 
-# 2. 创建 Cloudflare D1 数据库，并将输出的 UUID 填入 wrangler.jsonc
+# 2. 创建 Cloudflare D1 数据库
 npx wrangler d1 create fly-monitor
+# 在 wrangler.jsonc 中将 DB 指向新数据库，并替换 CACHE 的 KV 命名空间 ID 或移除该绑定。
 
 # 3. 将 SQL 表结构迁移应用至远端 D1
-pnpm run cf:migrate:remote
+npx wrangler d1 migrations apply fly-monitor --remote
 
 # 4. 部署 Worker、静态资源与定时触发器
-pnpm run cf:deploy
+npx wrangler deploy
 
 # 5. 配置加密运行时密钥（切勿提交至 Git）
 npx wrangler secret put MASTER_ENCRYPTION_KEY
 npx wrangler secret put SESSION_SECRET
 ```
 
-验证线上部署：
+将下列示例域名替换为实际 Worker 域名。
 
 ```bash
-curl https://<your-worker>.workers.dev/healthz
-curl https://<your-worker>.workers.dev/readyz
+curl https://your-worker.your-subdomain.workers.dev/healthz
+curl https://your-worker.your-subdomain.workers.dev/readyz
 ```
 
-浏览器打开 **`https://<your-worker>.workers.dev`** 初始化管理员并接入你的第一个 Fly.io Token。
+在浏览器中打开你的 Worker URL， 初始化管理员并接入你的第一个 Fly.io Token。
 
 ---
 
@@ -195,15 +196,15 @@ curl https://<your-worker>.workers.dev/readyz
 
 | 变量名 | 是否必填 | 适用模式 | 说明 |
 |---|---|---|---|
-| `MASTER_ENCRYPTION_KEY` | **必填** | 全部 | 主加密密钥（至少 16 字符，推荐 32 字节 hex），用于 AES-256-GCM 凭据与备份加密。**切勿在未备份的情况下直接更换。** |
+| `MASTER_ENCRYPTION_KEY` | **必填** | 全部 | 主加密密钥（至少 16 字符，推荐 32 字节 hex），用于 AES-256-GCM 凭据与备份加密。**还原旧备份时需要原密钥。** |
 | `SESSION_SECRET` | **必填** | 全部 | HMAC-SHA256 会话 Cookie 签名密钥（至少 16 字符，推荐 32 字节 hex）。 |
 | `PORT` | 可选 | Docker | HTTP 监听端口（默认 `8080`）。 |
 | `DATA_DIR` | 可选 | Docker | SQLite 持久化存储目录（默认 `/data`）。 |
-| `NODE_OPTIONS` | 可选 | Docker | 低内存容器堆上限（Compose 默认 `--max-old-space-size=160`）。 |
+| `NODE_OPTIONS` | 可选 | Docker | 低内存容器堆上限（Docker 镜像默认 `--max-old-space-size=160`）。 |
 | `DB` / `ASSETS` | **必填** | Cloudflare | `wrangler.jsonc` 中的 D1 数据库与静态资源绑定。 |
-| `CACHE` / `BACKUPS` | 可选 | Cloudflare | `wrangler.jsonc` 中的可选 KV 缓存与 R2 备份桶绑定。 |
+| `CACHE` / `BACKUPS` | 可选 | Cloudflare | `wrangler.jsonc` 中的可选 KV 缓存和 R2 绑定。加密备份以 JSON 文件下载。 |
 
-> **说明**：Telegram（`botToken` / `chatId`）、Discord、企业微信与 Webhook 等通知渠道凭据均在 Web 控制台（**任务、自动化与通知 → 通知渠道**）中配置并加密落库，**不是**环境变量。详见 [通知渠道与 Telegram 配置指南](./docs/notifications.md)。
+> **说明**：Telegram（`botToken` / `chatId`）、Discord、企业微信与 Webhook 等通知渠道凭据均在 Web 控制台（**任务与自动化 → 通知渠道**）中配置并加密落库，**不是**环境变量。详见 [通知渠道与 Telegram 配置指南](./docs/notifications.md)。
 
 ---
 

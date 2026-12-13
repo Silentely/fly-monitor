@@ -52,7 +52,7 @@ Open `http://<your-host>:8080` to create the administrator account.
 
 ## Reverse Proxy Examples
 
-Always terminate TLS in front of Fly Monitor when exposed over the internet so session cookies use the `Secure` attribute.
+Terminate TLS in front of Fly Monitor for public deployments. The app sets the session cookie’s `Secure` attribute when the request URL it receives uses HTTPS. See [session cookies behind a reverse proxy](./troubleshooting.md#session-cookie-attributes-behind-a-reverse-proxy).
 
 ### Caddy
 
@@ -64,10 +64,14 @@ fly-monitor.example.com {
 
 ### Nginx
 
+Replace the certificate paths with those for your domain.
+
 ```nginx
 server {
-  listen 443 ssl http2;
+  listen 443 ssl;
   server_name fly-monitor.example.com;
+  ssl_certificate /path/to/fullchain.pem;
+  ssl_certificate_key /path/to/privkey.pem;
 
   location / {
     proxy_pass http://127.0.0.1:8080;
@@ -82,6 +86,6 @@ server {
 
 ## Safe Upgrades & Backup
 
-1. **Before upgrading**, export an encrypted backup from **Diagnostics & Settings -> Export Encrypted Backup** (or back up `/data/fly-monitor.sqlite`).
+1. **Before upgrading**, export an encrypted backup from **Diagnostics & Settings -> Export Encrypted Backup** or use a [SQLite file backup](./backup-and-restore.md#sqlite-file-backup).
 2. Pull the pinned image version or rebuild from the target tag.
 3. Restart with `docker compose up -d`. Incremental SQLite migrations run automatically on startup without overwriting accounts, snapshots, or billing history.

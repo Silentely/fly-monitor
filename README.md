@@ -38,7 +38,7 @@ Managing multiple Fly.io personal or team accounts across regions quickly become
 - **Zero external infrastructure bloat** — No Postgres, no Redis, no separate frontend server, no Hybrid/Companion runtime.
 - **Canonical organization deduplication** — Automatically resolves Fly.io `rawSlug` vs `personal` aliases so multiple tokens never double-count apps or billing.
 - **Honest data confidence** — Every billing metric is tagged with `Official`, `Forecast`, `Cached`, or `Unavailable` in exact integer cents. Never fabricates `$0` when upstream billing is unreachable.
-- **Built for free & micro tiers** — Verified Worker bundle is only **48 KiB gzip** (`207 KiB` raw); Docker standalone runs comfortably inside a **256 MB** memory limit.
+- **Low resource footprint** — See the [Worker bundle size](./docs/deployment-cloudflare.md#deployment-footprint) and [Standalone benchmark](./docs/performance.md#1-standalone-runtime-benchmark). The supplied Compose service sets a **256 MB** memory limit.
 
 ---
 
@@ -65,7 +65,7 @@ Captured from a running local instance with sample data.
 | **Caching** | Optional KV (runs without KV) | Bounded LRU + TTL memory cache |
 | **Background Jobs** | Cron Triggers (`*/5 * * * *`) + D1 queue | Persistent interval scheduler + SQLite queue |
 | **Per-Account Proxy** | Direct HTTPS only (`PROXY_UNSUPPORTED` guard) | Direct + HTTP / HTTPS / SOCKS5 proxy transport |
-| **Resource Footprint** | Cloudflare Free Plan (~48 KiB gzip bundle) | 256 MB RAM minimum (`512 MB` recommended) |
+| **Resource Footprint** | Cloudflare Free Plan | 256 MB RAM minimum (`512 MB` recommended) |
 | **Cross-Runtime Migration** | Encrypted JSON backup / restore (compatible both ways) | Encrypted JSON backup / restore (compatible both ways) |
 
 > See [Runtime Compatibility Matrix](./docs/runtime-compatibility.md) for the complete capability breakdown.
@@ -166,28 +166,29 @@ Open **`http://localhost:8080`** in your browser to create the initial administr
 pnpm install --frozen-lockfile
 pnpm run build
 
-# 2. Create a Cloudflare D1 database and copy its UUID into wrangler.jsonc
+# 2. Create a Cloudflare D1 database
 npx wrangler d1 create fly-monitor
+# Set DB to the new database ID in wrangler.jsonc. Replace CACHE with your own KV namespace ID or remove that binding.
 
 # 3. Apply SQL schema migrations to remote D1
-pnpm run cf:migrate:remote
+npx wrangler d1 migrations apply fly-monitor --remote
 
 # 4. Deploy Worker + Static Assets + Cron Trigger
-pnpm run cf:deploy
+npx wrangler deploy
 
 # 5. Configure encrypted runtime secrets (never commit these to Git)
 npx wrangler secret put MASTER_ENCRYPTION_KEY
 npx wrangler secret put SESSION_SECRET
 ```
 
-Verify your live deployment:
+Replace the example hostname below with your Worker URL.
 
 ```bash
-curl https://<your-worker>.workers.dev/healthz
-curl https://<your-worker>.workers.dev/readyz
+curl https://your-worker.your-subdomain.workers.dev/healthz
+curl https://your-worker.your-subdomain.workers.dev/readyz
 ```
 
-Open **`https://<your-worker>.workers.dev`** to initialize the admin account and add your first Fly.io API token.
+Open your Worker URL to initialize the admin account and add your first Fly.io API token.
 
 ---
 
@@ -195,15 +196,15 @@ Open **`https://<your-worker>.workers.dev`** to initialize the admin account and
 
 | Variable | Required | Applies To | Description |
 |---|---|---|---|
-| `MASTER_ENCRYPTION_KEY` | **Yes** | Both | Master key (`>= 16` chars, recommend 32-byte hex) for AES-256-GCM token & backup encryption. **Never rotate without backup/re-encryption.** |
+| `MASTER_ENCRYPTION_KEY` | **Yes** | Both | Master key (`>= 16` chars, recommend 32-byte hex) for AES-256-GCM token & backup encryption. **Keep the original key to restore backups made with it.** |
 | `SESSION_SECRET` | **Yes** | Both | HMAC-SHA256 signing secret (`>= 16` chars, recommend 32-byte hex) for session cookies. |
 | `PORT` | No | Docker | HTTP listen port (default: `8080`). |
 | `DATA_DIR` | No | Docker | Persistent SQLite directory (default: `/data`). |
-| `NODE_OPTIONS` | No | Docker | Memory cap for low-RAM containers (default in Compose: `--max-old-space-size=160`). |
+| `NODE_OPTIONS` | No | Docker | Memory cap for low-RAM containers (default in the Docker image: `--max-old-space-size=160`). |
 | `DB` / `ASSETS` | **Yes** | Cloudflare | D1 database binding and Workers Static Assets binding in `wrangler.jsonc`. |
-| `CACHE` / `BACKUPS` | No | Cloudflare | Optional KV namespace and R2 bucket bindings in `wrangler.jsonc`. |
+| `CACHE` / `BACKUPS` | No | Cloudflare | Optional KV cache and R2 bindings in `wrangler.jsonc`. Encrypted backup export downloads JSON. |
 
-> **Notification credentials (Telegram `botToken`/`chatId`, Discord, WeCom, Webhooks)** are configured in the Web UI (**Operations → Notification Channels**) and stored encrypted in the database — they are **not** environment variables. See [Notification Channels & Telegram Setup](./docs/notifications.md).
+> **Notification credentials (Telegram `botToken`/`chatId`, Discord, WeCom, Webhooks)** are configured in the Web UI (**Jobs & Automation → Notification Channels**) and stored encrypted in the database — they are **not** environment variables. See [Notification Channels & Telegram Setup](./docs/notifications.md).
 
 ---
 
@@ -224,7 +225,7 @@ Open **`https://<your-worker>.workers.dev`** to initialize the admin account and
 pnpm install --frozen-lockfile
 pnpm run build          # Build packages, web SPA, and worker/standalone apps
 pnpm test               # Run Vitest unit & integration suites
-pnpm run typecheck      # Strict TypeScript check across all 10 workspaces
+pnpm run typecheck      # Strict TypeScript check across the workspace
 pnpm run test:perf      # Local SQLite + cache performance benchmark
 ```
 

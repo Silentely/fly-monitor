@@ -43,7 +43,7 @@
 
 Compact 2-group left rail navigation (collapsible on mobile `< 900px`):
 - **Infrastructure**: Overview, Accounts, Applications, Billing, Monitoring
-- **Operations**: Automation & Jobs, Proxies, API Explorer, Diagnostics & Settings
+- **Operations**: Jobs & Automation, Proxies, API Explorer, Diagnostics & Settings
 
 ## 4. Runtime-Aware & Trust Patterns
 

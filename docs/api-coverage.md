@@ -45,11 +45,11 @@ The following real-world upstream behaviors were discovered during live verifica
 | Platform Regions | `GET` | `https://api.machines.dev/v1/platform/regions` | `FlyV1`/`Bearer` | Supported | Supported | **Live Verified** (200) | Client + Explorer |
 | Org Discovery (`rawSlug`) | `POST` | `https://api.fly.io/graphql` | `FlyV1`/`Bearer` | Supported | Supported | **Live Verified** (200) | Client + Service + UI |
 | Apps List / Get | `GET` | `https://api.machines.dev/v1/apps[/{app}]` | `FlyV1`/`Bearer` | Supported | Supported | **Live Verified** (200) | Client + Service + UI |
-| Apps Create / Delete | `POST`/`DELETE` | `https://api.machines.dev/v1/apps[/{app}]` | `FlyV1`/`Bearer` | Supported | Supported | Schema + Contract Tested | Client + Explorer |
-| Machines List / Get / Events | `GET` | `https://api.machines.dev/v1/apps/{app}/machines[/{id}/events]` | `FlyV1`/`Bearer` | Supported | Supported | **Live Verified** (200) | Client + Service + UI |
-| Machines Lifecycle / Lease / Exec | `POST`/`DELETE` | `https://api.machines.dev/v1/apps/{app}/machines/{id}/...` | `FlyV1`/`Bearer` | Supported | Supported | Schema + Contract Tested | Client + Service + UI |
-| Volumes & Snapshots (Read) | `GET` | `https://api.machines.dev/v1/apps/{app}/volumes[/{id}/snapshots]` | `FlyV1`/`Bearer` | Supported | Supported | **Live Verified** (200) | Client + Service + UI |
-| Volumes Mutate / Extend | `POST`/`PUT`/`DELETE` | `https://api.machines.dev/v1/apps/{app}/volumes[/{id}/extend]` | `FlyV1`/`Bearer` | Supported | Supported | Schema Verified | Client + Service |
+| Apps Create / Delete | `POST`/`DELETE` | `https://api.machines.dev/v1/apps[/{app}]` | `FlyV1`/`Bearer` | Supported | Supported | Schema + Contract Tested | Client + Management API + UI + Explorer |
+| Machines List / Get / Events | `GET` | `https://api.machines.dev/v1/apps/{app}/machines[/{id}[/events]]` | `FlyV1`/`Bearer` | Supported | Supported | **Live Verified** (200) | Client + Service + UI for list and details, Client + Explorer for events |
+| Machines Lifecycle / Lease / Exec | `POST`/`DELETE` | `https://api.machines.dev/v1/apps/{app}/machines/{id}/...` | `FlyV1`/`Bearer` | Supported | Supported | Schema + Contract Tested | Client + Service + UI for lifecycle and lease, Client for exec |
+| Volumes & Snapshots (Read) | `GET` | `https://api.machines.dev/v1/apps/{app}/volumes[/{id}/snapshots]` | `FlyV1`/`Bearer` | Supported | Supported | **Live Verified** (200) | Client + Service + UI for volumes, Client + Explorer for snapshots |
+| Volumes Mutate / Extend | `POST`/`PUT`/`DELETE` | `/v1/apps/{app}/volumes` (create), `/v1/apps/{app}/volumes/{id}/extend` (extend), `/v1/apps/{app}/volumes/{id}` (delete) on `api.machines.dev` | `FlyV1`/`Bearer` | Supported | Supported | Schema Verified | Client |
 | IP Assignments (Read) | `GET` | `https://api.machines.dev/v1/apps/{app}/ip_assignments` | `FlyV1`/`Bearer` | Supported | Supported | **Live Verified** (200) | Client + Service + UI |
 | TLS Certificates (Read) | `GET` | `https://api.machines.dev/v1/apps/{app}/certificates` | `FlyV1`/`Bearer` | Supported | Supported | **Live Verified** (200) | Client + Service + UI |
 | Secrets Metadata (Read) | `GET` | `https://api.machines.dev/v1/apps/{app}/secrets` | `FlyV1`/`Bearer` | Supported | Supported | **Live Verified** (200) | Client + Service + UI |
@@ -63,9 +63,13 @@ The following real-world upstream behaviors were discovered during live verifica
 | Prometheus MetricsQL | `GET` | `https://api.fly.io/prometheus/{org}/api/v1/query[_range]` | `FlyV1`/`Bearer` | Supported | Supported | **Live Verified** (200) | Client + Chart UI |
 | Managed Postgres List | `GET` | `https://api.machines.dev/v1/postgres?org_slug={slug}` | `FlyV1`/`Bearer` | Supported | Supported | **Live Verified** (200) | Client + API + Explorer |
 | Sprites List | `GET` | `https://api.sprites.dev/v1/sprites` | Dedicated Token | Requires Permission | Requires Permission | Live Probed (401 w/ `fm2_`) | Client + API + Explorer |
-| NATS Real-time Log Stream | TCP/NATS | Internal WireGuard NATS | Org WireGuard | Unsupported | Requires Configuration | Docs Verified | Documented Limitation |
+| NATS Real-time Log Stream | TCP/NATS | Internal WireGuard NATS | Org WireGuard | Not built in | Not built in | Documented limitation | Use HTTP polling for application logs |
 
 ---
+
+## Fly Monitor Account Listing
+
+`GET /api/v1/accounts?limit=200&offset=0` defaults to 200 accounts per page and caps the page size at 500. The response includes `items`, `total`, `limit`, `offset`, and `hasMore`. While `hasMore` is true, advance `offset` by the number of returned items.
 
 ## Verification Legend
 

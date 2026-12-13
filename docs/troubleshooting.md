@@ -22,7 +22,7 @@ Before digging into logs, check the built-in health endpoints:
 ### `Billing Unavailable` or HTTP `403` on Billing Page
 
 - **Cause**: The configured Fly.io token lacks organization-level billing permissions. App-scoped deploy tokens cannot query `https://fly.io/api/v1/organizations/{slug}/billing`.
-- **Fix**: Replace the token with an organization-scoped or personal Fly.io token, then run **Accounts -> Verify** and **Billing -> Sync**.
+- **Fix**: Replace the token with an organization-scoped or personal Fly.io token, then run **Accounts & Orgs → Verify** and **Billing & Budgets → Sync**.
 
 ### Failed to Decrypt Stored Credential
 
@@ -35,17 +35,16 @@ Before digging into logs, check the built-in health endpoints:
 - **Fix**:
   1. Increase `syncIntervalSec` per account (for example, `600` seconds or higher).
   2. Bind an optional KV namespace (`CACHE`) in `wrangler.jsonc` to offload repeated dashboard reads.
-  3. Check **Diagnostics & Settings** to confirm whether `ResourceBudgetManager` entered degraded mode.
+  3. Check **Diagnostics & Settings** for Fly Monitor’s tracked write count and degraded mode. Use the Cloudflare dashboard to check actual D1 usage.
 
 ### Container Fails Health Check or Exits on Startup (Docker)
 
 - **Cause**: Missing required secrets (`MASTER_ENCRYPTION_KEY`, `SESSION_SECRET`), unwritable `/data` mount permissions, or insufficient memory.
 - **Fix**:
   1. Inspect container logs: `docker compose logs --tail=100 fly-monitor`.
-  2. Verify `.env` defines both `MASTER_ENCRYPTION_KEY` and `SESSION_SECRET` (at least 32 characters each).
+  2. Verify `.env` defines both `MASTER_ENCRYPTION_KEY` and `SESSION_SECRET` (at least 16 characters each, with 32 random bytes encoded as hex recommended).
   3. Ensure the `/data` volume is writable by container user `flymon` and the container has at least 256MB RAM available.
 
-### Session Cookie Not Persisting Behind a Reverse Proxy
+### Session Cookie Attributes Behind a Reverse Proxy
 
-- **Cause**: Missing `X-Forwarded-Proto` header or accessing an HTTPS-configured setup over plain HTTP.
-- **Fix**: Forward `Host`, `X-Forwarded-For`, and `X-Forwarded-Proto` in Caddy or Nginx as shown in the [Docker Deployment Guide](./deployment-docker.md#reverse-proxy-examples).
+Inspect the login response’s `Set-Cookie` header over your public URL. In Docker Standalone, when a reverse proxy terminates TLS and forwards to the app over HTTP, the app sees an HTTP request URL even if the proxy sends `X-Forwarded-Proto: https`. The app then sets `HttpOnly` and `SameSite=Lax` without `Secure`.

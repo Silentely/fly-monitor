@@ -33,14 +33,14 @@ Fly Monitor 支持通过 **Telegram、Discord、企业微信（WeCom）、通用
      ```text
      https://api.telegram.org/bot<你的BOT_TOKEN>/getUpdates
      ```
-     在返回的 JSON 中找到 `result[].message.chat.id`。
+     在返回的 JSON 中找到 `result[].message.chat.id`。如果 Bot 已设置接收更新的 Webhook，Telegram 不会通过 [`getUpdates`](https://core.telegram.org/bots/api#getupdates) 提供更新。
 - **接收群组 / 超级群组通知**：
   1. 将你的 Bot 拉入目标群组，并在群组中发送一条消息（如 `/start@你的bot用户名`）。
   2. 访问上述 `getUpdates` 接口，读取群组的 `chat.id`（超级群组通常以 `-100` 开头，例如 `-1001234567890`）。
 
 ### 第三步：在 Fly Monitor 网页中添加 Telegram 渠道
 
-登录 Fly Monitor Web 控制台，进入左侧导航 **任务、自动化与通知（Operations）**，有两种入口（任选其一）：
+登录 Fly Monitor Web 控制台，进入左侧导航 **任务与自动化（Jobs & Automation）**，有两种入口（任选其一）：
 
 - **方式 A：快捷配置（推荐）**
   - 打开 **自动化规则（Automation Rules）** 页签。
@@ -48,12 +48,12 @@ Fly Monitor 支持通过 **Telegram、Discord、企业微信（WeCom）、通用
   - 填写 **渠道名称**（默认 `Telegram Alerts`）、**Telegram Bot Token** 与 **Telegram Chat ID**，点击 **保存 Telegram 渠道（Save Telegram Channel）**。
 - **方式 B：通知渠道管理页**
   - 打开 **通知渠道（Notification Channels）** 页签。
-  - 填写 **渠道名称**，**渠道类型** 选择 `Telegram Bot`，填入 **Telegram Bot Token** 与 **Telegram Chat ID**，点击 **添加渠道（Add Channel）**。
+  - 填写 **渠道名称**，**渠道类型** 选择 **Telegram Bot**，填入 **Telegram Bot Token** 与 **Telegram Chat ID**，点击 **添加渠道（Add Channel）**。
 
 ### 第四步：测试发送
 
 1. 切换到 **通知渠道（Notification Channels）** 页签。
-2. 点击刚创建的 Telegram 渠道右侧的 **测试发送（Test Send）** 按钮（仅测试该单个渠道，且自动跳过冷却时间）；也可点击页面右上角的 **测试通知（Test Notification）** 向全部已启用渠道发送测试消息。
+2. 点击刚创建的 Telegram 渠道右侧的 **测试发送（Test Send）** 按钮（仅测试该单个渠道，且自动跳过冷却时间）；也可点击页面右上角的 **测试通知（Test Notify）** 向全部已启用渠道发送测试消息。
 3. 验证结果：
    - **成功**：Telegram 会收到简体中文测试通知，第一行显示 `[Fly Monitor · 信息]`。列表中「上次发送（Last Sent）」更新，「最近错误（Last Error）」显示 `—`。
    - **失败**：系统不会静默吞错，会在列表「最近错误」及 `GET /api/v1/notifications/logs` 中记录失败状态与脱敏后的原因（常见原因：未先向 Bot 发送 `/start`、Chat ID 填错、Bot Token 无效、或服务器无法访问 `api.telegram.org`）。
@@ -74,7 +74,7 @@ Fly Monitor 支持通过 **Telegram、Discord、企业微信（WeCom）、通用
      - 可勾选一个或多个已配置的通知渠道；
      - **留空（不勾选）时自动路由**：系统会**默认优先推送到所有已启用的 Telegram 渠道**；若未配置 Telegram 渠道，则回退至其他已启用渠道或站内兜底通知。
 3. 点击 **添加规则（Add Rule）** 保存。
-4. 点击规则列表中的 **立即检测（Run Now）** 可立即执行一次真实检测，并在页面下方 **最近镜像检测明细（Recent Image Check Details）** 查看各应用的当前 digest、最新 digest 及通知结果。
+4. 点击规则列表中的 **立即检测（Check Now）** 可立即执行一次真实检测，并在页面下方 **最近镜像检测明细（Recent Image Check Details）** 查看各应用的当前 digest、最新 digest 及通知结果。
 
 Telegram 使用简体中文发送镜像更新提醒、自动更新成功或失败，以及应用已停止时跳过更新的消息。消息中的应用名、镜像地址、摘要、规则名和上游错误详情保留原文。
 
@@ -89,20 +89,20 @@ Telegram 使用简体中文发送镜像更新提醒、自动更新成功或失�
 | **Telegram Bot** | `telegram` | `botToken`、`chatId` | 通知渠道页或自动化规则页快捷卡片；调用 `https://api.telegram.org/bot<token>/sendMessage` | `{ "chat_id": "...", "text": "[Fly Monitor · 信息]\nFly Monitor 测试通知\n..." }` |
 | **Discord** | `discord` | `webhookUrl` | 在 Discord 频道设置 → 整合 → Webhooks 复制 Webhook URL 填入「Webhook 地址」 | `{ "content": "**[LEVEL] Title**\nBody" }` |
 | **企业微信（WeCom）** | `wecom` | `webhookUrl` | 在企业微信群中添加自定义群机器人，复制 Webhook URL 填入「Webhook 地址」 | `{ "msgtype": "text", "text": { "content": "[Fly Monitor] Title\nBody" } }` |
-| **通用 Webhook** | `webhook` | `webhookUrl` | 填入任意支持 JSON `POST` 的外部接收端 URL | `{ "source": "fly-monitor", "eventType": "...", "severity": "...", "title": "...", "body": "...", "timestamp": "..." }` |
-| **站内通知（In-App）** | `in_app` | 无 | 无需凭据或 URL，记录直接写入 `notification_logs`。未配置任何外部渠道时，系统也会自动写入站内未读记录作为兜底 | 数据库 `notification_logs` 记录 |
+| **通用 Webhook** | `webhook` | `webhookUrl` | 填入可公开访问且支持 JSON `POST` 的接收端 URL | `{ "source": "fly-monitor", "eventType": "...", "severity": "...", "title": "...", "body": "...", "timestamp": "..." }` |
+| **站内通知（In-App）** | `in_app` | 无 | 无需凭据或 URL，记录直接写入 `notification_logs`。未指定渠道且没有符合条件的已启用渠道时，系统写入站内未读记录 | 数据库 `notification_logs` 记录 |
 | **Email（预留）** | `email` | — | 数据库与类型枚举已预留，当前版本尚未内置 SMTP 投递器与前端配置入口，请使用上述渠道 | 暂未启用 |
 
 ---
 
 ## 3. 脚本化 / API 配置（可选）
 
-虽然默认推荐在 Web 控制台完成配置，但如果你希望在自动化脚本中初始化通知渠道，可以调用需要 `admin` 或 `operator` 权限的 REST API：
+脚本可以用 `admin` 或 `operator` 签发且包含 `write` 作用域的 Fly Monitor API Token 创建和测试通知渠道。
 
 ```bash
-# 创建 Telegram 通知渠道
+# 将 FM_API_TOKEN 设置为当前实例签发的 Token，再创建 Telegram 通知渠道
 curl -X POST http://localhost:8080/api/v1/notifications/channels \
-  -H "Authorization: Bearer <YOUR_FM_API_TOKEN>" \
+  -H "Authorization: Bearer ${FM_API_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "Ops Telegram",
@@ -116,7 +116,7 @@ curl -X POST http://localhost:8080/api/v1/notifications/channels \
 
 # 测试单个渠道（传入上一步返回的 channel id）
 curl -X POST http://localhost:8080/api/v1/notifications/test \
-  -H "Authorization: Bearer <YOUR_FM_API_TOKEN>" \
+  -H "Authorization: Bearer ${FM_API_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{"channelId": "ntf_..."}'
 ```
@@ -133,7 +133,7 @@ curl -X POST http://localhost:8080/api/v1/notifications/test \
 ## 4. 凭据安全、SSRF 防护与失败处理
 
 - **静态加密存储**：所有通知渠道的 `botToken`、`chatId`、`webhookUrl` 在入库前均使用 `MASTER_ENCRYPTION_KEY` + HKDF-SHA256 派生密钥经 **AES-256-GCM** 加密保存至 `notification_channels.config_enc`（前缀 `v1:`），前端页面与列表 API 均不展示明文。
-- **日志与错误脱敏**：内置 `redactSensitiveText` 脱敏器会自动屏蔽 `/bot<id>:<token>`、Bot Token、Bearer / FlyV1 Token 及密码字段。即使 Telegram 或 Webhook 上游不可达或返回错误，原始凭据也绝不会泄漏到数据库日志、页面提示或接口响应中。
+- **日志与错误脱敏**：内置 `redactSensitiveText` 脱敏器会自动屏蔽 `/bot<id>:<token>`、Bot Token、Bearer / FlyV1 Token 及密码字段。即使 Telegram 或 Webhook 上游不可达或返回错误，系统也会先对错误信息脱敏，再将其保存或返回。
 - **SSRF 防护**：Discord、企业微信与通用 Webhook 的 URL 在创建与发送阶段均通过 `assertSafeExternalUrl` 校验，拦截回环地址（`127.0.0.1` / `localhost`）、RFC1918 内网地址、链路本地地址与云元数据地址（如 `169.254.169.254`）。
 - **超时、失败留痕与冷却去重**：
   - 所有外部渠道请求均设置 `10s` 超时；网络异常或 HTTP 状态码 `>= 400` 时会明确记录 `failed` 日志并更新渠道的 `last_error`。

@@ -2,14 +2,15 @@
 
 Fly Monitor runs natively on **Cloudflare Workers + Workers Static Assets + D1 + Cron Triggers** and is engineered to fit comfortably inside the **Cloudflare Free Plan**.
 
-## Verified Deployment Footprint
+## Deployment Footprint
 
-| Metric | Live Measured Value | Cloudflare Free Limit |
+| Metric | Project Configuration or Measurement | Cloudflare Free Limit |
 |---|---|---|
-| Worker Bundle Size | **206.96 KiB** raw / **48.00 KiB** gzip | 3 MiB compressed |
-| Static Assets (`web/dist`) | 6 files served directly from edge | Unlimited static requests |
-| D1 Schema | 20 tables (`migrations/0001_initial.sql`) | 500 MB / DB, 100k writes/day |
-| Cron Trigger | `*/5 * * * *` (bounded batch of 2 jobs) | Included |
+| Worker Bundle Size (historical measurement) | **206.96 KiB** raw / **48.00 KiB** gzip | 3 MiB compressed |
+| Worker Bundle Size (Wrangler 4.173.1 dry run) | **320.70 KiB** raw / **72.49 KiB** gzip | 3 MiB compressed |
+| Static Assets (`web/dist`) | Served directly at the edge | Unlimited static requests |
+| D1 Schema | 23 tables (`migrations/0001_initial.sql`) | 500 MB / DB, 100k writes/day |
+| Cron Trigger | `*/5 * * * *` (queues up to 10 due jobs and processes up to 1 per trigger) | Included |
 | Optional Services | KV (`CACHE`), R2 (`BACKUPS`) | Not required |
 
 ---
@@ -34,7 +35,7 @@ pnpm run build
 npx wrangler d1 create fly-monitor
 ```
 
-Copy the returned `database_id` into [wrangler.jsonc](../wrangler.jsonc):
+Copy the returned `database_id` into [wrangler.jsonc](../wrangler.jsonc). Replace the checked-in `CACHE` namespace ID with one from your Cloudflare account, or remove the `kv_namespaces` entry if you are deploying without KV.
 
 ```jsonc
 "d1_databases": [
@@ -47,18 +48,18 @@ Copy the returned `database_id` into [wrangler.jsonc](../wrangler.jsonc):
 ]
 ```
 
-> **Tip**: If you fork this repository publicly, keep `REPLACE_WITH_YOUR_D1_DATABASE_ID` in Git and pass a local config or Cloudflare Workers Builds override so you do not commit personal account IDs.
+> **Tip**: For a public fork, you can keep placeholders in Git and use a local Wrangler config or the GitHub Actions variables below.
 
 ### 4. Apply Remote D1 Migrations
 
 ```bash
-pnpm run cf:migrate:remote
+npx wrangler d1 migrations apply fly-monitor --remote
 ```
 
 ### 5. Deploy Worker & Static Assets
 
 ```bash
-pnpm run cf:deploy
+npx wrangler deploy
 ```
 
 ### 6. Set Encrypted Runtime Secrets
@@ -70,22 +71,24 @@ npx wrangler secret put MASTER_ENCRYPTION_KEY
 npx wrangler secret put SESSION_SECRET
 ```
 
-> **Critical**: Never rotate `MASTER_ENCRYPTION_KEY` without first exporting an encrypted backup or re-encrypting stored Fly.io tokens.
+> **Critical**: Keep the original `MASTER_ENCRYPTION_KEY` to decrypt existing credentials and restore backups encrypted with it.
 
 ### 7. Verify Live Deployment
 
+Replace the example hostname with the URL reported by Wrangler.
+
 ```bash
-curl https://<your-worker>.workers.dev/healthz
+curl https://your-worker.your-subdomain.workers.dev/healthz
 # -> {"status":"ok","runtime":"cloudflare","version":"1.0.0"}
 
-curl https://<your-worker>.workers.dev/readyz
+curl https://your-worker.your-subdomain.workers.dev/readyz
 # -> {"status":"ready","db":true}
 
-curl https://<your-worker>.workers.dev/api/v1/auth/status
+curl https://your-worker.your-subdomain.workers.dev/api/v1/auth/status
 # -> {"initialized":false,"authenticated":false,"user":null,"runtime":"cloudflare"}
 ```
 
-Open `https://<your-worker>.workers.dev` in your browser to create the initial admin user.
+Open your Worker URL in your browser to create the initial admin user.
 
 ---
 
@@ -101,13 +104,13 @@ In the repository, go to **Settings → Secrets and variables → Actions** and 
 | Repository secret | `CLOUDFLARE_ACCOUNT_ID` | Cloudflare account that owns both resources |
 | Repository secret | `CLOUDFLARE_API_TOKEN` | API token with Workers Scripts Edit, D1 Edit, Workers KV Storage Edit, and Account Settings Read for that account |
 
-Create the D1 database and KV namespace in the target account before running the workflow. The workflow generates a Wrangler config from `wrangler.jsonc` and applies both resource IDs to it. D1 migrations and Worker deployment use that generated config.
+Create the D1 database and KV namespace in the target account before running the workflow. The workflow generates a Wrangler config from `wrangler.jsonc` and applies both resource IDs to it. D1 migrations and Worker deployment use that generated config. On the first deployment, set both Worker secrets as shown in step 6 before creating the administrator.
 
 After saving the settings, open **Actions → Cloudflare Deploy → Run workflow** and select `main` to start a run.
 
 ## Continuous Deployment (Workers Builds)
 
-If you connect your GitHub repository to **Cloudflare Workers Builds**:
+If you connect your GitHub repository to **Cloudflare Workers Builds**, configure the D1 binding and optional KV binding for the target account, then use the following commands. Set both Worker secrets before creating the administrator.
 
 - **Build command**: `pnpm install --frozen-lockfile && pnpm run build`
 - **Deploy command**: `npx wrangler d1 migrations apply fly-monitor --remote && npx wrangler deploy`
@@ -119,5 +122,5 @@ If you connect your GitHub repository to **Cloudflare Workers Builds**:
 ## Known Cloudflare Runtime Boundaries
 
 - **Per-Account HTTP/SOCKS5 Proxies**: Explicitly rejected with `PROXY_UNSUPPORTED` (Docker Standalone only). Never silently falls back to direct egress.
-- **Process RSS / Cgroup Memory**: Workers isolates do not expose OS RSS metrics; the Diagnostics page honestly reports `Unavailable`.
+- **Process RSS / Cgroup Memory**: Workers isolates do not expose OS RSS metrics; the Diagnostics page reports `Unavailable`.
 - **`flyctl` CLI Subprocess**: Unavailable in Workers; all core workflows run natively over HTTPS APIs.

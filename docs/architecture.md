@@ -33,9 +33,9 @@ flowchart TD
 1. **Zero Platform Leakage in Core**: `packages/core` and `packages/providers/fly` never import Node-only modules (`node:fs`, `node:sqlite`, `node:net`) or Cloudflare-only globals.
 2. **Bounded Memory & Quota Safety**:
    - Bounded LRU + TTL cache (`maxEntries` + `maxBytes`).
-   - Streaming response size guards (`2 MiB` on Cloudflare / `8 MiB` on Docker).
+   - Streaming response size guards (transport defaults of `2 MiB` on Cloudflare and `8 MiB` on Docker).
    - Incremental snapshot SHA-256 hashing skips unchanged D1/SQLite writes.
-   - `ResourceBudgetManager` enters degraded mode before exhausting Cloudflare D1 daily write quotas.
+   - `ResourceBudgetManager` enters degraded mode when its tracked writes reach 90% of the configured daily budget.
 3. **Strict Account Isolation**:
    - Every Fly.io token and proxy password is encrypted with AES-256-GCM + HKDF key derivation.
    - Organizations shared across multiple tokens are deduplicated by `fly_org_slug` to prevent double-counting apps or spend.
