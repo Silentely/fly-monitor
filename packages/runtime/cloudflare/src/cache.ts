@@ -22,22 +22,35 @@ export class CloudflareKVCacheProvider implements CacheProvider {
   }
 
   async get<T = unknown>(key: string): Promise<T | null> {
-    const val = (await this.kv.get(key, 'json')) as T | null;
-    if (val === null || val === undefined) {
+    try {
+      const val = (await this.kv.get(key, 'json')) as T | null;
+      if (val === null || val === undefined) {
+        this.misses++;
+        return null;
+      }
+      this.hits++;
+      return val;
+    } catch {
       this.misses++;
       return null;
     }
-    this.hits++;
-    return val;
   }
 
   async set<T = unknown>(key: string, value: T, ttlSeconds = 120): Promise<void> {
-    // KV minimum expirationTtl is 60 seconds
-    await this.kv.put(key, JSON.stringify(value), { expirationTtl: Math.max(60, ttlSeconds) });
+    try {
+      // KV minimum expirationTtl is 60 seconds
+      await this.kv.put(key, JSON.stringify(value), { expirationTtl: Math.max(60, ttlSeconds) });
+    } catch {
+      // Degrade gracefully on KV daily write quota or transient errors
+    }
   }
 
   async delete(key: string): Promise<void> {
-    await this.kv.delete(key);
+    try {
+      await this.kv.delete(key);
+    } catch {
+      // Ignore transient KV delete failures
+    }
   }
 
   getStats(): CacheStats {

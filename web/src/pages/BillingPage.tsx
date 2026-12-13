@@ -46,7 +46,11 @@ export function BillingPage({ locale }: { locale: Locale }) {
   const [feedback, setFeedback] = useState<{ type: 'info' | 'err'; text: string } | null>(null);
 
   const load = async () => {
-    setData(await apiRequest<BillingOverview>('/api/v1/billing/overview'));
+    try {
+      setData(await apiRequest<BillingOverview>('/api/v1/billing/overview'));
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+    }
   };
 
   useEffect(() => {

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Download, Key, RefreshCw } from 'lucide-react';
+import { Download, Key, RefreshCw, Trash2 } from 'lucide-react';
 import { apiRequest, formatBytes, formatRelativeTime } from '../lib/api';
 import { t, translateCapabilityFeature, translateKnownBackendText, translateStatus, type Locale } from '../lib/i18n';
 
@@ -32,16 +32,21 @@ export function DiagnosticsPage({ locale, capabilities }: { locale: Locale; capa
   const [tokens, setTokens] = useState<Array<Record<string, unknown>>>([]);
   const [tokenName, setTokenName] = useState('');
   const [newToken, setNewToken] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ type: 'info' | 'err'; text: string } | null>(null);
 
   const load = async () => {
-    const [d, a, t] = await Promise.all([
-      apiRequest<Diagnostics>('/api/v1/system/diagnostics'),
-      apiRequest<{ items: Array<Record<string, unknown>> }>('/api/v1/audit'),
-      apiRequest<{ items: Array<Record<string, unknown>> }>('/api/v1/auth/tokens'),
-    ]);
-    setDiag(d);
-    setAudits(a.items);
-    setTokens(t.items);
+    try {
+      const [d, a, tRes] = await Promise.all([
+        apiRequest<Diagnostics>('/api/v1/system/diagnostics'),
+        apiRequest<{ items: Array<Record<string, unknown>> }>('/api/v1/audit'),
+        apiRequest<{ items: Array<Record<string, unknown>> }>('/api/v1/auth/tokens'),
+      ]);
+      setDiag(d);
+      setAudits(a.items);
+      setTokens(tRes.items);
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+    }
   };
 
   useEffect(() => {
@@ -49,25 +54,47 @@ export function DiagnosticsPage({ locale, capabilities }: { locale: Locale; capa
   }, []);
 
   const exportBackup = async () => {
-    const env = await apiRequest<Record<string, unknown>>('/api/v1/system/backup/export', { method: 'POST' });
-    const blob = new Blob([JSON.stringify(env, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `fly-monitor-encrypted-backup-${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    setFeedback(null);
+    try {
+      const env = await apiRequest<Record<string, unknown>>('/api/v1/system/backup/export', { method: 'POST' });
+      const blob = new Blob([JSON.stringify(env, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `fly-monitor-encrypted-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+    }
   };
 
   const createToken = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await apiRequest<{ rawToken: string }>('/api/v1/auth/tokens', {
-      method: 'POST',
-      body: { name: tokenName, scopes: ['read', 'write'] },
-    });
-    setNewToken(res.rawToken);
-    setTokenName('');
-    await load();
+    setFeedback(null);
+    try {
+      const res = await apiRequest<{ rawToken: string }>('/api/v1/auth/tokens', {
+        method: 'POST',
+        body: { name: tokenName, scopes: ['read', 'write'] },
+      });
+      setNewToken(res.rawToken);
+      setTokenName('');
+      await load();
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+    }
+  };
+
+  const revokeToken = async (id: string, name: string) => {
+    if (!window.confirm(t(locale, 'diagTokenRevokeConfirm', { name }))) return;
+    setFeedback(null);
+    try {
+      await apiRequest(`/api/v1/auth/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      setFeedback({ type: 'info', text: t(locale, 'diagTokenRevoked') });
+      await load();
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+    }
   };
 
   const features = (capabilities?.features ?? {}) as Record<string, { status: string; reason?: string }>;
@@ -84,6 +111,12 @@ export function DiagnosticsPage({ locale, capabilities }: { locale: Locale; capa
           <button className="btn btn-primary" onClick={exportBackup}><Download size={14} /> {t(locale, 'diagExportBackupBtn')}</button>
         </div>
       </div>
+
+      {feedback && (
+        <div className={`alert-banner ${feedback.type === 'err' ? 'alert-err' : 'alert-info'}`}>
+          <span>{feedback.text}</span>
+        </div>
+      )}
 
       <div className="kpi-grid">
         <div className="card">
@@ -184,10 +217,41 @@ export function DiagnosticsPage({ locale, capabilities }: { locale: Locale; capa
                 {t(locale, 'diagCopyTokenOnce', { token: newToken })}
               </div>
             )}
-            <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+            <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: tokens.length > 0 ? 10 : 0 }}>
               {t(locale, 'diagActiveTokensPrefix', { count: tokens.length })}
               <a href="/api/v1/openapi.json" target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>/api/v1/openapi.json</a>
             </div>
+            {tokens.length > 0 && (
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>{t(locale, 'name')}</th>
+                      <th>{t(locale, 'diagColTime')}</th>
+                      <th style={{ textAlign: 'right' }}>{t(locale, 'actions')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {tokens.map((tok) => (
+                      <tr key={String(tok.id)}>
+                        <td style={{ fontWeight: 500 }}>{String(tok.name)}</td>
+                        <td>{formatRelativeTime(tok.created_at as string | null, locale)}</td>
+                        <td style={{ textAlign: 'right' }}>
+                          <button
+                            className="btn btn-sm btn-danger"
+                            onClick={() => revokeToken(String(tok.id), String(tok.name))}
+                            title={t(locale, 'diagTokenRevokeBtn')}
+                            aria-label={t(locale, 'diagTokenRevokeBtn')}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
 
           <div className="card">

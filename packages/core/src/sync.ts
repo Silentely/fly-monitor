@@ -138,12 +138,23 @@ export class ResourceSyncEngine {
                 | undefined;
               const currentImage = firstMachine?.config?.image ?? null;
               const currentDigest = firstMachine?.image_ref?.digest ?? null;
+              const failedCount = machines.filter((m) => m.state === 'failed').length;
+              const deployingCount = machines.filter((m) =>
+                ['starting', 'replacing', 'created'].includes(String(m.state ?? '')),
+              ).length;
+              const suspendedCount = machines.filter((m) => m.state === 'suspended').length;
               const appStatus =
                 runningCount > 0
                   ? 'running'
-                  : machines.length > 0
-                    ? String(machines[0]?.state ?? 'stopped')
-                    : 'deployed';
+                  : failedCount > 0
+                    ? 'unhealthy'
+                    : deployingCount > 0
+                      ? 'deploying'
+                      : machines.length > 0 && suspendedCount === machines.length
+                        ? 'suspended'
+                        : machines.length > 0
+                          ? 'stopped'
+                          : 'deployed';
 
               const hashPayload = JSON.stringify({
                 name: app.name,

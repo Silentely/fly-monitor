@@ -29,6 +29,14 @@ export class CloudflareAccountTransport implements AccountTransport {
     const maxBytes = req.maxResponseBytes ?? DEFAULT_MAX_BYTES;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const onExternalAbort = () => controller.abort();
+    if (req.signal) {
+      if (req.signal.aborted) {
+        controller.abort();
+      } else {
+        req.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
     const started = Date.now();
 
     try {
@@ -36,7 +44,7 @@ export class CloudflareAccountTransport implements AccountTransport {
         method: req.method ?? 'GET',
         headers: req.headers,
         body: req.body as BodyInit | undefined,
-        signal: req.signal ?? controller.signal,
+        signal: controller.signal,
       });
 
       const bodyText = await this.readBoundedResponse(response, maxBytes);
@@ -64,6 +72,9 @@ export class CloudflareAccountTransport implements AccountTransport {
       );
     } finally {
       clearTimeout(timer);
+      if (req.signal) {
+        req.signal.removeEventListener('abort', onExternalAbort);
+      }
     }
   }
 
@@ -74,18 +85,22 @@ export class CloudflareAccountTransport implements AccountTransport {
     let total = 0;
     let out = '';
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel();
-        throw new AppError('BUDGET_EXCEEDED', `Upstream response exceeded ${maxBytes} bytes limit`, 502);
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel();
+          throw new AppError('BUDGET_EXCEEDED', `Upstream response exceeded ${maxBytes} bytes limit`, 502);
+        }
+        out += decoder.decode(value, { stream: true });
       }
-      out += decoder.decode(value, { stream: true });
+      out += decoder.decode();
+      return out;
+    } finally {
+      reader.releaseLock();
     }
-    out += decoder.decode();
-    return out;
   }
 
   async testProxy(proxy: ProxyConfig): Promise<{ ok: boolean; latencyMs: number; error?: string }> {

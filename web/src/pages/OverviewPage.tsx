@@ -40,9 +40,12 @@ export function OverviewPage({ locale, onNavigate }: { locale: Locale; onNavigat
 
   const triggerSyncBatch = async () => {
     setRunningJobs(true);
+    setError(null);
     try {
       await apiRequest('/api/v1/jobs/run', { method: 'POST' });
       await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setRunningJobs(false);
     }

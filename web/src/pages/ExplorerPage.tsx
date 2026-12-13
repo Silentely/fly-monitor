@@ -22,6 +22,7 @@ export function ExplorerPage({ locale }: { locale: Locale }) {
   const [accountId, setAccountId] = useState('');
   const [paramsJson, setParamsJson] = useState('{}');
   const [queryJson, setQueryJson] = useState('{}');
+  const [bodyJson, setBodyJson] = useState('');
   const [result, setResult] = useState<{ status: number; latencyMs: number; curl: string; data: unknown } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -40,14 +41,18 @@ export function ExplorerPage({ locale }: { locale: Locale }) {
 
   const execute = async () => {
     if (!accountId || !spec) return;
+    if (!spec.readOnly && !window.confirm(t(locale, 'explorerWriteConfirm', { method: spec.method, path: spec.path }))) {
+      return;
+    }
     setError(null);
     setResult(null);
     try {
       const pathParams = JSON.parse(paramsJson) as Record<string, string>;
       const query = JSON.parse(queryJson) as Record<string, string>;
+      const body = !spec.readOnly && bodyJson.trim() ? (JSON.parse(bodyJson) as unknown) : undefined;
       const res = await apiRequest<typeof result>('/api/v1/explorer/execute', {
         method: 'POST',
-        body: { accountId, endpointId: spec.id, pathParams, query, allowWrite: !spec.readOnly },
+        body: { accountId, endpointId: spec.id, pathParams, query, body, allowWrite: !spec.readOnly },
       });
       setResult(res);
     } catch (err) {
@@ -104,6 +109,18 @@ export function ExplorerPage({ locale }: { locale: Locale }) {
               <label>{t(locale, 'explorerQueryParamsLabel')}</label>
               <input className="input mono" value={queryJson} onChange={(e) => setQueryJson(e.target.value)} />
             </div>
+            {spec && !spec.readOnly && (
+              <div className="field">
+                <label>{t(locale, 'explorerBodyParamsLabel')}</label>
+                <textarea
+                  className="input mono"
+                  rows={3}
+                  value={bodyJson}
+                  onChange={(e) => setBodyJson(e.target.value)}
+                  placeholder='{"key": "value"}'
+                />
+              </div>
+            )}
             <button className="btn btn-primary" onClick={execute} disabled={!accountId}>
               <Send size={14} /> {t(locale, 'explorerExecuteBtn')}
             </button>

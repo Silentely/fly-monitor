@@ -14,8 +14,12 @@ export function ProxiesPage({ locale, runtime }: { locale: Locale; runtime: stri
   const [msg, setMsg] = useState<string | null>(null);
 
   const load = async () => {
-    const res = await apiRequest<{ items: Array<Record<string, unknown>> }>('/api/v1/proxies');
-    setItems(res.items);
+    try {
+      const res = await apiRequest<{ items: Array<Record<string, unknown>> }>('/api/v1/proxies');
+      setItems(res.items);
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : String(err));
+    }
   };
 
   useEffect(() => {
@@ -48,14 +52,25 @@ export function ProxiesPage({ locale, runtime }: { locale: Locale; runtime: stri
   };
 
   const testProxy = async (id: string) => {
-    const res = await apiRequest<{ ok: boolean; latencyMs: number; error?: string }>(`/api/v1/proxies/${id}/test`, { method: 'POST' });
-    setMsg(res.ok ? t(locale, 'proxiesTestOk', { latency: res.latencyMs }) : t(locale, 'proxiesTestFail', { error: res.error ?? '' }));
-    await load();
+    setMsg(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; latencyMs: number; error?: string }>(`/api/v1/proxies/${id}/test`, { method: 'POST' });
+      setMsg(res.ok ? t(locale, 'proxiesTestOk', { latency: res.latencyMs }) : t(locale, 'proxiesTestFail', { error: res.error ?? '' }));
+      await load();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : String(err));
+    }
   };
 
-  const remove = async (id: string) => {
-    await apiRequest(`/api/v1/proxies/${id}`, { method: 'DELETE' });
-    await load();
+  const remove = async (id: string, name: string) => {
+    if (!window.confirm(t(locale, 'proxiesDeleteConfirm', { name }))) return;
+    setMsg(null);
+    try {
+      await apiRequest(`/api/v1/proxies/${id}`, { method: 'DELETE' });
+      await load();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : String(err));
+    }
   };
 
   return (
@@ -148,7 +163,7 @@ export function ProxiesPage({ locale, runtime }: { locale: Locale; runtime: stri
                 <td style={{ textAlign: 'right' }}>
                   <div style={{ display: 'inline-flex', gap: 6 }}>
                     <button className="btn btn-sm" onClick={() => testProxy(String(p.id))}><Wifi size={12} /> {t(locale, 'proxiesTestBtn')}</button>
-                    <button className="btn btn-sm btn-danger" onClick={() => remove(String(p.id))} title={t(locale, 'proxiesDeleteTitle')} aria-label={t(locale, 'proxiesDeleteTitle')}><Trash2 size={12} /></button>
+                    <button className="btn btn-sm btn-danger" onClick={() => remove(String(p.id), String(p.name))} title={t(locale, 'proxiesDeleteTitle')} aria-label={t(locale, 'proxiesDeleteTitle')}><Trash2 size={12} /></button>
                   </div>
                 </td>
               </tr>

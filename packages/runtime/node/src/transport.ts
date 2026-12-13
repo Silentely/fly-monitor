@@ -146,6 +146,7 @@ function connectSocks5Tunnel(
         if (chunk.length < 2 || chunk[0] !== 0x05 || chunk[1] !== 0x00) {
           return fail(`SOCKS5 CONNECT failed with code ${chunk[1] ?? 'unknown'}`);
         }
+        socket.setTimeout(0);
         socket.removeAllListeners('data');
         socket.removeAllListeners('timeout');
         socket.removeAllListeners('error');

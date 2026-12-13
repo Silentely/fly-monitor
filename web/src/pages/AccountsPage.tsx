@@ -36,12 +36,16 @@ export function AccountsPage({ locale }: { locale: Locale }) {
   const [feedback, setFeedback] = useState<{ type: 'info' | 'err'; text: string } | null>(null);
 
   const load = async () => {
-    const [accRes, prxRes] = await Promise.all([
-      apiRequest<{ items: AccountItem[] }>('/api/v1/accounts'),
-      apiRequest<{ items: ProxyItem[] }>('/api/v1/proxies'),
-    ]);
-    setItems(accRes.items);
-    setProxies(prxRes.items);
+    try {
+      const [accRes, prxRes] = await Promise.all([
+        apiRequest<{ items: AccountItem[] }>('/api/v1/accounts'),
+        apiRequest<{ items: ProxyItem[] }>('/api/v1/proxies'),
+      ]);
+      setItems(accRes.items);
+      setProxies(prxRes.items);
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+    }
   };
 
   useEffect(() => {
@@ -97,8 +101,13 @@ export function AccountsPage({ locale }: { locale: Locale }) {
     if (!window.confirm(t(locale, 'accountsDeleteConfirm', { name: acc.name }))) {
       return;
     }
-    await apiRequest(`/api/v1/accounts/${acc.id}`, { method: 'DELETE' });
-    await load();
+    setFeedback(null);
+    try {
+      await apiRequest(`/api/v1/accounts/${acc.id}`, { method: 'DELETE' });
+      await load();
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+    }
   };
 
   return (

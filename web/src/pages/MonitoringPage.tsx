@@ -21,11 +21,15 @@ export function MonitoringPage({ locale }: { locale: Locale }) {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    void apiRequest<{ items: AppOpt[] }>('/api/v1/apps').then((r) => {
-      setApps(r.items);
-      if (r.items[0]) setSelected(r.items[0].app_name);
-    });
-    void apiRequest<typeof traffic>('/api/v1/monitoring/traffic?days=30').then(setTraffic);
+    void apiRequest<{ items: AppOpt[] }>('/api/v1/apps')
+      .then((r) => {
+        setApps(r.items);
+        if (r.items[0]) setSelected(r.items[0].app_name);
+      })
+      .catch((err) => setError(err instanceof Error ? err.message : String(err)));
+    void apiRequest<typeof traffic>('/api/v1/monitoring/traffic?days=30')
+      .then(setTraffic)
+      .catch((err) => setError(err instanceof Error ? err.message : String(err)));
   }, []);
 
   const runQuery = async () => {

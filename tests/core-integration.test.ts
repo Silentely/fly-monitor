@@ -16,8 +16,11 @@ import {
 } from '../packages/runtime/node/src/index.js';
 import {
   CloudflareAccountTransport,
+  CloudflareKVCacheProvider,
   NoopCacheProvider,
   collectCloudflareDiagnostics,
+  createCloudflareCapabilities,
+  type KVNamespaceLike,
 } from '../packages/runtime/cloudflare/src/index.js';
 import { createCoreApp } from '../packages/core/src/index.js';
 
@@ -48,9 +51,18 @@ function createMockTransport(): AccountTransport {
         });
       }
       if (u.pathname === '/v1/apps') {
+        if (req.method === 'POST') {
+          return ok({ id: 'app_created_1', created_at: Date.now() });
+        }
         return ok({ apps: [{ id: 'app_1', name: 'relay-api', machine_count: 1, network: 'default' }] });
       }
+      if (u.pathname === '/v1/apps/new-demo-app' && req.method === 'DELETE') {
+        return ok({ ok: true });
+      }
       if (u.pathname === '/v1/apps/relay-api/machines') {
+        if (req.method === 'POST') {
+          return ok({ id: 'm_002', name: 'relay-sin-clone', state: 'created', region: 'sin' });
+        }
         return ok([
           {
             id: 'm_001',
@@ -69,6 +81,38 @@ function createMockTransport(): AccountTransport {
             checks: [{ status: 'passing' }],
           },
         ]);
+      }
+      if (u.pathname === '/v1/apps/relay-api/machines/m_001') {
+        if (req.method === 'POST') {
+          return ok({ id: 'm_001', state: 'started', region: 'sin' });
+        }
+        return ok({
+          id: 'm_001',
+          state: 'started',
+          region: 'sin',
+          config: { image: 'ghcr.io/org/relay:v1', guest: { cpus: 1, cpu_kind: 'shared', memory_mb: 256 } },
+        });
+      }
+      if (u.pathname === '/v1/apps/relay-api/machines/m_001/lease') {
+        if (req.method === 'POST') {
+          return ok({ status: 'success', data: { nonce: 'lease_nonce_1', expires_at: Date.now() + 30000, owner: 'fly-monitor' } });
+        }
+        return ok({ status: 'success' });
+      }
+      if (/^\/v1\/apps\/relay-api\/machines\/m_001\/(start|stop|restart|suspend|cordon|uncordon)$/.test(u.pathname)) {
+        return ok({ ok: true });
+      }
+      if (u.pathname === '/v1/apps/relay-api/secrets/API_KEY' && (req.method === 'POST' || req.method === 'DELETE')) {
+        return ok({ ok: true });
+      }
+      if (u.pathname === '/api/v1/apps/relay-api/deployments') {
+        if (req.method === 'GET') {
+          return ok({ data: [{ id: 'rdep_1', ref: 'main', status: 'running' }] });
+        }
+        return ok({ id: 'rdep_2', status: 'running' });
+      }
+      if (u.pathname === '/api/v1/apps/relay-api/deployments/rdep_1/retry' || u.pathname === '/api/v1/apps/relay-api/deployments/rdep_1/cancel') {
+        return ok({ ok: true });
       }
       if (u.pathname === '/v1/apps/relay-api/volumes') {
         return ok([]);
@@ -333,5 +377,174 @@ describe('Core Integration & Runtime Guarantees', () => {
         proxy: { id: 'p1', name: 'Socks', protocol: 'socks5', host: 'proxy.example.com', port: 1080, timeoutMs: 5000 },
       }),
     ).rejects.toThrow(/Docker Only/);
+  });
+
+  it('reports cloudflare-kv diagnostics when KV is bound and degrades gracefully on KV failures', async () => {
+    const store = new Map<string, string>();
+    const kv: KVNamespaceLike = {
+      async get(key, type) {
+        const raw = store.get(key);
+        if (raw === undefined) return null;
+        return type === 'json' ? JSON.parse(raw) : raw;
+      },
+      async put(key, value) {
+        store.set(key, value);
+      },
+      async delete(key) {
+        store.delete(key);
+      },
+    };
+    const kvCache = new CloudflareKVCacheProvider(kv);
+    await kvCache.set('overview:summary', { ok: true }, 30);
+    expect(await kvCache.get<{ ok: boolean }>('overview:summary')).toEqual({ ok: true });
+
+    const diag = await collectCloudflareDiagnostics(
+      kvCache,
+      CLOUDFLARE_DEFAULT_BUDGET,
+      { pending: 0, running: 0, failed24h: 0 },
+      { dbWritesToday: 1, degradedMode: false },
+    );
+    expect(diag.cache.provider).toBe('cloudflare-kv');
+    expect(diag.cache.hits).toBe(1);
+
+    const caps = createCloudflareCapabilities({
+      version: '1.0.0',
+      gitCommit: 'test',
+      buildTime: 'now',
+      hasKV: true,
+      hasR2: false,
+    });
+    expect(caps.features.kvCache.status).toBe('supported');
+
+    // Throwing KV must degrade safely instead of crashing requests
+    const brokenKv: KVNamespaceLike = {
+      async get() {
+        throw new Error('KV quota exceeded');
+      },
+      async put() {
+        throw new Error('KV quota exceeded');
+      },
+      async delete() {
+        throw new Error('KV quota exceeded');
+      },
+    };
+    const safeCache = new CloudflareKVCacheProvider(brokenKv);
+    await expect(safeCache.set('k', { v: 1 })).resolves.toBeUndefined();
+    await expect(safeCache.get('k')).resolves.toBeNull();
+    await expect(safeCache.delete('k')).resolves.toBeUndefined();
+  });
+
+  it('supports apps create/delete, machine actions/clone, secrets CRUD, image rolling deploy/rollback, and auto-stop health accuracy', async () => {
+    const { app } = createCoreApp(runtime);
+    const setupRes = await app.request('/api/v1/auth/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'StrongPassword123!' }),
+    });
+    const cookie = setupRes.headers.get('set-cookie')!.split(';')[0]!;
+
+    const acc = (await (
+      await app.request('/api/v1/accounts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify({ name: 'Main', token: 'FlyV1 fm2_token_main' }),
+      })
+    ).json()) as { id: string };
+    await app.request(`/api/v1/accounts/${acc.id}/verify`, { method: 'POST', headers: { Cookie: cookie } });
+    await app.request(`/api/v1/accounts/${acc.id}/sync`, { method: 'POST', headers: { Cookie: cookie } });
+
+    // Create & delete app
+    const createAppRes = await app.request('/api/v1/apps', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ accountId: acc.id, orgSlug: 'personal', appName: 'new-demo-app' }),
+    });
+    expect(createAppRes.status).toBe(201);
+    const delAppRes = await app.request(`/api/v1/apps/new-demo-app?accountId=${acc.id}`, {
+      method: 'DELETE',
+      headers: { Cookie: cookie },
+    });
+    expect(delAppRes.status).toBe(200);
+
+    // Machine cordon + invalid action rejection + clone
+    const cordonRes = await app.request('/api/v1/apps/relay-api/machines/m_001/action', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ accountId: acc.id, action: 'cordon' }),
+    });
+    expect(cordonRes.status).toBe(200);
+
+    const invalidActionRes = await app.request('/api/v1/apps/relay-api/machines/m_001/action', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ accountId: acc.id, action: 'explode' }),
+    });
+    expect(invalidActionRes.status).toBe(400);
+
+    const cloneRes = await app.request('/api/v1/apps/relay-api/machines/m_001/clone', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ accountId: acc.id }),
+    });
+    expect(cloneRes.status).toBe(201);
+
+    // Secrets set & delete
+    const setSecRes = await app.request('/api/v1/apps/relay-api/secrets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ accountId: acc.id, values: { API_KEY: 'secret-val' } }),
+    });
+    expect(setSecRes.status).toBe(200);
+    const delSecRes = await app.request(`/api/v1/apps/relay-api/secrets/API_KEY?accountId=${acc.id}`, {
+      method: 'DELETE',
+      headers: { Cookie: cookie },
+    });
+    expect(delSecRes.status).toBe(200);
+
+    // Deployments: image rolling update + rollback + remote list/retry/cancel
+    const imgDeployRes = await app.request('/api/v1/apps/relay-api/deployments', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ accountId: acc.id, deployType: 'image', image: 'ghcr.io/org/relay:v2' }),
+    });
+    expect(imgDeployRes.status).toBe(201);
+    const imgDeployJson = (await imgDeployRes.json()) as { mode: string; updatedMachines: string[] };
+    expect(imgDeployJson.mode).toBe('machines_rolling_image');
+    expect(imgDeployJson.updatedMachines).toEqual(['m_001']);
+
+    const rollbackRes = await app.request('/api/v1/apps/relay-api/deployments', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ accountId: acc.id, deployType: 'rollback' }),
+    });
+    expect(rollbackRes.status).toBe(201);
+    const rollbackJson = (await rollbackRes.json()) as { image: string };
+    expect(rollbackJson.image).toBe('ghcr.io/org/relay:v1');
+
+    const depListRes = await app.request(`/api/v1/apps/relay-api/deployments?accountId=${acc.id}`, {
+      headers: { Cookie: cookie },
+    });
+    const depListJson = (await depListRes.json()) as { local: unknown[]; remote: unknown[]; remoteAvailable: boolean };
+    expect(depListJson.remoteAvailable).toBe(true);
+    expect(depListJson.remote.length).toBe(1);
+    expect(depListJson.local.length).toBe(2);
+
+    const cancelDepRes = await app.request('/api/v1/apps/relay-api/deployments/rdep_1/cancel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ accountId: acc.id }),
+    });
+    expect(cancelDepRes.status).toBe(200);
+
+    // Auto-stopped machine with critical last check must NOT count as unhealthy in overview
+    await db.execute(
+      `UPDATE machines_snapshot SET state = 'stopped', auto_stop = 'stop', health_status = 'critical' WHERE machine_id = 'm_001'`,
+    );
+    await runtime.cache.delete('overview:summary');
+    const overview = (await (await app.request('/api/v1/overview', { headers: { Cookie: cookie } })).json()) as {
+      machines: { stopped: number; unhealthy: number };
+    };
+    expect(overview.machines.stopped).toBe(1);
+    expect(overview.machines.unhealthy).toBe(0);
   });
 });

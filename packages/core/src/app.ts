@@ -252,7 +252,7 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
            SUM(CASE WHEN state = 'started' THEN 1 ELSE 0 END) AS started,
            SUM(CASE WHEN state = 'stopped' THEN 1 ELSE 0 END) AS stopped,
            SUM(CASE WHEN state = 'suspended' THEN 1 ELSE 0 END) AS suspended,
-           SUM(CASE WHEN health_status = 'critical' OR state = 'failed' THEN 1 ELSE 0 END) AS unhealthy
+           SUM(CASE WHEN state = 'failed' OR (state = 'started' AND health_status = 'critical') THEN 1 ELSE 0 END) AS unhealthy
          FROM machines_snapshot`,
       ),
       runtime.db.queryOne<{ total: number; total_gb: number }>(
@@ -305,6 +305,7 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     const user = requireRole(['admin', 'operator'])(c.get('user'));
     const body = await c.req.json<Parameters<AccountService['createAccount']>[0]>();
     const created = await accounts.createAccount(body);
+    await runtime.cache.delete('overview:summary');
     await auth.writeAudit({ actor: user, action: 'account.create', resourceType: 'account', resourceId: created.id });
     return c.json(created, 201);
   });
@@ -314,6 +315,7 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     const id = c.req.param('id');
     const body = await c.req.json<Parameters<AccountService['updateAccount']>[1]>();
     const updated = await accounts.updateAccount(id, body);
+    await runtime.cache.delete('overview:summary');
     await auth.writeAudit({ actor: user, action: 'account.update', resourceType: 'account', resourceId: id });
     return c.json(updated);
   });
@@ -322,6 +324,7 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     const user = requireRole(['admin'])(c.get('user'));
     const id = c.req.param('id');
     await accounts.deleteAccount(id);
+    await runtime.cache.delete('overview:summary');
     await auth.writeAudit({ actor: user, action: 'account.delete_local', resourceType: 'account', resourceId: id });
     return c.json({ ok: true, note: 'Deleted local management record only; remote Fly.io resources were untouched.' });
   });
@@ -398,6 +401,87 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     });
   });
 
+  app.post('/api/v1/apps', async (c) => {
+    const user = requireRole(['admin', 'operator'])(c.get('user'));
+    const body = await c.req.json<{ accountId: string; appName: string; orgSlug: string; network?: string }>();
+    const appName = body.appName?.trim();
+    const orgSlug = body.orgSlug?.trim();
+    if (!body.accountId?.trim() || !appName || !orgSlug) {
+      throw new AppError('BAD_REQUEST', 'accountId, appName, and orgSlug are required', 400);
+    }
+    if (!/^[a-z0-9][a-z0-9-]{1,62}$/.test(appName)) {
+      throw new AppError('BAD_REQUEST', 'appName must be lowercase alphanumeric with hyphens (2-63 chars)', 400);
+    }
+    const { client } = await accounts.createFlyClient(body.accountId);
+    const res = await client.createApp({
+      app_name: appName,
+      org_slug: orgSlug,
+      network: body.network?.trim() || undefined,
+    });
+
+    // Best-effort local snapshot insert so the newly created app appears immediately
+    const orgRow = await runtime.db.queryOne<{ id: string }>(
+      'SELECT id FROM organizations WHERE fly_org_slug = ? LIMIT 1',
+      [orgSlug],
+    );
+    if (orgRow?.id) {
+      const now = nowIso();
+      await runtime.db.execute(
+        `INSERT INTO apps_snapshot (
+           id, account_id, organization_id, org_slug, app_name, fly_app_id, status, hostname,
+           machine_count, running_machine_count, regions, process_groups, sync_state, last_synced_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, 'deployed', ?, 0, 0, '[]', '[]', 'synced', ?, ?)
+         ON CONFLICT(org_slug, app_name) DO UPDATE SET
+           status = 'deployed', last_synced_at = excluded.last_synced_at, updated_at = excluded.updated_at`,
+        [
+          generateId('app'),
+          body.accountId,
+          orgRow.id,
+          orgSlug,
+          appName,
+          String(res.data.id ?? appName),
+          `${appName}.fly.dev`,
+          now,
+          now,
+        ],
+      );
+    }
+    await runtime.cache.delete('overview:summary');
+    await auth.writeAudit({
+      actor: user,
+      action: 'app.create',
+      resourceType: 'app',
+      resourceId: appName,
+      accountId: body.accountId,
+      details: { orgSlug, network: body.network },
+    });
+    return c.json({ ok: true, appName, data: res.data }, 201);
+  });
+
+  app.delete('/api/v1/apps/:appName', async (c) => {
+    const user = requireRole(['admin'])(c.get('user'));
+    const appName = c.req.param('appName');
+    const accountId = await resolveAppAccountId(appName, c.req.query('accountId'));
+    const force = c.req.query('force') === 'true';
+    const { client } = await accounts.createFlyClient(accountId);
+    await client.deleteApp(appName, force);
+
+    await runtime.db.execute('DELETE FROM machines_snapshot WHERE app_name = ?', [appName]);
+    await runtime.db.execute('DELETE FROM volumes_snapshot WHERE app_name = ?', [appName]);
+    await runtime.db.execute('DELETE FROM apps_snapshot WHERE app_name = ?', [appName]);
+    await runtime.cache.delete('overview:summary');
+
+    await auth.writeAudit({
+      actor: user,
+      action: 'app.delete',
+      resourceType: 'app',
+      resourceId: appName,
+      accountId,
+      details: { force },
+    });
+    return c.json({ ok: true });
+  });
+
   app.get('/api/v1/apps/:appName', async (c) => {
     const appName = c.req.param('appName');
     const appRow = await runtime.db.queryOne<Record<string, unknown>>(
@@ -425,21 +509,74 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     });
   });
 
+  const ALLOWED_MACHINE_ACTIONS = new Set(['start', 'stop', 'restart', 'suspend', 'cordon', 'uncordon']);
+
   app.post('/api/v1/apps/:appName/machines/:machineId/action', async (c) => {
     const user = requireRole(['admin', 'operator'])(c.get('user'));
     const appName = c.req.param('appName');
     const machineId = c.req.param('machineId');
-    const body = await c.req.json<{ accountId: string; action: 'start' | 'stop' | 'restart' | 'suspend' | 'cordon' | 'uncordon' }>();
-    const { client } = await accounts.createFlyClient(body.accountId);
+    const body = await c.req.json<{ accountId?: string; action: 'start' | 'stop' | 'restart' | 'suspend' | 'cordon' | 'uncordon' }>();
+    if (!ALLOWED_MACHINE_ACTIONS.has(body.action)) {
+      throw new AppError('BAD_REQUEST', `Unsupported machine action: ${String(body.action)}`, 400);
+    }
+    const accountId = await resolveAppAccountId(appName, body.accountId);
+    const { client } = await accounts.createFlyClient(accountId);
     const res = await client.machineAction(appName, machineId, body.action);
+
+    // Best-effort snapshot refresh for immediate UI state feedback
+    try {
+      const latest = await client.getMachine(appName, machineId);
+      const nextState = typeof latest.data?.state === 'string' ? latest.data.state : null;
+      if (nextState) {
+        const now = nowIso();
+        await runtime.db.execute(
+          'UPDATE machines_snapshot SET state = ?, last_synced_at = ?, updated_at = ? WHERE app_name = ? AND machine_id = ?',
+          [nextState, now, now, appName, machineId],
+        );
+        await runtime.cache.delete('overview:summary');
+      }
+    } catch {
+      // Action already succeeded on Fly.io; snapshot will catch up on next sync
+    }
+
     await auth.writeAudit({
       actor: user,
       action: `machine.${body.action}`,
       resourceType: 'machine',
       resourceId: `${appName}/${machineId}`,
-      accountId: body.accountId,
+      accountId,
     });
     return c.json({ ok: true, data: res.data, latencyMs: res.latencyMs });
+  });
+
+  app.post('/api/v1/apps/:appName/machines/:machineId/clone', async (c) => {
+    const user = requireRole(['admin', 'operator'])(c.get('user'));
+    const appName = c.req.param('appName');
+    const machineId = c.req.param('machineId');
+    const body = await c.req.json<{ accountId?: string; region?: string; name?: string }>().catch(() => ({} as { accountId?: string; region?: string; name?: string }));
+    const accountId = await resolveAppAccountId(appName, body.accountId);
+    const { client } = await accounts.createFlyClient(accountId);
+    const source = await client.getMachine(appName, machineId);
+    const sourceConfig = (source.data?.config ?? null) as Record<string, unknown> | null;
+    if (!sourceConfig) {
+      throw new AppError('BAD_REQUEST', 'Source machine has no cloneable config', 400);
+    }
+    const targetRegion = body.region?.trim() || (typeof source.data?.region === 'string' ? source.data.region : undefined);
+    const created = await client.createMachine(appName, {
+      name: body.name?.trim() || undefined,
+      region: targetRegion,
+      config: sourceConfig,
+    });
+    await runtime.cache.delete('overview:summary');
+    await auth.writeAudit({
+      actor: user,
+      action: 'machine.clone',
+      resourceType: 'machine',
+      resourceId: `${appName}/${machineId}`,
+      accountId,
+      details: { clonedId: created.data?.id, region: targetRegion },
+    });
+    return c.json({ ok: true, data: created.data }, 201);
   });
 
   app.post('/api/v1/apps/:appName/machines/:machineId/update', async (c) => {
@@ -493,16 +630,40 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
 
   app.post('/api/v1/apps/:appName/secrets', async (c) => {
     const user = requireRole(['admin', 'operator'])(c.get('user'));
-    const body = await c.req.json<{ accountId: string; values: Record<string, string> }>();
-    const { client } = await accounts.createFlyClient(body.accountId);
-    await client.setSecrets(c.req.param('appName'), body.values);
+    const appName = c.req.param('appName');
+    const body = await c.req.json<{ accountId?: string; values: Record<string, string> }>();
+    const keys = Object.keys(body.values ?? {}).filter((k) => k.trim().length > 0);
+    if (keys.length === 0) {
+      throw new AppError('BAD_REQUEST', 'At least one secret key/value pair is required', 400);
+    }
+    const accountId = await resolveAppAccountId(appName, body.accountId);
+    const { client } = await accounts.createFlyClient(accountId);
+    await client.setSecrets(appName, body.values);
     await auth.writeAudit({
       actor: user,
       action: 'secrets.set',
       resourceType: 'app',
-      resourceId: c.req.param('appName'),
-      accountId: body.accountId,
-      details: { keys: Object.keys(body.values) }, // NEVER log secret values!
+      resourceId: appName,
+      accountId,
+      details: { keys }, // NEVER log secret values!
+    });
+    return c.json({ ok: true, keys });
+  });
+
+  app.delete('/api/v1/apps/:appName/secrets/:secretName', async (c) => {
+    const user = requireRole(['admin', 'operator'])(c.get('user'));
+    const appName = c.req.param('appName');
+    const secretName = c.req.param('secretName');
+    const accountId = await resolveAppAccountId(appName, c.req.query('accountId'));
+    const { client } = await accounts.createFlyClient(accountId);
+    await client.deleteSecret(appName, secretName);
+    await auth.writeAudit({
+      actor: user,
+      action: 'secrets.delete',
+      resourceType: 'app',
+      resourceId: appName,
+      accountId,
+      details: { key: secretName },
     });
     return c.json({ ok: true });
   });
@@ -548,11 +709,39 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     return c.json({ items: rows });
   });
 
+  app.get('/api/v1/apps/:appName/deployments', async (c) => {
+    const appName = c.req.param('appName');
+    const accountId = await resolveAppAccountId(appName, c.req.query('accountId'));
+    const localItems = await runtime.db.query<Record<string, unknown>>(
+      'SELECT * FROM deployments WHERE app_name = ? ORDER BY started_at DESC LIMIT 30',
+      [appName],
+    );
+
+    let remoteItems: Array<Record<string, unknown>> = [];
+    let remoteAvailable = false;
+    let remoteNote: string | null = null;
+    try {
+      const { client } = await accounts.createFlyClient(accountId);
+      const res = await client.listDeployments(appName, 20);
+      remoteItems = Array.isArray(res.data?.data) ? res.data.data : [];
+      remoteAvailable = true;
+    } catch (err) {
+      remoteNote = err instanceof Error ? err.message : String(err);
+    }
+
+    return c.json({
+      local: localItems,
+      remote: remoteItems,
+      remoteAvailable,
+      remoteNote,
+    });
+  });
+
   app.post('/api/v1/apps/:appName/deployments', async (c) => {
     const user = requireRole(['admin', 'operator'])(c.get('user'));
     const appName = c.req.param('appName');
     const body = await c.req.json<{
-      accountId: string;
+      accountId?: string;
       deployType: 'source' | 'image' | 'redeploy' | 'rollback';
       ref?: string;
       image?: string;
@@ -560,6 +749,8 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
       replace?: boolean;
       idempotencyKey?: string;
     }>();
+
+    const accountId = await resolveAppAccountId(appName, body.accountId);
 
     // Single-app deployment mutex check
     const active = await runtime.db.queryOne<{ id: string }>(
@@ -575,13 +766,102 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
       [appName],
     );
 
-    const { client } = await accounts.createFlyClient(body.accountId);
+    const { client } = await accounts.createFlyClient(accountId);
     const depId = generateId('dep');
     const now = nowIso();
 
+    if (body.deployType === 'image' || body.deployType === 'rollback') {
+      let targetImage = body.image?.trim() || '';
+      if (!targetImage && body.deployType === 'rollback') {
+        const lastWithPrev = await runtime.db.queryOne<{ previous_image_ref: string | null }>(
+          `SELECT previous_image_ref FROM deployments WHERE app_name = ? AND previous_image_ref IS NOT NULL AND previous_image_ref != '' ORDER BY started_at DESC LIMIT 1`,
+          [appName],
+        );
+        targetImage = lastWithPrev?.previous_image_ref?.trim() ?? '';
+      }
+      if (!targetImage) {
+        throw new AppError(
+          'BAD_REQUEST',
+          body.deployType === 'rollback'
+            ? 'No previous image recorded for rollback; specify an explicit image reference.'
+            : 'Target container image is required for image deployment.',
+          400,
+        );
+      }
+
+      const machines = (await client.listMachines(appName)).data ?? [];
+      if (machines.length === 0) {
+        throw new AppError('BAD_REQUEST', `App "${appName}" has no existing machines to roll out image "${targetImage}".`, 400);
+      }
+
+      const updatedMachines: string[] = [];
+      for (const m of machines) {
+        const mId = String(m.id ?? '');
+        const cfg = (m.config ?? {}) as Record<string, unknown>;
+        if (!mId) continue;
+        let nonce: string | undefined;
+        try {
+          const lease = await client.acquireLease(appName, mId, 30);
+          nonce = lease.data.data?.nonce;
+          await client.updateMachine(
+            appName,
+            mId,
+            {
+              region: typeof m.region === 'string' ? m.region : undefined,
+              config: { ...cfg, image: targetImage },
+            },
+            nonce,
+          );
+          updatedMachines.push(mId);
+        } finally {
+          if (nonce) {
+            await client.releaseLease(appName, mId, nonce).catch(() => {});
+          }
+        }
+      }
+
+      await runtime.db.execute(
+        `INSERT INTO deployments (
+           id, account_id, app_name, remote_deployment_id, deploy_type, status, source_ref,
+           image_ref, previous_image_ref, previous_image_digest, triggered_by, idempotency_key, started_at, finished_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, 'succeeded', NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          depId,
+          accountId,
+          appName,
+          `machines:${updatedMachines.join(',')}`,
+          body.deployType,
+          targetImage,
+          prevApp?.current_image ?? null,
+          prevApp?.current_digest ?? null,
+          user.username,
+          body.idempotencyKey ?? null,
+          now,
+          nowIso(),
+          nowIso(),
+        ],
+      );
+      await runtime.db.execute(
+        'UPDATE apps_snapshot SET current_image = ?, updated_at = ? WHERE app_name = ?',
+        [targetImage, nowIso(), appName],
+      );
+      await runtime.cache.delete('overview:summary');
+
+      await auth.writeAudit({
+        actor: user,
+        action: `deployment.${body.deployType}`,
+        resourceType: 'app',
+        resourceId: appName,
+        accountId,
+        details: { depId, image: targetImage, updatedMachines },
+      });
+
+      return c.json({ id: depId, mode: 'machines_rolling_image', image: targetImage, updatedMachines }, 201);
+    }
+
+    // GitHub / Fly Launch source deployment via api.fly.io Deployments API
     const remote = await client.createDeployment(appName, {
-      ref: body.ref,
-      image: body.image,
+      ref: body.ref?.trim() || undefined,
       config: body.config,
       replace: body.replace,
     });
@@ -593,12 +873,12 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
        ) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         depId,
-        body.accountId,
+        accountId,
         appName,
         String(remote.data.id ?? ''),
         body.deployType,
-        body.ref ?? null,
-        body.image ?? null,
+        body.ref?.trim() || null,
+        null,
         prevApp?.current_image ?? null,
         prevApp?.current_digest ?? null,
         user.username,
@@ -613,11 +893,51 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
       action: `deployment.${body.deployType}`,
       resourceType: 'app',
       resourceId: appName,
-      accountId: body.accountId,
-      details: { depId, image: body.image, ref: body.ref },
+      accountId,
+      details: { depId, ref: body.ref },
     });
 
-    return c.json({ id: depId, remote: remote.data }, 201);
+    return c.json({ id: depId, mode: 'fly_deployments_api', remote: remote.data }, 201);
+  });
+
+  app.post('/api/v1/apps/:appName/deployments/:deploymentId/retry', async (c) => {
+    const user = requireRole(['admin', 'operator'])(c.get('user'));
+    const appName = c.req.param('appName');
+    const deploymentId = c.req.param('deploymentId');
+    const body = await c.req.json<{ accountId?: string }>().catch(() => ({} as { accountId?: string }));
+    const accountId = await resolveAppAccountId(appName, body.accountId);
+    const { client } = await accounts.createFlyClient(accountId);
+    const res = await client.retryDeployment(appName, deploymentId);
+    await auth.writeAudit({
+      actor: user,
+      action: 'deployment.retry',
+      resourceType: 'app',
+      resourceId: `${appName}/${deploymentId}`,
+      accountId,
+    });
+    return c.json({ ok: true, data: res.data });
+  });
+
+  app.post('/api/v1/apps/:appName/deployments/:deploymentId/cancel', async (c) => {
+    const user = requireRole(['admin', 'operator'])(c.get('user'));
+    const appName = c.req.param('appName');
+    const deploymentId = c.req.param('deploymentId');
+    const body = await c.req.json<{ accountId?: string }>().catch(() => ({} as { accountId?: string }));
+    const accountId = await resolveAppAccountId(appName, body.accountId);
+    const { client } = await accounts.createFlyClient(accountId);
+    const res = await client.cancelDeployment(appName, deploymentId);
+    await runtime.db.execute(
+      `UPDATE deployments SET status = 'canceled', finished_at = ?, updated_at = ? WHERE app_name = ? AND remote_deployment_id = ?`,
+      [nowIso(), nowIso(), appName, deploymentId],
+    );
+    await auth.writeAudit({
+      actor: user,
+      action: 'deployment.cancel',
+      resourceType: 'app',
+      resourceId: `${appName}/${deploymentId}`,
+      accountId,
+    });
+    return c.json({ ok: true, data: res.data });
   });
 
   // ==================== BILLING & BUDGETS ====================
@@ -787,6 +1107,14 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     const created = await notifications.createChannel(body);
     await auth.writeAudit({ actor: user, action: 'notification.create_channel', resourceType: 'notification', resourceId: created.id });
     return c.json(created, 201);
+  });
+
+  app.delete('/api/v1/notifications/channels/:id', async (c) => {
+    const user = requireRole(['admin', 'operator'])(c.get('user'));
+    const id = c.req.param('id');
+    await runtime.db.execute('DELETE FROM notification_channels WHERE id = ?', [id]);
+    await auth.writeAudit({ actor: user, action: 'notification.delete_channel', resourceType: 'notification', resourceId: id });
+    return c.json({ ok: true });
   });
 
   app.post('/api/v1/notifications/test', async (c) => {

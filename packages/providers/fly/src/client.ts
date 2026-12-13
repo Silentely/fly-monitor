@@ -520,13 +520,27 @@ export class FlyApiClient {
     });
   }
 
-  async setSecrets(appName: string, secrets: Record<string, string>) {
+  async setSecret(appName: string, secretName: string, value: string) {
     return this.request<Record<string, unknown>>({
       baseUrl: FLY_BASE_URLS.machines,
-      path: `/v1/apps/${encodeURIComponent(appName)}/secrets`,
+      path: `/v1/apps/${encodeURIComponent(appName)}/secrets/${encodeURIComponent(secretName)}`,
       method: 'POST',
-      body: { values: secrets },
+      body: { value },
     });
+  }
+
+  async setSecrets(appName: string, secrets: Record<string, string>) {
+    const entries = Object.entries(secrets);
+    let lastResult: FlyRequestResult<Record<string, unknown>> = {
+      data: {},
+      status: 200,
+      latencyMs: 0,
+      requestId: null,
+    };
+    for (const [key, value] of entries) {
+      lastResult = await this.setSecret(appName, key, value);
+    }
+    return lastResult;
   }
 
   async deleteSecret(appName: string, secretName: string) {
