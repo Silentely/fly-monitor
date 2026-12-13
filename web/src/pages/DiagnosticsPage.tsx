@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Download, Key, RefreshCw } from 'lucide-react';
 import { apiRequest, formatBytes, formatRelativeTime } from '../lib/api';
+import { t, translateCapabilityFeature, translateKnownBackendText, translateStatus, type Locale } from '../lib/i18n';
 
 interface Diagnostics {
   runtime: string;
@@ -20,7 +21,7 @@ interface Diagnostics {
   budget: { dbWritesToday: number; dailyDbWriteBudget: number; degradedMode: boolean };
 }
 
-export function DiagnosticsPage({ capabilities }: { capabilities: Record<string, unknown> | null }) {
+export function DiagnosticsPage({ locale, capabilities }: { locale: Locale; capabilities: Record<string, unknown> | null }) {
   const [diag, setDiag] = useState<Diagnostics | null>(null);
   const [audits, setAudits] = useState<Array<Record<string, unknown>>>([]);
   const [tokens, setTokens] = useState<Array<Record<string, unknown>>>([]);
@@ -70,64 +71,85 @@ export function DiagnosticsPage({ capabilities }: { capabilities: Record<string,
     <div>
       <div className="page-header">
         <div>
-          <h1 className="page-title">Runtime Diagnostics & Settings</h1>
-          <p className="page-subtitle">Self-monitoring telemetry, runtime capability matrix, encrypted backup, API tokens, and audit trail.</p>
+          <h1 className="page-title">{t(locale, 'diagTitle')}</h1>
+          <p className="page-subtitle">{t(locale, 'diagSubtitle')}</p>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
-          <button className="btn" onClick={load}><RefreshCw size={14} /> Refresh</button>
-          <button className="btn btn-primary" onClick={exportBackup}><Download size={14} /> Export Encrypted Backup</button>
+          <button className="btn" onClick={load}><RefreshCw size={14} /> {t(locale, 'refresh')}</button>
+          <button className="btn btn-primary" onClick={exportBackup}><Download size={14} /> {t(locale, 'diagExportBackupBtn')}</button>
         </div>
       </div>
 
       <div className="kpi-grid">
         <div className="card">
-          <div className="kpi-label">Process RSS / Cgroup</div>
-          <div className="kpi-value mono">{formatBytes(diag?.memory.rssBytes)}</div>
+          <div className="kpi-label">{t(locale, 'diagProcessRss')}</div>
+          <div className="kpi-value mono">{formatBytes(diag?.memory.rssBytes, locale)}</div>
           <div className="kpi-meta">
-            {diag?.memory.note ?? `Heap: ${formatBytes(diag?.memory.heapUsedBytes)} · Limit: ${formatBytes(diag?.memory.cgroupLimitBytes)}`}
+            {diag?.memory.note
+              ? translateKnownBackendText(locale, diag.memory.note)
+              : t(locale, 'diagHeapLimit', {
+                  heap: formatBytes(diag?.memory.heapUsedBytes, locale),
+                  limit: formatBytes(diag?.memory.cgroupLimitBytes, locale),
+                })}
           </div>
         </div>
         <div className="card">
-          <div className="kpi-label">Database ({diag?.database.provider ?? '—'})</div>
+          <div className="kpi-label">{t(locale, 'diagDatabase', { provider: diag?.database.provider ?? '—' })}</div>
           <div className="kpi-value mono">v{diag?.database.schemaVersion ?? '—'}</div>
           <div className="kpi-meta">
-            Size: {formatBytes(diag?.database.sizeBytes)} · WAL: {formatBytes(diag?.database.walBytes)}
+            {t(locale, 'diagDbMeta', {
+              size: formatBytes(diag?.database.sizeBytes, locale),
+              wal: formatBytes(diag?.database.walBytes, locale),
+            })}
           </div>
         </div>
         <div className="card">
-          <div className="kpi-label">Cache ({diag?.cache.provider ?? '—'})</div>
+          <div className="kpi-label">{t(locale, 'diagCache', { provider: diag?.cache.provider ?? '—' })}</div>
           <div className="kpi-value mono">{diag ? `${diag.cache.hits} / ${diag.cache.hits + diag.cache.misses}` : '—'}</div>
           <div className="kpi-meta">
-            Entries: {diag?.cache.entries ?? 'N/A'} · Bytes: {formatBytes(diag?.cache.bytes)}
+            {t(locale, 'diagCacheMeta', {
+              entries: diag?.cache.entries ?? t(locale, 'notAvailable'),
+              bytes: formatBytes(diag?.cache.bytes, locale),
+            })}
           </div>
         </div>
         <div className="card">
-          <div className="kpi-label">Daily DB Write Budget</div>
+          <div className="kpi-label">{t(locale, 'diagDbWriteBudget')}</div>
           <div className="kpi-value mono">
             {diag ? `${diag.budget.dbWritesToday} / ${diag.budget.dailyDbWriteBudget}` : '—'}
           </div>
           <div className="kpi-meta">
-            Event Loop Lag: {diag?.eventLoopLagMs !== null && diag?.eventLoopLagMs !== undefined ? `${diag.eventLoopLagMs} ms` : 'N/A'}
+            {t(locale, 'diagEventLoopLag', {
+              lag:
+                diag?.eventLoopLagMs !== null && diag?.eventLoopLagMs !== undefined
+                  ? `${diag.eventLoopLagMs} ms`
+                  : t(locale, 'notAvailable'),
+            })}
           </div>
         </div>
       </div>
 
       <div className="grid-2">
         <div className="card">
-          <h2 className="card-title" style={{ marginBottom: 10 }}>Runtime Capability Matrix</h2>
+          <h2 className="card-title" style={{ marginBottom: 10 }}>{t(locale, 'diagCapabilityTitle')}</h2>
           <div className="table-wrap">
             <table>
-              <thead><tr><th>Feature</th><th>Status</th><th>Notes</th></tr></thead>
+              <thead><tr><th>{t(locale, 'diagColFeature')}</th><th>{t(locale, 'status')}</th><th>{t(locale, 'notes')}</th></tr></thead>
               <tbody>
                 {Object.entries(features).map(([k, v]) => (
                   <tr key={k}>
-                    <td className="mono">{k}</td>
+                    <td>
+                      <div style={{ fontWeight: 500 }}>{translateCapabilityFeature(locale, k)}</div>
+                      <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>{k}</div>
+                    </td>
                     <td>
                       <span className={`badge ${v.status === 'supported' ? 'badge-ok' : v.status === 'docker_only' ? 'badge-warn' : 'badge-neutral'}`}>
-                        {v.status}
+                        {translateStatus(locale, v.status)}
                       </span>
                     </td>
-                    <td style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{v.reason ?? '—'}</td>
+                    <td style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                      {v.reason ? translateKnownBackendText(locale, v.reason) : '—'}
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -137,33 +159,43 @@ export function DiagnosticsPage({ capabilities }: { capabilities: Record<string,
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           <div className="card">
-            <h2 className="card-title" style={{ marginBottom: 10 }}>Scoped Management API Tokens</h2>
+            <h2 className="card-title" style={{ marginBottom: 10 }}>{t(locale, 'diagTokensTitle')}</h2>
             <form onSubmit={createToken} style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
-              <input className="input" value={tokenName} onChange={(e) => setTokenName(e.target.value)} placeholder="CI / Grafana Read Token" required />
-              <button className="btn btn-primary" type="submit"><Key size={13} /> Issue</button>
+              <input className="input" value={tokenName} onChange={(e) => setTokenName(e.target.value)} placeholder={t(locale, 'diagTokenPlaceholder')} required />
+              <button className="btn btn-primary" type="submit" style={{ whiteSpace: 'nowrap', flexShrink: 0 }}><Key size={13} /> {t(locale, 'diagIssueTokenBtn')}</button>
             </form>
             {newToken && (
               <div className="alert-banner alert-warn mono" style={{ wordBreak: 'break-all' }}>
-                Copy now (shown once): {newToken}
+                {t(locale, 'diagCopyTokenOnce', { token: newToken })}
               </div>
             )}
             <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-              Active tokens: {tokens.length} · OpenAPI spec available at <a href="/api/v1/openapi.json" target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>/api/v1/openapi.json</a>
+              {t(locale, 'diagActiveTokensPrefix', { count: tokens.length })}
+              <a href="/api/v1/openapi.json" target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>/api/v1/openapi.json</a>
             </div>
           </div>
 
           <div className="card">
-            <h2 className="card-title" style={{ marginBottom: 10 }}>Recent Audit Log</h2>
+            <h2 className="card-title" style={{ marginBottom: 10 }}>{t(locale, 'diagAuditTitle')}</h2>
             <div className="table-wrap">
               <table>
-                <thead><tr><th>Action</th><th>Actor</th><th>Resource</th><th>Time</th></tr></thead>
+                <thead>
+                  <tr>
+                    <th>{t(locale, 'diagColAction')}</th>
+                    <th>{t(locale, 'diagColActor')}</th>
+                    <th>{t(locale, 'diagColResource')}</th>
+                    <th>{t(locale, 'diagColTime')}</th>
+                  </tr>
+                </thead>
                 <tbody>
-                  {audits.slice(0, 12).map((a) => (
+                  {audits.length === 0 ? (
+                    <tr><td colSpan={4} className="empty-state">{t(locale, 'diagAuditEmpty')}</td></tr>
+                  ) : audits.slice(0, 12).map((a) => (
                     <tr key={String(a.id)}>
                       <td className="mono">{String(a.action)}</td>
-                      <td>{String(a.actor_username ?? 'system')}</td>
+                      <td>{String(a.actor_username ?? t(locale, 'systemActor'))}</td>
                       <td className="mono">{String(a.resource_id ?? a.resource_type)}</td>
-                      <td>{formatRelativeTime(String(a.created_at))}</td>
+                      <td>{formatRelativeTime(String(a.created_at), locale)}</td>
                     </tr>
                   ))}
                 </tbody>

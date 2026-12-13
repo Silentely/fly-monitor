@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Send } from 'lucide-react';
 import { apiRequest } from '../lib/api';
+import { t, translateStatus, type Locale } from '../lib/i18n';
 
 interface CatalogItem {
   id: string;
@@ -14,7 +15,7 @@ interface CatalogItem {
   verification: string;
 }
 
-export function ExplorerPage() {
+export function ExplorerPage({ locale }: { locale: Locale }) {
   const [catalog, setCatalog] = useState<CatalogItem[]>([]);
   const [accounts, setAccounts] = useState<Array<{ id: string; name: string }>>([]);
   const [selectedId, setSelectedId] = useState('tokens-current');
@@ -58,26 +59,26 @@ export function ExplorerPage() {
     <div>
       <div className="page-header">
         <div>
-          <h1 className="page-title">API Explorer</h1>
-          <p className="page-subtitle">Allowlisted official Fly.io endpoints only (read-only by default, zero open-proxy risk).</p>
+          <h1 className="page-title">{t(locale, 'explorerTitle')}</h1>
+          <p className="page-subtitle">{t(locale, 'explorerSubtitle')}</p>
         </div>
       </div>
 
       <div className="grid-2">
         <div className="card">
-          <h2 className="card-title" style={{ marginBottom: 12 }}>Request Builder</h2>
+          <h2 className="card-title" style={{ marginBottom: 12 }}>{t(locale, 'explorerBuilderTitle')}</h2>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div className="field">
-              <label>Account</label>
+              <label>{t(locale, 'explorerAccountLabel')}</label>
               <select className="select" value={accountId} onChange={(e) => setAccountId(e.target.value)}>
-                {accounts.length === 0 && <option value="">Add an account first</option>}
+                {accounts.length === 0 && <option value="">{t(locale, 'explorerAddAccountFirst')}</option>}
                 {accounts.map((a) => (
                   <option key={a.id} value={a.id}>{a.name}</option>
                 ))}
               </select>
             </div>
             <div className="field">
-              <label>Verified Endpoint ({catalog.length} cataloged)</label>
+              <label>{t(locale, 'explorerEndpointLabel', { count: catalog.length })}</label>
               <select className="select mono" value={selectedId} onChange={(e) => setSelectedId(e.target.value)}>
                 {catalog.map((c) => (
                   <option key={c.id} value={c.id}>
@@ -88,30 +89,30 @@ export function ExplorerPage() {
             </div>
             {spec && (
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                <span className="badge badge-info">{spec.stability}</span>
-                <span className="badge badge-ok">{spec.verification}</span>
+                <span className="badge badge-info">{translateStatus(locale, spec.stability)}</span>
+                <span className="badge badge-ok">{translateStatus(locale, spec.verification)}</span>
                 <span className={`badge ${spec.readOnly ? 'badge-neutral' : 'badge-warn'}`}>
-                  {spec.readOnly ? 'Read-Only' : 'Write (Admin Confirmed)'}
+                  {spec.readOnly ? t(locale, 'explorerReadOnly') : t(locale, 'explorerWriteConfirmed')}
                 </span>
               </div>
             )}
             <div className="field">
-              <label>Path Params (JSON, e.g. {`{"app_name":"my-app"}`})</label>
+              <label>{t(locale, 'explorerPathParamsLabel')}</label>
               <input className="input mono" value={paramsJson} onChange={(e) => setParamsJson(e.target.value)} />
             </div>
             <div className="field">
-              <label>Query Params (JSON, e.g. {`{"org_slug":"personal"}`})</label>
+              <label>{t(locale, 'explorerQueryParamsLabel')}</label>
               <input className="input mono" value={queryJson} onChange={(e) => setQueryJson(e.target.value)} />
             </div>
             <button className="btn btn-primary" onClick={execute} disabled={!accountId}>
-              <Send size={14} /> Execute Verified Request
+              <Send size={14} /> {t(locale, 'explorerExecuteBtn')}
             </button>
           </div>
         </div>
 
         <div className="card">
           <div className="card-header">
-            <h2 className="card-title">Response & Redacted cURL</h2>
+            <h2 className="card-title">{t(locale, 'explorerResponseTitle')}</h2>
             {result && (
               <span className="badge badge-ok mono">
                 HTTP {result.status} · {result.latencyMs}ms
@@ -125,7 +126,7 @@ export function ExplorerPage() {
               <pre className="code-block mono">{JSON.stringify(result.data, null, 2)}</pre>
             </div>
           ) : (
-            <div className="empty-state">Select an endpoint and execute to inspect live Fly.io API responses.</div>
+            <div className="empty-state">{t(locale, 'explorerEmpty')}</div>
           )}
         </div>
       </div>

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ShieldCheck } from 'lucide-react';
+import { Languages, ShieldCheck } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { t, type Locale } from '../lib/i18n';
 
@@ -7,11 +7,13 @@ export function AuthPage({
   initialized,
   runtime,
   locale,
+  onToggleLocale,
   onSuccess,
 }: {
   initialized: boolean;
   runtime: string;
   locale: Locale;
+  onToggleLocale: () => void;
   onSuccess: () => void;
 }) {
   const [username, setUsername] = useState('admin');
@@ -43,25 +45,28 @@ export function AuthPage({
       <div className="auth-card">
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 18 }}>
           <div className="brand-mark">FM</div>
-          <div>
+          <div style={{ flex: 1 }}>
             <div style={{ fontWeight: 600, fontSize: 16 }}>Fly Monitor</div>
             <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-              {runtime === 'cloudflare' ? 'Cloudflare Native' : 'Docker Standalone'}
+              {runtime === 'cloudflare' ? t(locale, 'runtimeCf') : t(locale, 'runtimeDocker')}
             </div>
           </div>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={onToggleLocale}
+            title={t(locale, 'toggleLanguage')}
+            aria-label={t(locale, 'toggleLanguage')}
+          >
+            <Languages size={14} /> {locale === 'zh' ? 'EN' : '中文'}
+          </button>
         </div>
 
         <h1 style={{ fontSize: 18, margin: '0 0 6px' }}>
           {initialized ? t(locale, 'loginTitle') : t(locale, 'setupTitle')}
         </h1>
         <p style={{ fontSize: 13, color: 'var(--text-secondary)', margin: '0 0 18px' }}>
-          {initialized
-            ? locale === 'zh'
-              ? '使用管理员账号登录多账号基础设施控制台。'
-              : 'Sign in with your administrator credentials.'
-            : locale === 'zh'
-              ? '首次启动：请创建本地管理员账号（密码至少 8 位，PBKDF2-SHA256 哈希存储）。'
-              : 'First launch: create your local administrator account (min 8 chars).'}
+          {initialized ? t(locale, 'loginDesc') : t(locale, 'setupDesc')}
         </p>
 
         {error && <div className="alert-banner alert-err">{error}</div>}
@@ -73,8 +78,8 @@ export function AuthPage({
           </div>
           {!initialized && (
             <div className="field">
-              <label>Email (Optional)</label>
-              <input className="input" type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="ops@example.com" />
+              <label>{t(locale, 'emailOptional')}</label>
+              <input className="input" type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder={t(locale, 'emailPlaceholder')} />
             </div>
           )}
           <div className="field">

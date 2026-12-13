@@ -1,3 +1,5 @@
+import { t, type Locale } from './i18n';
+
 export async function apiRequest<T = unknown>(
   path: string,
   options?: { method?: string; body?: unknown; signal?: AbortSignal },
@@ -30,8 +32,8 @@ export function formatUsd(cents: number | null | undefined): string {
   return `$${(cents / 100).toFixed(2)}`;
 }
 
-export function formatBytes(bytes: number | null | undefined): string {
-  if (bytes === null || bytes === undefined) return 'Unavailable';
+export function formatBytes(bytes: number | null | undefined, locale: Locale = 'en'): string {
+  if (bytes === null || bytes === undefined) return t(locale, 'unavailable');
   if (bytes === 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
   const idx = Math.min(units.length - 1, Math.floor(Math.log(Math.abs(bytes)) / Math.log(1024)));
@@ -39,11 +41,11 @@ export function formatBytes(bytes: number | null | undefined): string {
   return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
 }
 
-export function formatRelativeTime(iso: string | null | undefined): string {
+export function formatRelativeTime(iso: string | null | undefined, locale: Locale = 'en'): string {
   if (!iso) return '—';
   const diffSec = Math.floor((Date.now() - new Date(iso).getTime()) / 1000);
-  if (diffSec < 60) return `${Math.max(0, diffSec)}s ago`;
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
-  return `${Math.floor(diffSec / 86400)}d ago`;
+  if (diffSec < 60) return t(locale, 'relSecondsAgo', { n: Math.max(0, diffSec) });
+  if (diffSec < 3600) return t(locale, 'relMinutesAgo', { n: Math.floor(diffSec / 60) });
+  if (diffSec < 86400) return t(locale, 'relHoursAgo', { n: Math.floor(diffSec / 3600) });
+  return t(locale, 'relDaysAgo', { n: Math.floor(diffSec / 86400) });
 }

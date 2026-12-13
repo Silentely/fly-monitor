@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Activity, RefreshCw } from 'lucide-react';
 import { apiRequest, formatBytes } from '../lib/api';
+import { t, translateKnownBackendText, type Locale } from '../lib/i18n';
 import { MiniChart } from '../components/MiniChart';
 
 interface AppOpt {
@@ -9,7 +10,7 @@ interface AppOpt {
   org_slug: string;
 }
 
-export function MonitoringPage() {
+export function MonitoringPage({ locale }: { locale: Locale }) {
   const [apps, setApps] = useState<AppOpt[]>([]);
   const [selected, setSelected] = useState('');
   const [metric, setMetric] = useState<'cpu' | 'memory' | 'net_rx' | 'net_tx' | 'http_requests'>('cpu');
@@ -46,53 +47,54 @@ export function MonitoringPage() {
     <div>
       <div className="page-header">
         <div>
-          <h1 className="page-title">Monitoring & Network Traffic</h1>
-          <p className="page-subtitle">On-demand Prometheus MetricsQL queries with adaptive step sizing and traffic telemetry.</p>
+          <h1 className="page-title">{t(locale, 'monitoringTitle')}</h1>
+          <p className="page-subtitle">{t(locale, 'monitoringSubtitle')}</p>
         </div>
       </div>
 
       <div className="card" style={{ marginBottom: 18 }}>
         <div className="form-grid" style={{ alignItems: 'end' }}>
           <div className="field">
-            <label>Application</label>
+            <label>{t(locale, 'monitoringAppLabel')}</label>
             <select className="select" value={selected} onChange={(e) => setSelected(e.target.value)}>
-              {apps.length === 0 && <option value="">No synced apps</option>}
+              {apps.length === 0 && <option value="">{t(locale, 'monitoringNoSyncedApps')}</option>}
               {apps.map((a) => (
                 <option key={a.app_name} value={a.app_name}>{a.app_name} ({a.org_slug})</option>
               ))}
             </select>
           </div>
           <div className="field">
-            <label>Metric</label>
+            <label>{t(locale, 'monitoringMetricLabel')}</label>
             <select className="select" value={metric} onChange={(e) => setMetric(e.target.value as typeof metric)}>
-              <option value="cpu">CPU Utilization (%)</option>
-              <option value="memory">Memory Used (MB)</option>
-              <option value="net_rx">Network RX (B/s)</option>
-              <option value="net_tx">Network TX (B/s)</option>
-              <option value="http_requests">HTTP Requests (req/s)</option>
+              <option value="cpu">{t(locale, 'monitoringMetricCpu')}</option>
+              <option value="memory">{t(locale, 'monitoringMetricMemory')}</option>
+              <option value="net_rx">{t(locale, 'monitoringMetricNetRx')}</option>
+              <option value="net_tx">{t(locale, 'monitoringMetricNetTx')}</option>
+              <option value="http_requests">{t(locale, 'monitoringMetricHttp')}</option>
             </select>
           </div>
           <div className="field">
-            <label>Window</label>
+            <label>{t(locale, 'monitoringWindowLabel')}</label>
             <select className="select" value={windowRange} onChange={(e) => setWindowRange(e.target.value as typeof windowRange)}>
-              <option value="1h">1 Hour (60s step)</option>
-              <option value="24h">24 Hours (15m step)</option>
-              <option value="7d">7 Days (1h step)</option>
-              <option value="30d">30 Days (4h step)</option>
+              <option value="1h">{t(locale, 'monitoringWindow1h')}</option>
+              <option value="24h">{t(locale, 'monitoringWindow24h')}</option>
+              <option value="7d">{t(locale, 'monitoringWindow7d')}</option>
+              <option value="30d">{t(locale, 'monitoringWindow30d')}</option>
             </select>
           </div>
           <div>
             <button className="btn btn-primary" onClick={runQuery} disabled={!selected}>
-              <RefreshCw size={14} /> Query Prometheus
+              <RefreshCw size={14} /> {t(locale, 'monitoringQueryBtn')}
             </button>
           </div>
         </div>
 
         {error && <div className="alert-banner alert-err" style={{ marginTop: 12 }}>{error}</div>}
-        {note && <div className="alert-banner alert-warn" style={{ marginTop: 12 }}>{note}</div>}
+        {note && <div className="alert-banner alert-warn" style={{ marginTop: 12 }}>{translateKnownBackendText(locale, note)}</div>}
 
         <div style={{ marginTop: 16 }}>
           <MiniChart
+            locale={locale}
             points={series[0]?.points ?? []}
             unit={metric === 'cpu' ? '%' : metric === 'memory' ? 'MB' : metric === 'http_requests' ? 'req/s' : 'B/s'}
           />
@@ -101,26 +103,38 @@ export function MonitoringPage() {
 
       <div className="card">
         <div className="card-header">
-          <h2 className="card-title"><Activity size={14} style={{ marginRight: 6 }} /> 30-Day Aggregated Traffic Telemetry</h2>
+          <h2 className="card-title"><Activity size={14} style={{ marginRight: 6 }} /> {t(locale, 'monitoringTrafficTitle')}</h2>
           <span className="mono" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-            RX: {formatBytes(traffic?.totalRxBytes ?? 0)} · TX: {formatBytes(traffic?.totalTxBytes ?? 0)}
+            {t(locale, 'monitoringTrafficSummary', {
+              rx: formatBytes(traffic?.totalRxBytes ?? 0, locale),
+              tx: formatBytes(traffic?.totalTxBytes ?? 0, locale),
+            })}
           </span>
         </div>
-        {traffic?.disclaimer && <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 0 }}>{traffic.disclaimer}</p>}
+        {traffic?.disclaimer && (
+          <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 0 }}>
+            {translateKnownBackendText(locale, traffic.disclaimer)}
+          </p>
+        )}
         <div className="table-wrap">
           <table>
             <thead>
-              <tr><th>Application</th><th>Org</th><th>Inbound (RX)</th><th>Outbound (TX)</th></tr>
+              <tr>
+                <th>{t(locale, 'appsColApp')}</th>
+                <th>{t(locale, 'appsColOrg')}</th>
+                <th>{t(locale, 'monitoringColInbound')}</th>
+                <th>{t(locale, 'monitoringColOutbound')}</th>
+              </tr>
             </thead>
             <tbody>
               {!traffic || traffic.apps.length === 0 ? (
-                <tr><td colSpan={4} className="empty-state">No aggregated traffic buckets recorded yet.</td></tr>
+                <tr><td colSpan={4} className="empty-state">{t(locale, 'monitoringTrafficEmpty')}</td></tr>
               ) : traffic.apps.map((a) => (
                 <tr key={`${a.org_slug}:${a.app_name}`}>
                   <td className="mono">{a.app_name}</td>
                   <td className="mono">{a.org_slug}</td>
-                  <td className="mono">{formatBytes(a.rx_bytes)}</td>
-                  <td className="mono">{formatBytes(a.tx_bytes)}</td>
+                  <td className="mono">{formatBytes(a.rx_bytes, locale)}</td>
+                  <td className="mono">{formatBytes(a.tx_bytes, locale)}</td>
                 </tr>
               ))}
             </tbody>

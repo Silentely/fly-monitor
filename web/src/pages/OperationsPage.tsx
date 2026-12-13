@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { Play, Plus, Bell } from 'lucide-react';
 import { apiRequest, formatRelativeTime } from '../lib/api';
+import { t, translateChannelType, translateRuleType, translateStatus, type Locale } from '../lib/i18n';
 
-export function OperationsPage() {
+export function OperationsPage({ locale }: { locale: Locale }) {
   const [jobs, setJobs] = useState<Array<Record<string, unknown>>>([]);
   const [rules, setRules] = useState<Array<Record<string, unknown>>>([]);
   const [channels, setChannels] = useState<Array<Record<string, unknown>>>([]);
@@ -32,7 +33,7 @@ export function OperationsPage() {
 
   const runBatch = async () => {
     const res = await apiRequest<Record<string, unknown>>('/api/v1/jobs/run', { method: 'POST' });
-    setMsg(`Job batch executed: ${JSON.stringify(res)}`);
+    setMsg(t(locale, 'opsJobBatchResult', { detail: JSON.stringify(res) }));
     await load();
   };
 
@@ -59,39 +60,46 @@ export function OperationsPage() {
 
   const testNotify = async () => {
     const res = await apiRequest<Record<string, unknown>>('/api/v1/notifications/test', { method: 'POST' });
-    setMsg(`Test notification dispatched: ${JSON.stringify(res)}`);
+    setMsg(t(locale, 'opsTestNotifyResult', { detail: JSON.stringify(res) }));
   };
 
   return (
     <div>
       <div className="page-header">
         <div>
-          <h1 className="page-title">Jobs, Automation & Notifications</h1>
-          <p className="page-subtitle">Lease-backed persistent job queue, cron automation rules, and alert channels.</p>
+          <h1 className="page-title">{t(locale, 'opsTitle')}</h1>
+          <p className="page-subtitle">{t(locale, 'opsSubtitle')}</p>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
-          <button className="btn" onClick={testNotify}><Bell size={14} /> Test Notify</button>
-          <button className="btn btn-primary" onClick={runBatch}><Play size={14} /> Process Job Batch</button>
+          <button className="btn" onClick={testNotify}><Bell size={14} /> {t(locale, 'opsTestNotifyBtn')}</button>
+          <button className="btn btn-primary" onClick={runBatch}><Play size={14} /> {t(locale, 'opsRunBatchBtn')}</button>
         </div>
       </div>
 
       {msg && <div className="alert-banner alert-info">{msg}</div>}
 
       <div className="tabs">
-        <button className={`tab-btn ${tab === 'jobs' ? 'active' : ''}`} onClick={() => setTab('jobs')}>Persistent Jobs ({jobs.length})</button>
-        <button className={`tab-btn ${tab === 'rules' ? 'active' : ''}`} onClick={() => setTab('rules')}>Automation Rules ({rules.length})</button>
-        <button className={`tab-btn ${tab === 'notifications' ? 'active' : ''}`} onClick={() => setTab('notifications')}>Notification Channels ({channels.length})</button>
+        <button className={`tab-btn ${tab === 'jobs' ? 'active' : ''}`} onClick={() => setTab('jobs')}>{t(locale, 'opsTabJobs', { count: jobs.length })}</button>
+        <button className={`tab-btn ${tab === 'rules' ? 'active' : ''}`} onClick={() => setTab('rules')}>{t(locale, 'opsTabRules', { count: rules.length })}</button>
+        <button className={`tab-btn ${tab === 'notifications' ? 'active' : ''}`} onClick={() => setTab('notifications')}>{t(locale, 'opsTabChannels', { count: channels.length })}</button>
       </div>
 
       {tab === 'jobs' && (
         <div className="table-wrap">
           <table>
             <thead>
-              <tr><th>Job ID</th><th>Type</th><th>Scope</th><th>Status</th><th>Attempts</th><th>Updated</th></tr>
+              <tr>
+                <th>{t(locale, 'opsColJobId')}</th>
+                <th>{t(locale, 'type')}</th>
+                <th>{t(locale, 'opsColScope')}</th>
+                <th>{t(locale, 'status')}</th>
+                <th>{t(locale, 'opsColAttempts')}</th>
+                <th>{t(locale, 'opsColUpdated')}</th>
+              </tr>
             </thead>
             <tbody>
               {jobs.length === 0 ? (
-                <tr><td colSpan={6} className="empty-state">No jobs in queue.</td></tr>
+                <tr><td colSpan={6} className="empty-state">{t(locale, 'opsJobsEmpty')}</td></tr>
               ) : jobs.map((j) => (
                 <tr key={String(j.id)}>
                   <td className="mono">{String(j.id)}</td>
@@ -99,11 +107,11 @@ export function OperationsPage() {
                   <td className="mono">{String(j.scope_key ?? '—')}</td>
                   <td>
                     <span className={`badge ${j.status === 'succeeded' ? 'badge-ok' : j.status === 'failed' || j.status === 'expired' ? 'badge-err' : 'badge-info'}`}>
-                      {String(j.status)}
+                      {translateStatus(locale, String(j.status))}
                     </span>
                   </td>
                   <td className="num">{String(j.attempts)} / {String(j.max_attempts)}</td>
-                  <td>{formatRelativeTime(String(j.updated_at))}</td>
+                  <td>{formatRelativeTime(String(j.updated_at), locale)}</td>
                 </tr>
               ))}
             </tbody>
@@ -116,41 +124,41 @@ export function OperationsPage() {
           <form className="card" style={{ marginBottom: 16 }} onSubmit={addRule}>
             <div className="form-grid" style={{ alignItems: 'end' }}>
               <div className="field">
-                <label>Rule Name</label>
-                <input className="input" value={ruleName} onChange={(e) => setRuleName(e.target.value)} placeholder="Auto-recover unhealthy machines" required />
+                <label>{t(locale, 'opsRuleName')}</label>
+                <input className="input" value={ruleName} onChange={(e) => setRuleName(e.target.value)} placeholder={t(locale, 'opsRuleNamePlaceholder')} required />
               </div>
               <div className="field">
-                <label>Type</label>
+                <label>{t(locale, 'opsRuleType')}</label>
                 <select className="select" value={ruleType} onChange={(e) => setRuleType(e.target.value)}>
-                  <option value="auto_recover">Auto Recover (Respects Auto-Stop)</option>
-                  <option value="schedule_start">Scheduled Start</option>
-                  <option value="schedule_stop">Scheduled Stop</option>
-                  <option value="auto_image_update">Image Digest Check</option>
-                  <option value="budget_alert">Budget Threshold Alert</option>
-                  <option value="token_expiry">Token Expiry Reminder</option>
+                  <option value="auto_recover">{t(locale, 'rule_auto_recover')}</option>
+                  <option value="schedule_start">{t(locale, 'rule_schedule_start')}</option>
+                  <option value="schedule_stop">{t(locale, 'rule_schedule_stop')}</option>
+                  <option value="auto_image_update">{t(locale, 'rule_auto_image_update')}</option>
+                  <option value="budget_alert">{t(locale, 'rule_budget_alert')}</option>
+                  <option value="token_expiry">{t(locale, 'rule_token_expiry')}</option>
                 </select>
               </div>
               <div className="field">
-                <label>Cron Expression</label>
+                <label>{t(locale, 'opsCronExpr')}</label>
                 <input className="input mono" value={cronExpr} onChange={(e) => setCronExpr(e.target.value)} />
               </div>
               <div>
-                <button className="btn btn-primary" type="submit"><Plus size={14} /> Add Rule</button>
+                <button className="btn btn-primary" type="submit"><Plus size={14} /> {t(locale, 'opsAddRuleBtn')}</button>
               </div>
             </div>
           </form>
           <div className="table-wrap">
             <table>
-              <thead><tr><th>Name</th><th>Type</th><th>Cron</th><th>Mode</th></tr></thead>
+              <thead><tr><th>{t(locale, 'name')}</th><th>{t(locale, 'type')}</th><th>{t(locale, 'opsColCron')}</th><th>{t(locale, 'opsColMode')}</th></tr></thead>
               <tbody>
                 {rules.length === 0 ? (
-                  <tr><td colSpan={4} className="empty-state">No automation rules configured.</td></tr>
+                  <tr><td colSpan={4} className="empty-state">{t(locale, 'opsRulesEmpty')}</td></tr>
                 ) : rules.map((r) => (
                   <tr key={String(r.id)}>
                     <td style={{ fontWeight: 500 }}>{String(r.name)}</td>
-                    <td className="mono">{String(r.rule_type)}</td>
+                    <td>{translateRuleType(locale, String(r.rule_type))}</td>
                     <td className="mono">{String(r.cron_expr)}</td>
-                    <td><span className="badge badge-neutral">{r.dry_run ? 'Dry Run' : 'Active'}</span></td>
+                    <td><span className="badge badge-neutral">{r.dry_run ? t(locale, 'opsModeDryRun') : t(locale, 'opsModeActive')}</span></td>
                   </tr>
                 ))}
               </tbody>
@@ -164,42 +172,42 @@ export function OperationsPage() {
           <form className="card" style={{ marginBottom: 16 }} onSubmit={addChannel}>
             <div className="form-grid" style={{ alignItems: 'end' }}>
               <div className="field">
-                <label>Channel Name</label>
-                <input className="input" value={chName} onChange={(e) => setChName(e.target.value)} placeholder="Ops Discord / In-App" required />
+                <label>{t(locale, 'opsChannelName')}</label>
+                <input className="input" value={chName} onChange={(e) => setChName(e.target.value)} placeholder={t(locale, 'opsChannelNamePlaceholder')} required />
               </div>
               <div className="field">
-                <label>Channel Type</label>
+                <label>{t(locale, 'opsChannelType')}</label>
                 <select className="select" value={chType} onChange={(e) => setChType(e.target.value as typeof chType)}>
-                  <option value="in_app">In-App Inbox</option>
-                  <option value="webhook">Generic Webhook (SSRF Protected)</option>
-                  <option value="discord">Discord Webhook</option>
-                  <option value="telegram">Telegram Bot</option>
-                  <option value="wecom">WeCom (企业微信)</option>
+                  <option value="in_app">{t(locale, 'channel_in_app')}</option>
+                  <option value="webhook">{t(locale, 'channel_webhook')}</option>
+                  <option value="discord">{t(locale, 'channel_discord')}</option>
+                  <option value="telegram">{t(locale, 'channel_telegram')}</option>
+                  <option value="wecom">{t(locale, 'channel_wecom')}</option>
                 </select>
               </div>
               {chType !== 'in_app' && (
                 <div className="field">
-                  <label>Webhook URL</label>
-                  <input className="input mono" value={chUrl} onChange={(e) => setChUrl(e.target.value)} placeholder="https://..." required />
+                  <label>{t(locale, 'opsWebhookUrl')}</label>
+                  <input className="input mono" value={chUrl} onChange={(e) => setChUrl(e.target.value)} placeholder={t(locale, 'opsWebhookUrlPlaceholder')} required />
                 </div>
               )}
               <div>
-                <button className="btn btn-primary" type="submit"><Plus size={14} /> Add Channel</button>
+                <button className="btn btn-primary" type="submit"><Plus size={14} /> {t(locale, 'opsAddChannelBtn')}</button>
               </div>
             </div>
           </form>
           <div className="table-wrap">
             <table>
-              <thead><tr><th>Name</th><th>Type</th><th>Cooldown</th><th>Last Sent</th></tr></thead>
+              <thead><tr><th>{t(locale, 'name')}</th><th>{t(locale, 'type')}</th><th>{t(locale, 'opsColCooldown')}</th><th>{t(locale, 'opsColLastSent')}</th></tr></thead>
               <tbody>
                 {channels.length === 0 ? (
-                  <tr><td colSpan={4} className="empty-state">No notification channels yet (in-app fallback is active).</td></tr>
+                  <tr><td colSpan={4} className="empty-state">{t(locale, 'opsChannelsEmpty')}</td></tr>
                 ) : channels.map((c) => (
                   <tr key={String(c.id)}>
                     <td style={{ fontWeight: 500 }}>{String(c.name)}</td>
-                    <td className="mono">{String(c.channel_type)}</td>
+                    <td>{translateChannelType(locale, String(c.channel_type))}</td>
                     <td className="num">{String(c.cooldown_sec)}s</td>
-                    <td>{formatRelativeTime(c.last_sent_at as string | null)}</td>
+                    <td>{formatRelativeTime(c.last_sent_at as string | null, locale)}</td>
                   </tr>
                 ))}
               </tbody>

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, RefreshCw, CheckCircle, Trash2, Shield } from 'lucide-react';
 import { apiRequest, formatRelativeTime } from '../lib/api';
+import { t, translateStatus, translateTokenType, type Locale } from '../lib/i18n';
 
 interface AccountItem {
   id: string;
@@ -22,7 +23,7 @@ interface ProxyItem {
   protocol: string;
 }
 
-export function AccountsPage() {
+export function AccountsPage({ locale }: { locale: Locale }) {
   const [items, setItems] = useState<AccountItem[]>([]);
   const [proxies, setProxies] = useState<ProxyItem[]>([]);
   const [showAdd, setShowAdd] = useState(false);
@@ -67,7 +68,7 @@ export function AccountsPage() {
       setGroupName('');
       setProxyId('');
       setShowAdd(false);
-      setFeedback({ type: 'info', text: 'Account saved with AES-256-GCM encryption. Click Verify or Sync to connect.' });
+      setFeedback({ type: 'info', text: t(locale, 'accountsSavedMsg') });
       await load();
     } catch (err) {
       setFeedback({ type: 'err', text: err instanceof Error ? err.message : String(err) });
@@ -79,7 +80,11 @@ export function AccountsPage() {
     setFeedback(null);
     try {
       const res = await apiRequest<Record<string, unknown>>(`/api/v1/accounts/${id}/${action}`, { method: 'POST' });
-      setFeedback({ type: 'info', text: `${action.toUpperCase()} completed: ${JSON.stringify(res).slice(0, 180)}` });
+      const detail = JSON.stringify(res).slice(0, 180);
+      setFeedback({
+        type: 'info',
+        text: t(locale, action === 'verify' ? 'accountsVerifyDone' : 'accountsSyncDone', { detail }),
+      });
       await load();
     } catch (err) {
       setFeedback({ type: 'err', text: err instanceof Error ? err.message : String(err) });
@@ -89,7 +94,7 @@ export function AccountsPage() {
   };
 
   const handleDelete = async (acc: AccountItem) => {
-    if (!window.confirm(`Remove "${acc.name}" from Fly Monitor? (Only deletes local config; remote Fly.io resources remain untouched)`)) {
+    if (!window.confirm(t(locale, 'accountsDeleteConfirm', { name: acc.name }))) {
       return;
     }
     await apiRequest(`/api/v1/accounts/${acc.id}`, { method: 'DELETE' });
@@ -100,13 +105,13 @@ export function AccountsPage() {
     <div>
       <div className="page-header">
         <div>
-          <h1 className="page-title">Accounts & Organizations</h1>
+          <h1 className="page-title">{t(locale, 'accountsTitle')}</h1>
           <p className="page-subtitle">
-            Encrypted Fly.io tokens, automatic organization deduplication, and per-account transport isolation.
+            {t(locale, 'accountsSubtitle')}
           </p>
         </div>
         <button className="btn btn-primary" onClick={() => setShowAdd((v) => !v)}>
-          <Plus size={14} /> Add Account
+          <Plus size={14} /> {t(locale, 'accountsAddBtn')}
         </button>
       </div>
 
@@ -118,28 +123,28 @@ export function AccountsPage() {
 
       {showAdd && (
         <form className="card" style={{ marginBottom: 18 }} onSubmit={handleAdd}>
-          <h2 className="card-title" style={{ marginBottom: 12 }}>Add Fly.io Account</h2>
+          <h2 className="card-title" style={{ marginBottom: 12 }}>{t(locale, 'accountsAddCardTitle')}</h2>
           <div className="form-grid">
             <div className="field">
-              <label>Account Label *</label>
-              <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Prod Personal" required />
+              <label>{t(locale, 'accountsLabelField')}</label>
+              <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder={t(locale, 'accountsLabelPlaceholder')} required />
             </div>
             <div className="field">
-              <label>Fly.io API Token *</label>
-              <input className="input mono" type="password" value={token} onChange={(e) => setToken(e.target.value)} placeholder="FlyV1 / fo1_... / fm2_..." required />
+              <label>{t(locale, 'accountsTokenField')}</label>
+              <input className="input mono" type="password" value={token} onChange={(e) => setToken(e.target.value)} placeholder={t(locale, 'accountsTokenPlaceholder')} required />
             </div>
             <div className="field">
-              <label>Organization Slug (Optional)</label>
-              <input className="input" value={orgSlug} onChange={(e) => setOrgSlug(e.target.value)} placeholder="personal (auto-discovered if omitted)" />
+              <label>{t(locale, 'accountsOrgField')}</label>
+              <input className="input" value={orgSlug} onChange={(e) => setOrgSlug(e.target.value)} placeholder={t(locale, 'accountsOrgPlaceholder')} />
             </div>
             <div className="field">
-              <label>Group</label>
-              <input className="input" value={groupName} onChange={(e) => setGroupName(e.target.value)} placeholder="production / staging" />
+              <label>{t(locale, 'accountsGroupField')}</label>
+              <input className="input" value={groupName} onChange={(e) => setGroupName(e.target.value)} placeholder={t(locale, 'accountsGroupPlaceholder')} />
             </div>
             <div className="field">
-              <label>Network Transport / Proxy</label>
+              <label>{t(locale, 'accountsProxyField')}</label>
               <select className="select" value={proxyId} onChange={(e) => setProxyId(e.target.value)}>
-                <option value="">Direct (Default)</option>
+                <option value="">{t(locale, 'accountsProxyDirect')}</option>
                 {proxies.map((p) => (
                   <option key={p.id} value={p.id}>
                     {p.name} ({p.protocol.toUpperCase()})
@@ -149,8 +154,8 @@ export function AccountsPage() {
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8, marginTop: 14 }}>
-            <button className="btn btn-primary" type="submit">Save Encrypted Token</button>
-            <button className="btn" type="button" onClick={() => setShowAdd(false)}>Cancel</button>
+            <button className="btn btn-primary" type="submit">{t(locale, 'accountsSaveBtn')}</button>
+            <button className="btn" type="button" onClick={() => setShowAdd(false)}>{t(locale, 'cancel')}</button>
           </div>
         </form>
       )}
@@ -159,19 +164,19 @@ export function AccountsPage() {
         <table>
           <thead>
             <tr>
-              <th>Account</th>
-              <th>Organizations</th>
-              <th>Token Scope</th>
-              <th>Status</th>
-              <th>Last Synced</th>
-              <th style={{ textAlign: 'right' }}>Actions</th>
+              <th>{t(locale, 'accountsColAccount')}</th>
+              <th>{t(locale, 'accountsColOrgs')}</th>
+              <th>{t(locale, 'accountsColTokenScope')}</th>
+              <th>{t(locale, 'accountsColStatus')}</th>
+              <th>{t(locale, 'accountsColLastSynced')}</th>
+              <th style={{ textAlign: 'right' }}>{t(locale, 'actions')}</th>
             </tr>
           </thead>
           <tbody>
             {items.length === 0 ? (
               <tr>
                 <td colSpan={6} className="empty-state">
-                  No accounts added yet. Tokens are encrypted with AES-256-GCM before storage.
+                  {t(locale, 'accountsEmpty')}
                 </td>
               </tr>
             ) : (
@@ -198,12 +203,12 @@ export function AccountsPage() {
                   </td>
                   <td>
                     <span className="badge badge-neutral">
-                      <Shield size={11} /> {acc.tokenType}
+                      <Shield size={11} /> {translateTokenType(locale, acc.tokenType)}
                     </span>
                   </td>
                   <td>
                     <span className={`badge ${acc.status === 'active' ? 'badge-ok' : acc.status === 'disabled' ? 'badge-neutral' : acc.status === 'pending' ? 'badge-info' : 'badge-err'}`}>
-                      {acc.status}
+                      {translateStatus(locale, acc.status)}
                     </span>
                     {acc.lastError && (
                       <div style={{ fontSize: 11, color: 'var(--status-err)', marginTop: 3, maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={acc.lastError}>
@@ -211,16 +216,16 @@ export function AccountsPage() {
                       </div>
                     )}
                   </td>
-                  <td style={{ color: 'var(--text-secondary)' }}>{formatRelativeTime(acc.lastSyncedAt)}</td>
+                  <td style={{ color: 'var(--text-secondary)' }}>{formatRelativeTime(acc.lastSyncedAt, locale)}</td>
                   <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                     <div style={{ display: 'inline-flex', gap: 6 }}>
                       <button className="btn btn-sm" disabled={busyId === acc.id} onClick={() => runAction(acc.id, 'verify')}>
-                        <CheckCircle size={12} /> Verify
+                        <CheckCircle size={12} /> {t(locale, 'accountsVerifyBtn')}
                       </button>
                       <button className="btn btn-sm" disabled={busyId === acc.id} onClick={() => runAction(acc.id, 'sync')}>
-                        <RefreshCw size={12} /> Sync
+                        <RefreshCw size={12} /> {t(locale, 'accountsSyncBtn')}
                       </button>
-                      <button className="btn btn-sm btn-danger" onClick={() => handleDelete(acc)} title="Delete local config">
+                      <button className="btn btn-sm btn-danger" onClick={() => handleDelete(acc)} title={t(locale, 'accountsDeleteTitle')} aria-label={t(locale, 'accountsDeleteTitle')}>
                         <Trash2 size={12} />
                       </button>
                     </div>

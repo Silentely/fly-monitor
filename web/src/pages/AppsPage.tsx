@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Play, Square, RotateCw, Pause, Terminal, Rocket, Search, ExternalLink } from 'lucide-react';
 import { apiRequest, formatRelativeTime } from '../lib/api';
+import { t, translateAutoStop, translateStatus, type Locale } from '../lib/i18n';
 
 interface AppRow {
   id: string;
@@ -28,7 +29,7 @@ interface MachineRow {
   image_ref: string | null;
 }
 
-export function AppsPage() {
+export function AppsPage({ locale }: { locale: Locale }) {
   const [apps, setApps] = useState<AppRow[]>([]);
   const [search, setSearch] = useState('');
   const [selectedApp, setSelectedApp] = useState<string | null>(null);
@@ -64,14 +65,21 @@ export function AppsPage() {
 
   const machineAction = async (machineId: string, action: 'start' | 'stop' | 'restart' | 'suspend') => {
     if (!detail) return;
-    if ((action === 'stop' || action === 'restart') && !window.confirm(`Confirm ${action} machine ${machineId}?`)) return;
+    const actionLabelMap = {
+      start: t(locale, 'appsActionStart'),
+      stop: t(locale, 'appsActionStop'),
+      restart: t(locale, 'appsActionRestart'),
+      suspend: t(locale, 'appsActionSuspend'),
+    };
+    const actionLabel = actionLabelMap[action];
+    if ((action === 'stop' || action === 'restart') && !window.confirm(t(locale, 'appsConfirmMachineAction', { action: actionLabel, id: machineId }))) return;
     setMsg(null);
     try {
       await apiRequest(`/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/machines/${machineId}/action`, {
         method: 'POST',
         body: { accountId: detail.app.account_id, action },
       });
-      setMsg(`Action "${action}" sent to machine ${machineId}.`);
+      setMsg(t(locale, 'appsMachineActionSent', { action: actionLabel, id: machineId }));
     } catch (err) {
       setMsg(err instanceof Error ? err.message : String(err));
     }
@@ -96,7 +104,7 @@ export function AppsPage() {
   const triggerDeploy = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!detail) return;
-    if (!window.confirm(`Trigger deployment for ${detail.app.app_name}?`)) return;
+    if (!window.confirm(t(locale, 'appsDeployConfirm', { app: detail.app.app_name }))) return;
     try {
       await apiRequest(`/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/deployments`, {
         method: 'POST',
@@ -107,7 +115,7 @@ export function AppsPage() {
           ref: deployRef || undefined,
         },
       });
-      setMsg('Deployment submitted to Fly.io Deployments API.');
+      setMsg(t(locale, 'appsDeploySubmitted'));
       await openApp(detail.app.app_name);
     } catch (err) {
       setMsg(err instanceof Error ? err.message : String(err));
@@ -118,15 +126,15 @@ export function AppsPage() {
     <div>
       <div className="page-header">
         <div>
-          <h1 className="page-title">Applications & Machines</h1>
-          <p className="page-subtitle">Lifecycle management, lease-safe updates, volumes, secrets, logs, and deployments.</p>
+          <h1 className="page-title">{t(locale, 'appsTitle')}</h1>
+          <p className="page-subtitle">{t(locale, 'appsSubtitle')}</p>
         </div>
         <div style={{ position: 'relative', width: 260 }}>
           <Search size={14} style={{ position: 'absolute', left: 10, top: 10, color: 'var(--text-muted)' }} />
           <input
             className="input"
             style={{ paddingLeft: 32 }}
-            placeholder="Filter apps or org..."
+            placeholder={t(locale, 'appsFilterPlaceholder')}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
@@ -137,19 +145,19 @@ export function AppsPage() {
         <table>
           <thead>
             <tr>
-              <th>Application</th>
-              <th>Org</th>
-              <th>Machines</th>
-              <th>Regions</th>
-              <th>Status</th>
-              <th>Synced</th>
+              <th>{t(locale, 'appsColApp')}</th>
+              <th>{t(locale, 'appsColOrg')}</th>
+              <th>{t(locale, 'appsColMachines')}</th>
+              <th>{t(locale, 'appsColRegions')}</th>
+              <th>{t(locale, 'appsColStatus')}</th>
+              <th>{t(locale, 'appsColSynced')}</th>
             </tr>
           </thead>
           <tbody>
             {apps.length === 0 ? (
               <tr>
                 <td colSpan={6} className="empty-state">
-                  No applications synced yet. Verify and sync an account from the Accounts tab.
+                  {t(locale, 'appsEmpty')}
                 </td>
               </tr>
             ) : (
@@ -176,10 +184,10 @@ export function AppsPage() {
                   </td>
                   <td>
                     <span className={`badge ${a.status === 'running' ? 'badge-ok' : a.status === 'stopped' || a.status === 'suspended' ? 'badge-warn' : 'badge-neutral'}`}>
-                      {a.status}
+                      {translateStatus(locale, a.status)}
                     </span>
                   </td>
-                  <td style={{ color: 'var(--text-secondary)' }}>{formatRelativeTime(a.last_synced_at)}</td>
+                  <td style={{ color: 'var(--text-secondary)' }}>{formatRelativeTime(a.last_synced_at, locale)}</td>
                 </tr>
               ))
             )}
@@ -193,12 +201,12 @@ export function AppsPage() {
             <div>
               <h2 className="card-title" style={{ fontSize: 16 }}>{detail.app.app_name}</h2>
               <div className="mono" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                {detail.app.org_slug} · {detail.app.current_image || 'No image recorded'}
+                {detail.app.org_slug} · {detail.app.current_image || t(locale, 'appsNoImage')}
               </div>
             </div>
             {detail.app.officialConsoleUrl && (
               <a className="btn btn-sm" href={detail.app.officialConsoleUrl} target="_blank" rel="noreferrer">
-                Fly Dashboard <ExternalLink size={12} />
+                {t(locale, 'appsFlyDashboard')} <ExternalLink size={12} />
               </a>
             )}
           </div>
@@ -207,19 +215,19 @@ export function AppsPage() {
 
           <div className="tabs">
             <button className={`tab-btn ${subTab === 'machines' ? 'active' : ''}`} onClick={() => setSubTab('machines')}>
-              Machines ({detail.machines.length})
+              {t(locale, 'appsTabMachines', { count: detail.machines.length })}
             </button>
             <button className={`tab-btn ${subTab === 'volumes' ? 'active' : ''}`} onClick={() => setSubTab('volumes')}>
-              Volumes ({detail.volumes.length})
+              {t(locale, 'appsTabVolumes', { count: detail.volumes.length })}
             </button>
             <button className={`tab-btn ${subTab === 'secrets' ? 'active' : ''}`} onClick={() => { setSubTab('secrets'); void loadSecrets(); }}>
-              Secrets
+              {t(locale, 'appsTabSecrets')}
             </button>
             <button className={`tab-btn ${subTab === 'logs' ? 'active' : ''}`} onClick={() => { setSubTab('logs'); void loadLogs(); }}>
-              <Terminal size={12} style={{ marginRight: 4 }} /> Logs
+              <Terminal size={12} style={{ marginRight: 4 }} /> {t(locale, 'appsTabLogs')}
             </button>
             <button className={`tab-btn ${subTab === 'deploy' ? 'active' : ''}`} onClick={() => setSubTab('deploy')}>
-              <Rocket size={12} style={{ marginRight: 4 }} /> Deployments ({detail.deployments.length})
+              <Rocket size={12} style={{ marginRight: 4 }} /> {t(locale, 'appsTabDeployments', { count: detail.deployments.length })}
             </button>
           </div>
 
@@ -228,11 +236,11 @@ export function AppsPage() {
               <table>
                 <thead>
                   <tr>
-                    <th>Machine ID</th>
-                    <th>Region</th>
-                    <th>State / AutoStop</th>
-                    <th>Resources</th>
-                    <th style={{ textAlign: 'right' }}>Controls</th>
+                    <th>{t(locale, 'appsColMachineId')}</th>
+                    <th>{t(locale, 'appsColRegion')}</th>
+                    <th>{t(locale, 'appsColStateAutoStop')}</th>
+                    <th>{t(locale, 'appsColResources')}</th>
+                    <th style={{ textAlign: 'right' }}>{t(locale, 'appsColControls')}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -245,17 +253,19 @@ export function AppsPage() {
                       <td className="mono">{m.region}</td>
                       <td>
                         <span className={`badge ${m.state === 'started' ? 'badge-ok' : m.state === 'suspended' ? 'badge-info' : m.state === 'failed' ? 'badge-err' : 'badge-warn'}`}>
-                          {m.state}
+                          {translateStatus(locale, m.state)}
                         </span>{' '}
-                        <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>auto-stop: {m.auto_stop}</span>
+                        <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                          {t(locale, 'appsAutoStopPrefix', { value: translateAutoStop(locale, m.auto_stop) })}
+                        </span>
                       </td>
                       <td className="mono">{m.cpus ?? '?'} vCPU · {m.memory_mb ?? '?'} MB</td>
                       <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                         <div style={{ display: 'inline-flex', gap: 4 }}>
-                          <button className="btn btn-sm" onClick={() => machineAction(m.machine_id, 'start')} title="Start"><Play size={12} /></button>
-                          <button className="btn btn-sm" onClick={() => machineAction(m.machine_id, 'restart')} title="Restart"><RotateCw size={12} /></button>
-                          <button className="btn btn-sm" onClick={() => machineAction(m.machine_id, 'suspend')} title="Suspend"><Pause size={12} /></button>
-                          <button className="btn btn-sm btn-danger" onClick={() => machineAction(m.machine_id, 'stop')} title="Stop"><Square size={12} /></button>
+                          <button className="btn btn-sm" onClick={() => machineAction(m.machine_id, 'start')} title={t(locale, 'appsActionStart')} aria-label={t(locale, 'appsActionStart')}><Play size={12} /></button>
+                          <button className="btn btn-sm" onClick={() => machineAction(m.machine_id, 'restart')} title={t(locale, 'appsActionRestart')} aria-label={t(locale, 'appsActionRestart')}><RotateCw size={12} /></button>
+                          <button className="btn btn-sm" onClick={() => machineAction(m.machine_id, 'suspend')} title={t(locale, 'appsActionSuspend')} aria-label={t(locale, 'appsActionSuspend')}><Pause size={12} /></button>
+                          <button className="btn btn-sm btn-danger" onClick={() => machineAction(m.machine_id, 'stop')} title={t(locale, 'appsActionStop')} aria-label={t(locale, 'appsActionStop')}><Square size={12} /></button>
                         </div>
                       </td>
                     </tr>
@@ -269,17 +279,17 @@ export function AppsPage() {
             <div className="table-wrap">
               <table>
                 <thead>
-                  <tr><th>Volume</th><th>Region</th><th>Size</th><th>State</th></tr>
+                  <tr><th>{t(locale, 'appsColVolume')}</th><th>{t(locale, 'appsColRegion')}</th><th>{t(locale, 'appsColSize')}</th><th>{t(locale, 'appsColState')}</th></tr>
                 </thead>
                 <tbody>
                   {detail.volumes.length === 0 ? (
-                    <tr><td colSpan={4} className="empty-state">No volumes attached to this app.</td></tr>
+                    <tr><td colSpan={4} className="empty-state">{t(locale, 'appsVolumesEmpty')}</td></tr>
                   ) : detail.volumes.map((v) => (
                     <tr key={v.volume_id}>
                       <td className="mono">{v.name} ({v.volume_id})</td>
                       <td className="mono">{v.region}</td>
                       <td className="num">{v.size_gb} GB</td>
-                      <td><span className="badge badge-neutral">{v.state}</span></td>
+                      <td><span className="badge badge-neutral">{translateStatus(locale, v.state)}</span></td>
                     </tr>
                   ))}
                 </tbody>
@@ -290,19 +300,19 @@ export function AppsPage() {
           {subTab === 'secrets' && (
             <div>
               <p style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 0 }}>
-                Fly.io never exposes secret plaintext after creation. Only key names and digests are displayed.
+                {t(locale, 'appsSecretsHint')}
               </p>
               <div className="table-wrap">
                 <table>
-                  <thead><tr><th>Name</th><th>Digest</th><th>Created</th></tr></thead>
+                  <thead><tr><th>{t(locale, 'appsColSecretName')}</th><th>{t(locale, 'appsColSecretDigest')}</th><th>{t(locale, 'appsColSecretCreated')}</th></tr></thead>
                   <tbody>
                     {secrets.length === 0 ? (
-                      <tr><td colSpan={3} className="empty-state">No secrets returned (or insufficient token scope).</td></tr>
+                      <tr><td colSpan={3} className="empty-state">{t(locale, 'appsSecretsEmpty')}</td></tr>
                     ) : secrets.map((s) => (
                       <tr key={s.name}>
                         <td className="mono">{s.name}</td>
                         <td className="mono" style={{ fontSize: 11 }}>{s.digest ?? '—'}</td>
-                        <td>{formatRelativeTime(s.created_at)}</td>
+                        <td>{formatRelativeTime(s.created_at, locale)}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -314,11 +324,11 @@ export function AppsPage() {
           {subTab === 'logs' && (
             <div>
               <div style={{ marginBottom: 10 }}>
-                <button className="btn btn-sm" onClick={loadLogs}>Poll Latest Logs</button>
+                <button className="btn btn-sm" onClick={loadLogs}>{t(locale, 'appsPollLogsBtn')}</button>
               </div>
               <pre className="code-block mono">
                 {logs.length === 0
-                  ? 'No log entries fetched yet. Click "Poll Latest Logs" to query Fly.io HTTP Logs API (auto-redacted).'
+                  ? t(locale, 'appsLogsEmpty')
                   : logs.map((l) => `${l.timestamp} [${l.region}] [${l.level}] ${l.message}`).join('\n')}
               </pre>
             </div>
@@ -328,16 +338,16 @@ export function AppsPage() {
             <form onSubmit={triggerDeploy} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               <div className="form-grid">
                 <div className="field">
-                  <label>Container Image (OCI / GHCR / registry.fly.io)</label>
-                  <input className="input mono" value={deployImage} onChange={(e) => setDeployImage(e.target.value)} placeholder="ghcr.io/org/app:sha-..." />
+                  <label>{t(locale, 'appsDeployImageLabel')}</label>
+                  <input className="input mono" value={deployImage} onChange={(e) => setDeployImage(e.target.value)} placeholder={t(locale, 'appsDeployImagePlaceholder')} />
                 </div>
                 <div className="field">
-                  <label>Or Git Ref / Branch / Commit SHA</label>
-                  <input className="input mono" value={deployRef} onChange={(e) => setDeployRef(e.target.value)} placeholder="main" />
+                  <label>{t(locale, 'appsDeployRefLabel')}</label>
+                  <input className="input mono" value={deployRef} onChange={(e) => setDeployRef(e.target.value)} placeholder={t(locale, 'appsDeployRefPlaceholder')} />
                 </div>
               </div>
               <div>
-                <button className="btn btn-primary" type="submit">Trigger Deployment</button>
+                <button className="btn btn-primary" type="submit">{t(locale, 'appsDeployTriggerBtn')}</button>
               </div>
             </form>
           )}

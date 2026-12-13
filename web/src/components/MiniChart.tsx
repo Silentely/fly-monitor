@@ -1,4 +1,5 @@
 import React from 'react';
+import { t, type Locale } from '../lib/i18n';
 
 interface Point {
   t: number;
@@ -10,14 +11,16 @@ export function MiniChart({
   unit = '',
   color = 'var(--accent)',
   height = 140,
+  locale = 'zh',
 }: {
   points: Point[];
   unit?: string;
   color?: string;
   height?: number;
+  locale?: Locale;
 }) {
   if (!points || points.length < 2) {
-    return <div className="empty-state">No time-series data points available for this window.</div>;
+    return <div className="empty-state">{t(locale, 'chartEmpty')}</div>;
   }
 
   const width = 640;
@@ -42,10 +45,10 @@ export function MiniChart({
     <div>
       <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, fontSize: 12, color: 'var(--text-secondary)' }}>
         <span className="mono">
-          Min: {min.toFixed(2)} {unit} · Max: {max.toFixed(2)} {unit}
+          {t(locale, 'chartMinMax', { min: min.toFixed(2), max: max.toFixed(2), unit }).trim()}
         </span>
         <span className="mono" style={{ color: 'var(--text-primary)', fontWeight: 600 }}>
-          Latest: {latest.toFixed(2)} {unit}
+          {t(locale, 'chartLatest', { latest: latest.toFixed(2), unit }).trim()}
         </span>
       </div>
       <svg viewBox={`0 0 ${width} ${height}`} style={{ width: '100%', height, display: 'block' }}>

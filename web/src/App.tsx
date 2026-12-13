@@ -17,7 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiRequest } from './lib/api';
-import { t, type Locale } from './lib/i18n';
+import { getInitialLocale, persistLocale, t, type Locale } from './lib/i18n';
 import { AuthPage } from './pages/AuthPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { AccountsPage } from './pages/AccountsPage';
@@ -51,8 +51,16 @@ export function App() {
   const [capabilities, setCapabilities] = useState<Record<string, unknown> | null>(null);
   const [tab, setTab] = useState<TabKey>('overview');
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
-  const [locale, setLocale] = useState<Locale>('zh');
+  const [locale, setLocale] = useState<Locale>(() => getInitialLocale());
   const [mobileOpen, setMobileOpen] = useState(false);
+
+  const toggleLocale = () => {
+    setLocale((l) => {
+      const next: Locale = l === 'zh' ? 'en' : 'zh';
+      persistLocale(next);
+      return next;
+    });
+  };
 
   const checkAuth = async () => {
     try {
@@ -86,13 +94,18 @@ export function App() {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
 
+  useEffect(() => {
+    document.documentElement.lang = locale === 'zh' ? 'zh-CN' : 'en';
+    document.title = t(locale, 'appTitle');
+  }, [locale]);
+
   const logout = async () => {
     await apiRequest('/api/v1/auth/logout', { method: 'POST' });
     await checkAuth();
   };
 
   if (authState.loading) {
-    return <div className="auth-screen"><div className="mono" style={{ color: 'var(--text-muted)' }}>Loading Fly Monitor...</div></div>;
+    return <div className="auth-screen"><div className="mono" style={{ color: 'var(--text-muted)' }}>{t(locale, 'loadingApp')}</div></div>;
   }
 
   if (!authState.authenticated) {
@@ -101,6 +114,7 @@ export function App() {
         initialized={authState.initialized}
         runtime={authState.runtime}
         locale={locale}
+        onToggleLocale={toggleLocale}
         onSuccess={checkAuth}
       />
     );
@@ -135,7 +149,7 @@ export function App() {
             <div className="brand-title">Fly Monitor</div>
             <div className="brand-sub">{t(locale, 'brandSub')}</div>
           </div>
-          <button className="btn btn-sm mobile-menu-btn" onClick={() => setMobileOpen(false)} aria-label="Close menu">
+          <button className="btn btn-sm mobile-menu-btn" onClick={() => setMobileOpen(false)} aria-label={t(locale, 'closeMenu')}>
             <X size={14} />
           </button>
         </div>
@@ -166,14 +180,14 @@ export function App() {
 
         <div style={{ marginTop: 'auto', paddingTop: 14, borderTop: '1px solid var(--border-subtle)', fontSize: 11, color: 'var(--text-muted)' }}>
           <div className="mono">v{String(capabilities?.version ?? '1.0.0')}</div>
-          <div>Schema v{String(capabilities?.schemaVersion ?? '0001')}</div>
+          <div>{t(locale, 'schemaVersion', { version: String(capabilities?.schemaVersion ?? '0001') })}</div>
         </div>
       </aside>
 
       <div className="main-area">
         <header className="topbar">
           <div className="topbar-left">
-            <button className="btn btn-sm mobile-menu-btn" onClick={() => setMobileOpen(true)} aria-label="Open menu">
+            <button className="btn btn-sm mobile-menu-btn" onClick={() => setMobileOpen(true)} aria-label={t(locale, 'openMenu')}>
               <Menu size={15} />
             </button>
             <span className={`badge ${authState.runtime === 'cloudflare' ? 'badge-info' : 'badge-ok'}`}>
@@ -183,35 +197,37 @@ export function App() {
           <div className="topbar-right">
             <button
               className="btn btn-sm"
-              onClick={() => setLocale((l) => (l === 'zh' ? 'en' : 'zh'))}
-              title="Toggle Language"
+              onClick={toggleLocale}
+              title={t(locale, 'toggleLanguage')}
+              aria-label={t(locale, 'toggleLanguage')}
             >
               <Languages size={14} /> {locale === 'zh' ? 'EN' : '中文'}
             </button>
             <button
               className="btn btn-sm"
               onClick={() => setTheme((th) => (th === 'dark' ? 'light' : 'dark'))}
-              title="Toggle Theme"
+              title={theme === 'dark' ? t(locale, 'switchToLight') : t(locale, 'switchToDark')}
+              aria-label={t(locale, 'toggleTheme')}
             >
               {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
             </button>
             <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{authState.username}</span>
-            <button className="btn btn-sm" onClick={logout} title={t(locale, 'logout')}>
+            <button className="btn btn-sm" onClick={logout} title={t(locale, 'logout')} aria-label={t(locale, 'logout')}>
               <LogOut size={14} />
             </button>
           </div>
         </header>
 
         <main className="content">
-          {tab === 'overview' && <OverviewPage onNavigate={navigate} />}
-          {tab === 'accounts' && <AccountsPage />}
-          {tab === 'apps' && <AppsPage />}
-          {tab === 'billing' && <BillingPage />}
-          {tab === 'monitoring' && <MonitoringPage />}
-          {tab === 'operations' && <OperationsPage />}
-          {tab === 'proxies' && <ProxiesPage runtime={authState.runtime} />}
-          {tab === 'explorer' && <ExplorerPage />}
-          {tab === 'diagnostics' && <DiagnosticsPage capabilities={capabilities} />}
+          {tab === 'overview' && <OverviewPage locale={locale} onNavigate={navigate} />}
+          {tab === 'accounts' && <AccountsPage locale={locale} />}
+          {tab === 'apps' && <AppsPage locale={locale} />}
+          {tab === 'billing' && <BillingPage locale={locale} />}
+          {tab === 'monitoring' && <MonitoringPage locale={locale} />}
+          {tab === 'operations' && <OperationsPage locale={locale} />}
+          {tab === 'proxies' && <ProxiesPage locale={locale} runtime={authState.runtime} />}
+          {tab === 'explorer' && <ExplorerPage locale={locale} />}
+          {tab === 'diagnostics' && <DiagnosticsPage locale={locale} capabilities={capabilities} />}
         </main>
       </div>
     </div>
