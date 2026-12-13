@@ -14,7 +14,7 @@
     {
       "binding": "DB",
       "database_name": "fly-monitor",
-      "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID",
+      "database_id": "4740da5d-b2dd-46b8-b39c-d12d18a0a4bc",
       "migrations_dir": "migrations"
     }
   ],
