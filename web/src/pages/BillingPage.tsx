@@ -11,6 +11,7 @@ interface BillingOverview {
     accountId: string;
     orgSlug: string;
     planName: string | null;
+    billingStatus?: string | null;
     policy: { displayName: string; monthlyAllowanceCents: number; notes: string };
     billedByParent: boolean;
     usageCents: number;

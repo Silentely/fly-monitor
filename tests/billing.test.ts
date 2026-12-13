@@ -115,4 +115,78 @@ describe('Billing usage sync', () => {
       await db.close();
     }
   });
+
+  it('persists and updates billing_status from organizations and exposes billingStatus in overview', async () => {
+    const db = new NodeSqliteProvider(':memory:');
+    try {
+      await runMigrations(db);
+      const runtime: RuntimeContext = {
+        db,
+        transport: {
+          supportedProtocols: ['direct'],
+          async request(req) {
+            const u = new URL(req.url);
+            if (u.pathname.endsWith('/usage')) {
+              return { status: 200, statusText: 'OK', headers: {}, bodyText: JSON.stringify({ usage: [] }), latencyMs: 1 };
+            }
+            return {
+              status: 200,
+              statusText: 'OK',
+              headers: {},
+              bodyText: JSON.stringify({
+                plan: 'Free',
+                billed_by_parent: false,
+                period: { start: '2026-12-01T00:00:00.000Z', end: '2027-01-01T00:00:00.000Z', usage_cents: 120, credit_used_cents: 120, total_cents: 0 },
+                credits: [{ remaining_cents: 380 }],
+              }),
+              latencyMs: 1,
+            };
+          },
+          async testProxy() {
+            return { ok: true, latencyMs: 1 };
+          },
+        },
+        cache: new BoundedMemoryCache(10, 4096),
+        capabilities: createNodeCapabilities({ version: 'test', gitCommit: 'test', buildTime: 'now', flyctlVersion: null }),
+        budget: DOCKER_DEFAULT_BUDGET,
+        masterEncryptionKey: 'test-billing-master-key-32-chars!',
+        sessionSecret: 'test-billing-session-key-32-chars!',
+        async getDiagnostics() {
+          throw new Error('Diagnostics are unused by billing sync');
+        },
+      };
+
+      const accounts = new AccountService(runtime);
+      const billing = new BillingService(runtime, accounts, new ResourceBudgetManager(runtime.budget));
+      const { id } = await accounts.createAccount({ name: 'Status test', token: 'test-token', orgSlug: 'personal' });
+
+      // Simulate GraphQL organization discovery populating billing_status
+      await db.execute('UPDATE organizations SET billing_status = ? WHERE fly_org_slug = ?', ['CURRENT', 'personal']);
+      expect(await billing.syncOrganizationBilling(id, 'personal')).toMatchObject({ ok: true, dataSource: 'official' });
+
+      const firstSnap = await db.queryOne<{ billing_status: string | null }>(
+        'SELECT billing_status FROM billing_snapshots WHERE org_slug = ?',
+        ['personal'],
+      );
+      expect(firstSnap?.billing_status).toBe('CURRENT');
+
+      const firstOverview = await billing.getBillingOverview();
+      expect(firstOverview.organizations[0]?.billingStatus).toBe('CURRENT');
+
+      // Verify ON CONFLICT DO UPDATE refreshes billing_status when organization status changes
+      await db.execute('UPDATE organizations SET billing_status = ? WHERE fly_org_slug = ?', ['DELINQUENT', 'personal']);
+      expect(await billing.syncOrganizationBilling(id, 'personal')).toMatchObject({ ok: true, dataSource: 'official' });
+
+      const updatedSnap = await db.queryOne<{ billing_status: string | null }>(
+        'SELECT billing_status FROM billing_snapshots WHERE org_slug = ?',
+        ['personal'],
+      );
+      expect(updatedSnap?.billing_status).toBe('DELINQUENT');
+
+      const updatedOverview = await billing.getBillingOverview();
+      expect(updatedOverview.organizations[0]?.billingStatus).toBe('DELINQUENT');
+    } finally {
+      await db.close();
+    }
+  });
 });

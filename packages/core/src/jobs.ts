@@ -289,6 +289,20 @@ export class NotificationService {
   }
 }
 
+export const DEFAULT_JOB_LEASE_MS: Record<string, number> = {
+  account_sync: 90_000,
+  billing_sync: 90_000,
+  metrics_sync: 120_000,
+  image_check: 180_000,
+  retention_cleanup: 120_000,
+};
+
+export interface JobEngineOptions {
+  leaseTtlByType?: Record<string, number>;
+  defaultLeaseMs?: number;
+  leaseRenewIntervalMs?: number;
+}
+
 export class PersistentJobEngine {
   private readonly runtime: RuntimeContext;
   private readonly sync: ResourceSyncEngine;
@@ -297,6 +311,9 @@ export class PersistentJobEngine {
   private readonly monitoring?: MonitoringService;
   private readonly imageUpdate?: ImageUpdateService;
   private readonly workerId = generateId('wrk');
+  private readonly leaseTtlByType: Record<string, number>;
+  private readonly defaultLeaseMs: number;
+  private readonly leaseRenewIntervalMs?: number;
 
   constructor(
     runtime: RuntimeContext,
@@ -305,6 +322,7 @@ export class PersistentJobEngine {
     budget: ResourceBudgetManager,
     monitoring?: MonitoringService,
     imageUpdate?: ImageUpdateService,
+    options?: JobEngineOptions,
   ) {
     this.runtime = runtime;
     this.sync = sync;
@@ -312,6 +330,29 @@ export class PersistentJobEngine {
     this.budget = budget;
     this.monitoring = monitoring;
     this.imageUpdate = imageUpdate;
+    this.leaseTtlByType = { ...DEFAULT_JOB_LEASE_MS, ...(options?.leaseTtlByType ?? {}) };
+    this.defaultLeaseMs = options?.defaultLeaseMs ?? 60_000;
+    this.leaseRenewIntervalMs = options?.leaseRenewIntervalMs;
+  }
+
+  getLeaseDurationMs(jobType: string): number {
+    const ttl = this.leaseTtlByType[jobType];
+    if (typeof ttl === 'number' && Number.isFinite(ttl) && ttl > 0) {
+      return ttl;
+    }
+    return this.defaultLeaseMs;
+  }
+
+  async renewLease(jobId: string, leaseMs: number): Promise<boolean> {
+    const now = nowIso();
+    const nextLeaseUntil = new Date(Date.now() + leaseMs).toISOString();
+    const res = await this.runtime.db.execute(
+      `UPDATE jobs
+       SET lease_expires_at = ?, updated_at = ?
+       WHERE id = ? AND status = 'running' AND lease_owner = ?`,
+      [nextLeaseUntil, now, jobId, this.workerId],
+    );
+    return res.changes > 0;
   }
 
   async enqueue(input: EnqueueJobInput): Promise<{ id: string; deduplicated: boolean }> {
@@ -363,6 +404,7 @@ export class PersistentJobEngine {
 
   async processBatch(maxJobs = 3): Promise<{ processed: number; recovered: number }> {
     const recovered = await this.recoverExpiredLeases();
+    await this.budget.loadPersistedDbWrites();
     if (!this.budget.canRunBackgroundSync()) {
       return { processed: 0, recovered };
     }
@@ -385,46 +427,65 @@ export class PersistentJobEngine {
     );
 
     let processed = 0;
-    for (const job of candidates) {
-      // Single-resource mutex check
-      if (job.scope_key) {
-        const runningSameScope = await this.runtime.db.queryOne<{ id: string }>(
-          `SELECT id FROM jobs WHERE scope_key = ? AND status = 'running' AND id != ? LIMIT 1`,
-          [job.scope_key, job.id],
-        );
-        if (runningSameScope) continue;
-      }
+    try {
+      for (const job of candidates) {
+        // Single-resource mutex check
+        if (job.scope_key) {
+          const runningSameScope = await this.runtime.db.queryOne<{ id: string }>(
+            `SELECT id FROM jobs WHERE scope_key = ? AND status = 'running' AND id != ? LIMIT 1`,
+            [job.scope_key, job.id],
+          );
+          if (runningSameScope) continue;
+        }
 
-      const leaseUntil = new Date(Date.now() + 60_000).toISOString();
-      const claimed = await this.runtime.db.execute(
-        `UPDATE jobs SET status = 'running', lease_owner = ?, lease_expires_at = ?,
-           attempts = attempts + 1, started_at = COALESCE(started_at, ?), updated_at = ?
-         WHERE id = ? AND status IN ('pending', 'retry_scheduled')`,
-        [this.workerId, leaseUntil, now, now, job.id],
-      );
-      if (claimed.changes === 0) continue;
+        const leaseMs = this.getLeaseDurationMs(job.job_type);
+        const leaseUntil = new Date(Date.now() + leaseMs).toISOString();
+        const claimed = await this.runtime.db.execute(
+          `UPDATE jobs SET status = 'running', lease_owner = ?, lease_expires_at = ?,
+             attempts = attempts + 1, started_at = COALESCE(started_at, ?), updated_at = ?
+           WHERE id = ? AND status IN ('pending', 'retry_scheduled')`,
+          [this.workerId, leaseUntil, now, now, job.id],
+        );
+        if (claimed.changes === 0) continue;
 
-      processed++;
-      try {
-        const payload = safeJsonParse<Record<string, unknown>>(job.payload_json, {});
-        const result = await this.executeJob(job.job_type, payload);
-        await this.runtime.db.execute(
-          `UPDATE jobs SET status = 'succeeded', result_json = ?, lease_owner = NULL,
-             lease_expires_at = NULL, finished_at = ?, updated_at = ?
-           WHERE id = ?`,
-          [JSON.stringify(result), nowIso(), nowIso(), job.id],
-        );
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        const nextStatus: JobStatus = job.attempts + 1 >= job.max_attempts ? 'failed' : 'retry_scheduled';
-        const backoffMs = Math.min(300_000, 15_000 * Math.pow(2, job.attempts));
-        await this.runtime.db.execute(
-          `UPDATE jobs SET status = ?, error_message = ?, lease_owner = NULL, lease_expires_at = NULL,
-             run_after = ?, updated_at = ?
-           WHERE id = ?`,
-          [nextStatus, msg.slice(0, 500), new Date(Date.now() + backoffMs).toISOString(), nowIso(), job.id],
-        );
+        processed++;
+        const renewEveryMs =
+          this.leaseRenewIntervalMs ?? Math.max(10_000, Math.floor(leaseMs / 3));
+        let heartbeat: ReturnType<typeof setInterval> | null = null;
+        if (renewEveryMs > 0) {
+          heartbeat = setInterval(() => {
+            void this.renewLease(job.id, leaseMs).catch(() => {});
+          }, renewEveryMs);
+          if (typeof heartbeat === 'object' && 'unref' in heartbeat && typeof heartbeat.unref === 'function') {
+            heartbeat.unref();
+          }
+        }
+
+        try {
+          const payload = safeJsonParse<Record<string, unknown>>(job.payload_json, {});
+          const result = await this.executeJob(job.job_type, payload);
+          await this.runtime.db.execute(
+            `UPDATE jobs SET status = 'succeeded', result_json = ?, lease_owner = NULL,
+               lease_expires_at = NULL, finished_at = ?, updated_at = ?
+             WHERE id = ?`,
+            [JSON.stringify(result), nowIso(), nowIso(), job.id],
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const nextStatus: JobStatus = job.attempts + 1 >= job.max_attempts ? 'failed' : 'retry_scheduled';
+          const backoffMs = Math.min(300_000, 15_000 * Math.pow(2, job.attempts));
+          await this.runtime.db.execute(
+            `UPDATE jobs SET status = ?, error_message = ?, lease_owner = NULL, lease_expires_at = NULL,
+               run_after = ?, updated_at = ?
+             WHERE id = ?`,
+            [nextStatus, msg.slice(0, 500), new Date(Date.now() + backoffMs).toISOString(), nowIso(), job.id],
+          );
+        } finally {
+          if (heartbeat) clearInterval(heartbeat);
+        }
       }
+    } finally {
+      await this.budget.flushDbWrites();
     }
 
     return { processed, recovered };
@@ -465,7 +526,8 @@ export class PersistentJobEngine {
     return { skipped: true, reason: `No handler registered for ${jobType}` };
   }
 
-  async scheduleDueAccountSyncs(): Promise<number> {
+  async scheduleDueAccountSyncs(maxEnqueue?: number): Promise<number> {
+    if (maxEnqueue !== undefined && maxEnqueue <= 0) return 0;
     const accounts = await this.runtime.db.query<{
       id: string;
       sync_interval_sec: number;
@@ -475,6 +537,7 @@ export class PersistentJobEngine {
     let enqueued = 0;
     const nowMs = Date.now();
     for (const acc of accounts) {
+      if (maxEnqueue !== undefined && enqueued >= maxEnqueue) break;
       const lastMs = acc.last_synced_at ? new Date(acc.last_synced_at).getTime() : 0;
       if (nowMs - lastMs >= acc.sync_interval_sec * 1000) {
         const bucket = Math.floor(nowMs / (acc.sync_interval_sec * 1000));
@@ -491,7 +554,8 @@ export class PersistentJobEngine {
     return enqueued;
   }
 
-  async scheduleDueBillingSyncs(): Promise<number> {
+  async scheduleDueBillingSyncs(maxEnqueue?: number): Promise<number> {
+    if (maxEnqueue !== undefined && maxEnqueue <= 0) return 0;
     const rows = await this.runtime.db.query<{
       organization_id: string;
       org_slug: string;
@@ -517,6 +581,7 @@ export class PersistentJobEngine {
     let enqueued = 0;
 
     for (const row of rows) {
+      if (maxEnqueue !== undefined && enqueued >= maxEnqueue) break;
       if (seenOrgs.has(row.organization_id)) continue;
       seenOrgs.add(row.organization_id);
 
@@ -538,8 +603,9 @@ export class PersistentJobEngine {
     return enqueued;
   }
 
-  async scheduleDueMetricsSyncs(intervalSec = 900): Promise<number> {
+  async scheduleDueMetricsSyncs(intervalSec = 900, maxEnqueue?: number): Promise<number> {
     if (!this.monitoring) return 0;
+    if (maxEnqueue !== undefined && maxEnqueue <= 0) return 0;
 
     const clampedInterval = Math.max(300, Math.round(intervalSec));
     const bucketMinutes = Math.max(5, Math.min(60, Math.round(clampedInterval / 60)));
@@ -561,6 +627,7 @@ export class PersistentJobEngine {
     const nowMs = Date.now();
     let enqueued = 0;
     for (const row of rows) {
+      if (maxEnqueue !== undefined && enqueued >= maxEnqueue) break;
       const lastMs = row.last_metrics_synced_at ? new Date(row.last_metrics_synced_at).getTime() : 0;
       if (nowMs - lastMs >= clampedInterval * 1000) {
         const bucket = Math.floor(nowMs / (clampedInterval * 1000));
@@ -578,8 +645,9 @@ export class PersistentJobEngine {
     return enqueued;
   }
 
-  async scheduleDueImageChecks(): Promise<number> {
+  async scheduleDueImageChecks(maxEnqueue?: number): Promise<number> {
     if (!this.imageUpdate) return 0;
+    if (maxEnqueue !== undefined && maxEnqueue <= 0) return 0;
 
     const rules = await this.runtime.db.query<ImageCheckRuleRow>(
       `SELECT * FROM automation_rules WHERE enabled = 1 AND rule_type = 'auto_image_update'`,
@@ -588,6 +656,7 @@ export class PersistentJobEngine {
     const nowMs = Date.now();
     let enqueued = 0;
     for (const row of rules) {
+      if (maxEnqueue !== undefined && enqueued >= maxEnqueue) break;
       const spec = parseImageCheckRule(row);
       const lastMs = row.last_run_at ? new Date(row.last_run_at).getTime() : 0;
       if (nowMs - lastMs >= spec.intervalSec * 1000) {
@@ -605,7 +674,8 @@ export class PersistentJobEngine {
     return enqueued;
   }
 
-  async scheduleDueRetentionCleanup(): Promise<number> {
+  async scheduleDueRetentionCleanup(maxEnqueue?: number): Promise<number> {
+    if (maxEnqueue !== undefined && maxEnqueue <= 0) return 0;
     const dayKey = new Date().toISOString().slice(0, 10);
     const res = await this.enqueue({
       jobType: 'retention_cleanup',
@@ -617,7 +687,7 @@ export class PersistentJobEngine {
     return res.deduplicated ? 0 : 1;
   }
 
-  async scheduleDueJobs(opts?: { metricsIntervalSec?: number }): Promise<{
+  async scheduleDueJobs(opts?: { metricsIntervalSec?: number; maxEnqueue?: number }): Promise<{
     total: number;
     accountSyncs: number;
     billingSyncs: number;
@@ -625,11 +695,21 @@ export class PersistentJobEngine {
     imageChecks: number;
     retentionCleanups: number;
   }> {
-    const accountSyncs = await this.scheduleDueAccountSyncs();
-    const billingSyncs = await this.scheduleDueBillingSyncs();
-    const metricsSyncs = await this.scheduleDueMetricsSyncs(opts?.metricsIntervalSec);
-    const imageChecks = await this.scheduleDueImageChecks();
-    const retentionCleanups = await this.scheduleDueRetentionCleanup();
+    const cap =
+      opts?.maxEnqueue !== undefined && Number.isFinite(opts.maxEnqueue)
+        ? Math.max(0, Math.floor(opts.maxEnqueue))
+        : undefined;
+    let remaining = cap;
+    const consume = (n: number) => {
+      if (remaining !== undefined) remaining = Math.max(0, remaining - n);
+      return n;
+    };
+
+    const accountSyncs = consume(await this.scheduleDueAccountSyncs(remaining));
+    const billingSyncs = consume(await this.scheduleDueBillingSyncs(remaining));
+    const metricsSyncs = consume(await this.scheduleDueMetricsSyncs(opts?.metricsIntervalSec, remaining));
+    const imageChecks = consume(await this.scheduleDueImageChecks(remaining));
+    const retentionCleanups = consume(await this.scheduleDueRetentionCleanup(remaining));
     return {
       total: accountSyncs + billingSyncs + metricsSyncs + imageChecks + retentionCleanups,
       accountSyncs,

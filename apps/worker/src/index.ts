@@ -83,12 +83,16 @@ export default {
     ctx: { waitUntil(p: Promise<unknown>): void },
   ): Promise<void> {
     const runtime = createRuntimeFromEnv(env);
-    const { jobs } = createCoreApp(runtime);
+    const { jobs, budget } = createCoreApp(runtime);
     ctx.waitUntil(
       (async () => {
-        await jobs.scheduleDueJobs();
-        // Keep Cron execution strictly bounded for Cloudflare Free 10ms CPU / 50 subrequests
-        await jobs.processBatch(2);
+        try {
+          // Bound both enqueue fan-out and batch execution to stay well within Cloudflare Free 50 subrequests / 10ms CPU
+          await jobs.scheduleDueJobs({ maxEnqueue: 5 });
+          await jobs.processBatch(1);
+        } finally {
+          await budget.flushDbWrites();
+        }
       })(),
     );
   },

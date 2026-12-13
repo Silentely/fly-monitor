@@ -9,12 +9,29 @@ import { assertSafeExternalUrl } from '@fly-monitor/security';
 
 const DEFAULT_TIMEOUT_MS = 12_000;
 const DEFAULT_MAX_BYTES = 2 * 1024 * 1024;
+const MAX_REDIRECTS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const SENSITIVE_REDIRECT_HEADERS = new Set(['authorization', 'cookie', 'proxy-authorization']);
+
+function stripHeaders(
+  headers: Record<string, string> | undefined,
+  names: Set<string>,
+): Record<string, string> | undefined {
+  if (!headers) return undefined;
+  const next: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (!names.has(k.toLowerCase())) {
+      next[k] = v;
+    }
+  }
+  return next;
+}
 
 export class CloudflareAccountTransport implements AccountTransport {
   readonly supportedProtocols = ['direct'] as const;
 
   async request(req: TransportRequest): Promise<TransportResponse> {
-    assertSafeExternalUrl(req.url);
+    let currentParsed = assertSafeExternalUrl(req.url);
 
     // Explicitly block unsupported proxies — NEVER silently fall back to direct!
     if (req.proxy && req.proxy.protocol !== 'direct') {
@@ -28,7 +45,11 @@ export class CloudflareAccountTransport implements AccountTransport {
     const timeoutMs = req.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const maxBytes = req.maxResponseBytes ?? DEFAULT_MAX_BYTES;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
     const onExternalAbort = () => controller.abort();
     if (req.signal) {
       if (req.signal.aborted) {
@@ -39,31 +60,76 @@ export class CloudflareAccountTransport implements AccountTransport {
     }
     const started = Date.now();
 
+    let currentUrl = currentParsed.toString();
+    let currentMethod = req.method ?? 'GET';
+    let currentHeaders = req.headers ? { ...req.headers } : undefined;
+    let currentBody: BodyInit | undefined = req.body as BodyInit | undefined;
+
     try {
-      const response = await fetch(req.url, {
-        method: req.method ?? 'GET',
-        headers: req.headers,
-        body: req.body as BodyInit | undefined,
-        signal: controller.signal,
-      });
+      for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+        const response = await fetch(currentUrl, {
+          method: currentMethod,
+          headers: currentHeaders,
+          body: currentBody,
+          signal: controller.signal,
+          redirect: 'manual',
+        });
 
-      const bodyText = await this.readBoundedResponse(response, maxBytes);
-      const headers: Record<string, string> = {};
-      response.headers.forEach((v, k) => {
-        headers[k.toLowerCase()] = v;
-      });
+        const location = response.headers.get('location');
+        if (REDIRECT_STATUSES.has(response.status) && location) {
+          // Cancel unread redirect body before following next hop
+          await response.body?.cancel().catch(() => {});
+          if (hop === MAX_REDIRECTS) {
+            throw new AppError('UPSTREAM_ERROR', `Too many redirects (exceeded ${MAX_REDIRECTS})`, 502);
+          }
 
-      return {
-        status: response.status,
-        statusText: response.statusText,
-        headers,
-        bodyText,
-        latencyMs: Date.now() - started,
-      };
+          let nextUrl: string;
+          try {
+            nextUrl = new URL(location, currentUrl).toString();
+          } catch {
+            throw new AppError('UPSTREAM_ERROR', 'Upstream returned invalid redirect location', 502);
+          }
+
+          const nextParsed = assertSafeExternalUrl(nextUrl);
+          if (nextParsed.origin !== currentParsed.origin) {
+            currentHeaders = stripHeaders(currentHeaders, SENSITIVE_REDIRECT_HEADERS);
+          }
+          if (
+            response.status === 303 ||
+            ((response.status === 301 || response.status === 302) && currentMethod.toUpperCase() === 'POST')
+          ) {
+            currentMethod = 'GET';
+            currentBody = undefined;
+            currentHeaders = stripHeaders(currentHeaders, new Set(['content-length', 'content-type']));
+          }
+          currentParsed = nextParsed;
+          currentUrl = nextParsed.toString();
+          continue;
+        }
+
+        const bodyText = await this.readBoundedResponse(response, maxBytes);
+        const headers: Record<string, string> = {};
+        response.headers.forEach((v, k) => {
+          headers[k.toLowerCase()] = v;
+        });
+
+        return {
+          status: response.status,
+          statusText: response.statusText,
+          headers,
+          bodyText,
+          latencyMs: Date.now() - started,
+        };
+      }
+
+      throw new AppError('UPSTREAM_ERROR', `Too many redirects (exceeded ${MAX_REDIRECTS})`, 502);
     } catch (err) {
       if (err instanceof AppError) throw err;
       if (err instanceof Error && err.name === 'AbortError') {
-        throw new AppError('UPSTREAM_TIMEOUT', `Cloudflare fetch timed out after ${timeoutMs}ms`, 504);
+        if (timedOut) {
+          throw new AppError('UPSTREAM_TIMEOUT', `Cloudflare fetch timed out after ${timeoutMs}ms`, 504);
+        }
+        throw new AppError('UPSTREAM_ERROR', 'Cloudflare fetch aborted by caller', 499);
       }
       throw new AppError(
         'UPSTREAM_ERROR',

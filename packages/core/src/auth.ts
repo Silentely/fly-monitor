@@ -206,13 +206,17 @@ export class AuthService {
     if (row.expires_at && row.expires_at < nowIso()) return null;
 
     await this.db.execute('UPDATE api_tokens SET last_used_at = ? WHERE id = ?', [nowIso(), row.id]);
+    const parsedScopes = safeJsonParse<unknown>(row.scopes, ['read']);
+    const scopes = Array.isArray(parsedScopes)
+      ? parsedScopes.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      : ['read'];
     return {
       id: row.user_id,
       username: row.username,
       email: row.email,
       role: row.role,
       authType: 'api_token',
-      scopes: safeJsonParse<string[]>(row.scopes, ['read']),
+      scopes,
     };
   }
 

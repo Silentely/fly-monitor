@@ -1,15 +1,5 @@
 import { AppError } from '@fly-monitor/shared';
 
-const PRIVATE_IPV4_PATTERNS = [
-  /^127\./,
-  /^10\./,
-  /^0\./,
-  /^169\.254\./,
-  /^192\.168\./,
-  /^172\.(1[6-9]|2\d|3[0-1])\./,
-  /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./, // CGNAT
-];
-
 const BLOCKED_HOSTS = new Set([
   'localhost',
   'localhost.localdomain',
@@ -22,6 +12,184 @@ const BLOCKED_HOSTS = new Set([
   '[::1]',
   '0.0.0.0',
 ]);
+
+function normalizeHost(raw: string): string {
+  const trimmed = raw.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  // Strip IPv6 zone index (e.g. fe80::1%eth0) and trailing DNS root dot (e.g. localhost.)
+  const withoutZone = trimmed.includes('%') ? trimmed.slice(0, trimmed.indexOf('%')) : trimmed;
+  return withoutZone.replace(/\.+$/, '');
+}
+
+function parseIpv4Octets(host: string): [number, number, number, number] | null {
+  // Dotted-decimal IPv4 (strict 4 parts, 0-255)
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
+    const parts = host.split('.').map((p) => Number(p));
+    if (parts.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
+      return [parts[0]!, parts[1]!, parts[2]!, parts[3]!];
+    }
+    return null;
+  }
+
+  // Single 32-bit decimal or hex integer IPv4 (e.g. 2130706433 or 0x7f000001)
+  if (/^(0x[0-9a-f]+|\d+)$/.test(host)) {
+    const num = host.startsWith('0x') ? Number.parseInt(host.slice(2), 16) : Number(host);
+    if (Number.isInteger(num) && num >= 0 && num <= 0xffffffff) {
+      return [(num >>> 24) & 0xff, (num >>> 16) & 0xff, (num >>> 8) & 0xff, num & 0xff];
+    }
+  }
+
+  return null;
+}
+
+function isPrivateOrReservedIpv4Octets(octets: [number, number, number, number]): boolean {
+  const [a, b] = octets;
+  if (a === 0) return true; // 0.0.0.0/8 (unspecified / current network)
+  if (a === 10) return true; // 10.0.0.0/8 (RFC1918)
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
+  if (a === 127) return true; // 127.0.0.0/8 (loopback)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local & cloud metadata)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC1918)
+  if (a === 192 && b === 0 && octets[2] === 0) return true; // 192.0.0.0/24
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC1918)
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (benchmarking)
+  if (a >= 224) return true; // 224.0.0.0/4 multicast & 240.0.0.0/4 reserved/broadcast
+  return false;
+}
+
+function parseIpv6Groups(raw: string): number[] | null {
+  if (!raw.includes(':')) return null;
+  let host = raw;
+
+  // Handle embedded dotted IPv4 suffix (e.g. ::ffff:127.0.0.1 or 0:0:0:0:0:ffff:127.0.0.1)
+  const lastColon = host.lastIndexOf(':');
+  const tail = host.slice(lastColon + 1);
+  if (tail.includes('.')) {
+    const octets = parseIpv4Octets(tail);
+    if (!octets) return null;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    host = `${host.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+
+  const doubleColonParts = host.split('::');
+  if (doubleColonParts.length > 2) return null;
+
+  const parseSegment = (seg: string): number[] | null => {
+    if (!seg) return [];
+    const parts = seg.split(':');
+    const nums: number[] = [];
+    for (const part of parts) {
+      if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+      nums.push(Number.parseInt(part, 16));
+    }
+    return nums;
+  };
+
+  if (doubleColonParts.length === 2) {
+    const left = parseSegment(doubleColonParts[0]!);
+    const right = parseSegment(doubleColonParts[1]!);
+    if (!left || !right) return null;
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    return [...left, ...new Array<number>(missing).fill(0), ...right];
+  }
+
+  const full = parseSegment(host);
+  if (!full || full.length !== 8) return null;
+  return full;
+}
+
+function isPrivateOrReservedIpv6Groups(g: number[]): boolean {
+  const allZeroPrefix6 = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
+
+  // ::/128 (unspecified) and ::1/128 (loopback)
+  if (allZeroPrefix6 && g[5] === 0 && g[6] === 0 && (g[7] === 0 || g[7] === 1)) {
+    return true;
+  }
+
+  // ::ffff:0:0/96 — block ALL IPv4-mapped IPv6 addresses to prevent filter bypasses
+  if (allZeroPrefix6 && g[5] === 0xffff) {
+    return true;
+  }
+
+  // ::/96 — deprecated IPv4-compatible IPv6 addresses (e.g. ::127.0.0.1)
+  if (allZeroPrefix6 && g[5] === 0) {
+    return true;
+  }
+
+  // 64:ff9b::/96 — NAT64 well-known prefix embedding IPv4
+  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+    const octets: [number, number, number, number] = [
+      (g[6]! >>> 8) & 0xff,
+      g[6]! & 0xff,
+      (g[7]! >>> 8) & 0xff,
+      g[7]! & 0xff,
+    ];
+    if (isPrivateOrReservedIpv4Octets(octets)) return true;
+  }
+
+  // fe80::/10 (link-local)
+  if (g[0]! >= 0xfe80 && g[0]! <= 0xfebf) return true;
+  // fc00::/7 (unique local / private)
+  if (g[0]! >= 0xfc00 && g[0]! <= 0xfdff) return true;
+  // ff00::/8 (multicast)
+  if (g[0]! >= 0xff00) return true;
+  // 100::/64 (discard-only)
+  if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true;
+  // 2001:db8::/32 (documentation)
+  if (g[0] === 0x2001 && g[1] === 0x0db8) return true;
+
+  return false;
+}
+
+export function isPrivateOrReservedIp(ip: string): boolean {
+  const host = normalizeHost(ip);
+  if (!host) return true;
+
+  const v4 = parseIpv4Octets(host);
+  if (v4) return isPrivateOrReservedIpv4Octets(v4);
+
+  const v6 = parseIpv6Groups(host);
+  if (v6) return isPrivateOrReservedIpv6Groups(v6);
+
+  return false;
+}
+
+export function assertSafeIpAddress(ip: string, context = 'target'): void {
+  const host = normalizeHost(ip);
+  if (!host) {
+    throw new AppError('SSRF_BLOCKED', `Blocked empty IP address for ${context}`, 400);
+  }
+  if (isPrivateOrReservedIp(host)) {
+    throw new AppError('SSRF_BLOCKED', `Blocked private or reserved IP address for ${context}: ${host}`, 400);
+  }
+}
+
+function assertSafeHostString(rawHost: string, context: string): void {
+  const host = normalizeHost(rawHost);
+  if (
+    !host ||
+    BLOCKED_HOSTS.has(host) ||
+    host.endsWith('.internal') ||
+    host.endsWith('.local') ||
+    host.endsWith('.localhost')
+  ) {
+    throw new AppError('SSRF_BLOCKED', `Blocked internal/metadata ${context} host: ${host || rawHost}`, 400);
+  }
+
+  if (host.includes(':')) {
+    const v6 = parseIpv6Groups(host);
+    if (!v6 || isPrivateOrReservedIpv6Groups(v6)) {
+      throw new AppError('SSRF_BLOCKED', `Blocked private IPv6 address (${context}): ${host}`, 400);
+    }
+    return;
+  }
+
+  const v4 = parseIpv4Octets(host);
+  if (v4 && isPrivateOrReservedIpv4Octets(v4)) {
+    throw new AppError('SSRF_BLOCKED', `Blocked private IPv4 address (${context}): ${host}`, 400);
+  }
+}
 
 export function assertSafeExternalUrl(rawUrl: string, allowPrivate = false): URL {
   let parsed: URL;
@@ -37,36 +205,17 @@ export function assertSafeExternalUrl(rawUrl: string, allowPrivate = false): URL
 
   if (allowPrivate) return parsed;
 
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (!host || BLOCKED_HOSTS.has(host) || host.endsWith('.internal') || host.endsWith('.local')) {
-    throw new AppError('SSRF_BLOCKED', `Blocked internal/metadata host: ${host}`, 400);
-  }
-
-  for (const pattern of PRIVATE_IPV4_PATTERNS) {
-    if (pattern.test(host)) {
-      throw new AppError('SSRF_BLOCKED', `Blocked private IPv4 address: ${host}`, 400);
-    }
-  }
-
-  if (host.includes(':')) {
-    // IPv6 loopback / link-local / unique local
-    if (host === '::1' || host === '::' || host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd')) {
-      throw new AppError('SSRF_BLOCKED', `Blocked private IPv6 address: ${host}`, 400);
-    }
-  }
-
+  assertSafeHostString(parsed.hostname, 'external');
   return parsed;
 }
 
 export function assertSafeProxyHost(host: string, port: number): void {
-  const cleanHost = host.trim().toLowerCase();
-  if (!cleanHost || cleanHost.includes(' ') || cleanHost.includes('/')) {
+  const raw = host.trim();
+  if (!raw || raw.includes(' ') || raw.includes('/') || raw.includes('\\') || raw.includes('@')) {
     throw new AppError('BAD_REQUEST', 'Invalid proxy hostname', 400);
   }
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new AppError('BAD_REQUEST', 'Proxy port must be between 1 and 65535', 400);
   }
-  if (cleanHost === '169.254.169.254' || cleanHost === 'metadata.google.internal') {
-    throw new AppError('SSRF_BLOCKED', 'Cloud metadata address cannot be used as proxy', 400);
-  }
+  assertSafeHostString(raw, 'proxy');
 }

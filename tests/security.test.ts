@@ -7,6 +7,8 @@ import {
   signHmacToken,
   verifyHmacToken,
   assertSafeExternalUrl,
+  assertSafeIpAddress,
+  assertSafeProxyHost,
   redactSensitiveText,
   redactSensitiveValue,
 } from '../packages/security/src/index.js';
@@ -47,13 +49,51 @@ describe('Security & Crypto', () => {
     expect(await verifyHmacToken(`${token}tampered`, 'session-secret-key-32-characters!')).toBeNull();
   });
 
-  it('blocks SSRF private, loopback, and cloud metadata URLs', () => {
+  it('blocks SSRF private, loopback, IPv4-mapped IPv6, and cloud metadata URLs', () => {
     expect(() => assertSafeExternalUrl('http://127.0.0.1:8080/admin')).toThrow();
     expect(() => assertSafeExternalUrl('http://169.254.169.254/latest/meta-data/')).toThrow();
     expect(() => assertSafeExternalUrl('http://192.168.1.10/hook')).toThrow();
     expect(() => assertSafeExternalUrl('http://localhost/internal')).toThrow();
+    expect(() => assertSafeExternalUrl('http://localhost./internal')).toThrow();
+    expect(() => assertSafeExternalUrl('http://sub.localhost/internal')).toThrow();
+    expect(() => assertSafeExternalUrl('http://[::1]/admin')).toThrow();
+    expect(() => assertSafeExternalUrl('http://[::ffff:127.0.0.1]/admin')).toThrow();
+    expect(() => assertSafeExternalUrl('http://[::ffff:7f00:1]/admin')).toThrow();
+    expect(() => assertSafeExternalUrl('http://[0:0:0:0:0:ffff:169.254.169.254]/latest')).toThrow();
+    expect(() => assertSafeExternalUrl('http://[fe80::1]/meta')).toThrow();
+    expect(() => assertSafeExternalUrl('http://[fc00::1]/internal')).toThrow();
+    expect(() => assertSafeExternalUrl('http://2130706433/admin')).toThrow();
     expect(() => assertSafeExternalUrl('file:///etc/passwd')).toThrow();
     expect(assertSafeExternalUrl('https://api.machines.dev/v1/apps').hostname).toBe('api.machines.dev');
+  });
+
+  it('rejects private, loopback, link-local, and mapped IPv6 proxy hosts', () => {
+    for (const host of [
+      '127.0.0.1',
+      'localhost',
+      'localhost.',
+      '10.0.0.5',
+      '172.16.10.2',
+      '192.168.1.1',
+      '169.254.169.254',
+      '100.64.0.1',
+      '::1',
+      '[::1]',
+      '[::ffff:127.0.0.1]',
+      '::ffff:169.254.169.254',
+      'fe80::1',
+      'fc00::1',
+      'proxy.internal',
+      'proxy.local',
+      'metadata.google.internal',
+    ]) {
+      expect(() => assertSafeProxyHost(host, 8080), `expected ${host} to be blocked`).toThrow();
+    }
+
+    expect(() => assertSafeProxyHost('proxy.example.com', 8080)).not.toThrow();
+    expect(() => assertSafeProxyHost('8.8.8.8', 3128)).not.toThrow();
+    expect(() => assertSafeIpAddress('::ffff:127.0.0.1')).toThrow();
+    expect(() => assertSafeIpAddress('93.184.216.34')).not.toThrow();
   });
 
   it('redacts Fly tokens, Bearer headers, and proxy credentials from logs', () => {

@@ -198,8 +198,12 @@ export class BillingService {
       `billing:${orgSlug}`,
       this.runtime.budget.maxBillingConcurrency,
       async () => {
-        const org = await this.runtime.db.queryOne<{ id: string; fly_org_slug: string }>(
-          'SELECT id, fly_org_slug FROM organizations WHERE fly_org_slug = ?',
+        const org = await this.runtime.db.queryOne<{
+          id: string;
+          fly_org_slug: string;
+          billing_status: string | null;
+        }>(
+          'SELECT id, fly_org_slug, billing_status FROM organizations WHERE fly_org_slug = ?',
           [orgSlug],
         );
         if (!org) throw new Error(`Organization not found: ${orgSlug}`);
@@ -212,6 +216,12 @@ export class BillingService {
         try {
           const summaryRes = await client.getBillingSummary(orgSlug);
           const s = summaryRes.data;
+          const rawSummaryBillingStatus = (s as unknown as Record<string, unknown>).billing_status;
+          const summaryBillingStatus =
+            typeof rawSummaryBillingStatus === 'string' && rawSummaryBillingStatus.trim().length > 0
+              ? rawSummaryBillingStatus.trim()
+              : null;
+          const resolvedBillingStatus = summaryBillingStatus ?? org.billing_status ?? null;
           const periodStart = s.period?.start ?? defaultStart;
           const periodEnd = s.period?.end ?? nextMonth;
           const creditBalanceCents = (s.credits ?? []).reduce((sum, c) => sum + (c.remaining_cents ?? 0), 0);
@@ -277,6 +287,7 @@ export class BillingService {
              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'official', '2026-12', ?, ?, ?)
              ON CONFLICT(organization_id, period_start) DO UPDATE SET
                plan_name = excluded.plan_name,
+               billing_status = COALESCE(excluded.billing_status, billing_snapshots.billing_status),
                billed_by_parent = excluded.billed_by_parent,
                usage_cents = excluded.usage_cents,
                credit_used_cents = excluded.credit_used_cents,
@@ -297,7 +308,7 @@ export class BillingService {
               periodStart,
               periodEnd,
               s.plan ?? null,
-              null,
+              resolvedBillingStatus,
               s.billed_by_parent ? 1 : 0,
               s.period?.usage_cents ?? 0,
               s.period?.credit_used_cents ?? 0,
@@ -318,8 +329,8 @@ export class BillingService {
           }
 
           await this.runtime.db.execute(
-            'UPDATE organizations SET plan_name = COALESCE(?, plan_name), billed_by_parent = ?, updated_at = ? WHERE id = ?',
-            [s.plan ?? null, s.billed_by_parent ? 1 : 0, now, org.id],
+            'UPDATE organizations SET plan_name = COALESCE(?, plan_name), billing_status = COALESCE(?, billing_status), billed_by_parent = ?, updated_at = ? WHERE id = ?',
+            [s.plan ?? null, summaryBillingStatus, s.billed_by_parent ? 1 : 0, now, org.id],
           );
 
           await this.runtime.cache.delete('overview:summary');
@@ -432,12 +443,14 @@ export class BillingService {
       unavailable_fields: string;
       synced_at: string;
     }>(
-      `SELECT bs.* FROM billing_snapshots bs
+      `SELECT bs.*, COALESCE(bs.billing_status, o.billing_status) AS billing_status
+       FROM billing_snapshots bs
        INNER JOIN (
          SELECT organization_id, MAX(period_start) AS max_period
          FROM billing_snapshots
          GROUP BY organization_id
        ) latest ON bs.organization_id = latest.organization_id AND bs.period_start = latest.max_period
+       LEFT JOIN organizations o ON o.id = bs.organization_id
        ORDER BY bs.usage_cents DESC`,
     );
 
@@ -468,6 +481,7 @@ export class BillingService {
         periodStart: r.period_start,
         periodEnd: r.period_end,
         planName: r.plan_name,
+        billingStatus: r.billing_status ?? null,
         policy,
         billedByParent: Boolean(r.billed_by_parent),
         usageCents: r.usage_cents,

@@ -1,3 +1,4 @@
+import * as dns from 'node:dns';
 import * as http from 'node:http';
 import * as https from 'node:https';
 import * as net from 'node:net';
@@ -9,10 +10,41 @@ import {
   type TransportRequest,
   type TransportResponse,
 } from '@fly-monitor/shared';
-import { assertSafeExternalUrl, assertSafeProxyHost } from '@fly-monitor/security';
+import { assertSafeExternalUrl, assertSafeIpAddress, assertSafeProxyHost } from '@fly-monitor/security';
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_BYTES = 8 * 1024 * 1024;
+const MAX_REDIRECTS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const SENSITIVE_REDIRECT_HEADERS = new Set(['authorization', 'cookie', 'proxy-authorization']);
+
+export interface ResolvedAddress {
+  address: string;
+  family: 4 | 6;
+}
+
+export type DnsLookupFn = (
+  hostname: string,
+  options: { all: true; verbatim: true },
+) => Promise<Array<{ address: string; family: number }>>;
+
+export interface NodeAccountTransportOptions {
+  dnsLookup?: DnsLookupFn;
+}
+
+function stripHeaders(
+  headers: Record<string, string> | undefined,
+  names: Set<string>,
+): Record<string, string> | undefined {
+  if (!headers) return undefined;
+  const next: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (!names.has(k.toLowerCase())) {
+      next[k] = v;
+    }
+  }
+  return next;
+}
 
 function readBoundedStream(
   res: http.IncomingMessage,
@@ -35,13 +67,20 @@ function readBoundedStream(
   });
 }
 
-function connectHttpTunnel(
+export function connectHttpTunnel(
   proxy: ProxyConfig,
+  resolvedProxy: ResolvedAddress,
   targetHost: string,
   targetPort: number,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<net.Socket> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new AppError('UPSTREAM_ERROR', 'Proxy CONNECT aborted by caller', 499));
+      return;
+    }
+
     const proxyHost = proxy.host!;
     const proxyPort = proxy.port!;
     const connectHeaders: Record<string, string> = {
@@ -52,52 +91,113 @@ function connectHttpTunnel(
       connectHeaders['Proxy-Authorization'] = `Basic ${auth}`;
     }
 
-    const reqFn = proxy.protocol === 'https' ? https.request : http.request;
-    const req = reqFn({
-      host: proxyHost,
+    let settled = false;
+    const reqOptions: https.RequestOptions = {
+      host: resolvedProxy.address,
       port: proxyPort,
       method: 'CONNECT',
       path: `${targetHost}:${targetPort}`,
       headers: connectHeaders,
       timeout: timeoutMs,
-    });
+      ...(proxy.protocol === 'https' ? { servername: proxyHost } : {}),
+    };
+    const req = proxy.protocol === 'https' ? https.request(reqOptions) : http.request(reqOptions);
+
+    const cleanup = () => {
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const fail = (err: AppError) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      req.destroy();
+      reject(err);
+    };
+
+    const onAbort = () => {
+      fail(new AppError('UPSTREAM_ERROR', 'Proxy CONNECT aborted by caller', 499));
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
 
     req.on('connect', (res, socket) => {
-      if (res.statusCode !== 200) {
+      if (settled) {
         socket.destroy();
-        reject(new AppError('UPSTREAM_ERROR', `Proxy CONNECT rejected with status ${res.statusCode}`, 502));
         return;
       }
+      if (res.statusCode !== 200) {
+        socket.destroy();
+        fail(new AppError('UPSTREAM_ERROR', `Proxy CONNECT rejected with status ${res.statusCode}`, 502));
+        return;
+      }
+      settled = true;
+      cleanup();
       resolve(socket);
     });
     req.on('timeout', () => {
-      req.destroy();
-      reject(new AppError('UPSTREAM_TIMEOUT', 'Proxy CONNECT timed out', 504));
+      fail(new AppError('UPSTREAM_TIMEOUT', 'Proxy CONNECT timed out', 504));
     });
-    req.on('error', (err) => reject(new AppError('UPSTREAM_ERROR', `Proxy connection failed: ${err.message}`, 502)));
+    req.on('error', (err) => {
+      fail(new AppError('UPSTREAM_ERROR', `Proxy connection failed: ${err.message}`, 502));
+    });
     req.end();
   });
 }
 
-function connectSocks5Tunnel(
+export function connectSocks5Tunnel(
   proxy: ProxyConfig,
+  resolvedProxy: ResolvedAddress,
   targetHost: string,
   targetPort: number,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<net.Socket> {
   return new Promise((resolve, reject) => {
-    const socket = net.connect({ host: proxy.host!, port: proxy.port! });
+    if (signal?.aborted) {
+      reject(new AppError('UPSTREAM_ERROR', 'SOCKS5 proxy connection aborted by caller', 499));
+      return;
+    }
+
+    const socket = net.connect({
+      host: resolvedProxy.address,
+      port: proxy.port!,
+      family: resolvedProxy.family,
+    });
     socket.setTimeout(timeoutMs);
 
     let stage: 'greeting' | 'auth' | 'connect' = 'greeting';
+    let settled = false;
     const hasAuth = Boolean(proxy.username);
 
-    const fail = (msg: string) => {
-      socket.destroy();
-      reject(new AppError('UPSTREAM_ERROR', msg, 502));
+    const cleanup = () => {
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
     };
 
-    socket.on('timeout', () => fail('SOCKS5 proxy timed out'));
+    const fail = (msg: string, code: 'UPSTREAM_ERROR' | 'UPSTREAM_TIMEOUT' = 'UPSTREAM_ERROR', status = 502) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      socket.removeAllListeners();
+      socket.destroy();
+      reject(new AppError(code, msg, status));
+    };
+
+    const onAbort = () => {
+      fail('SOCKS5 proxy connection aborted by caller', 'UPSTREAM_ERROR', 499);
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    socket.on('timeout', () => fail('SOCKS5 proxy timed out', 'UPSTREAM_TIMEOUT', 504));
     socket.on('error', (err) => fail(`SOCKS5 proxy error: ${err.message}`));
 
     socket.on('connect', () => {
@@ -120,6 +220,7 @@ function connectSocks5Tunnel(
     };
 
     socket.on('data', (chunk: Buffer) => {
+      if (settled) return;
       if (stage === 'greeting') {
         if (chunk.length < 2 || chunk[0] !== 0x05) return fail('Invalid SOCKS5 greeting response');
         const chosen = chunk[1];
@@ -146,6 +247,8 @@ function connectSocks5Tunnel(
         if (chunk.length < 2 || chunk[0] !== 0x05 || chunk[1] !== 0x00) {
           return fail(`SOCKS5 CONNECT failed with code ${chunk[1] ?? 'unknown'}`);
         }
+        settled = true;
+        cleanup();
         socket.setTimeout(0);
         socket.removeAllListeners('data');
         socket.removeAllListeners('timeout');
@@ -160,22 +263,125 @@ export class NodeAccountTransport implements AccountTransport {
   readonly supportedProtocols = ['direct', 'http', 'https', 'socks5'] as const;
   private readonly directHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 16, maxFreeSockets: 4 });
   private readonly directHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 16, maxFreeSockets: 4 });
+  private readonly dnsLookup: DnsLookupFn;
+
+  constructor(opts: NodeAccountTransportOptions = {}) {
+    this.dnsLookup = opts.dnsLookup ?? ((hostname, options) => dns.promises.lookup(hostname, options));
+  }
+
+  private async resolveSafeHost(hostname: string, context: string): Promise<ResolvedAddress> {
+    const clean = hostname.trim().replace(/^\[|\]$/g, '');
+    const ipFamily = net.isIP(clean);
+    if (ipFamily === 4 || ipFamily === 6) {
+      assertSafeIpAddress(clean, context);
+      return { address: clean, family: ipFamily };
+    }
+
+    let records: Array<{ address: string; family: number }>;
+    try {
+      records = await this.dnsLookup(clean, { all: true, verbatim: true });
+    } catch (err) {
+      throw new AppError(
+        'UPSTREAM_ERROR',
+        `DNS resolution failed for ${clean}: ${err instanceof Error ? err.message : String(err)}`,
+        502,
+      );
+    }
+
+    if (!Array.isArray(records) || records.length === 0) {
+      throw new AppError('UPSTREAM_ERROR', `DNS resolution returned no addresses for ${clean}`, 502);
+    }
+
+    for (const rec of records) {
+      assertSafeIpAddress(rec.address, context);
+    }
+
+    const first = records[0]!;
+    return {
+      address: first.address,
+      family: first.family === 6 ? 6 : 4,
+    };
+  }
 
   async request(req: TransportRequest): Promise<TransportResponse> {
-    const parsedUrl = assertSafeExternalUrl(req.url);
+    let currentParsed = assertSafeExternalUrl(req.url);
     const timeoutMs = req.timeoutMs ?? req.proxy?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const maxBytes = req.maxResponseBytes ?? DEFAULT_MAX_BYTES;
     const started = Date.now();
 
+    let currentReq: TransportRequest = {
+      ...req,
+      url: currentParsed.toString(),
+      headers: req.headers ? { ...req.headers } : undefined,
+    };
+
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      const response = await this.executeSingleHop(currentParsed, currentReq, timeoutMs, maxBytes, started);
+      const location = response.headers.location;
+      if (REDIRECT_STATUSES.has(response.status) && location) {
+        if (hop === MAX_REDIRECTS) {
+          throw new AppError('UPSTREAM_ERROR', `Too many redirects (exceeded ${MAX_REDIRECTS})`, 502);
+        }
+
+        let nextUrl: string;
+        try {
+          nextUrl = new URL(location, currentParsed.toString()).toString();
+        } catch {
+          throw new AppError('UPSTREAM_ERROR', 'Upstream returned invalid redirect location', 502);
+        }
+
+        const nextParsed = assertSafeExternalUrl(nextUrl);
+        let nextHeaders = currentReq.headers;
+        if (nextParsed.origin !== currentParsed.origin) {
+          nextHeaders = stripHeaders(nextHeaders, SENSITIVE_REDIRECT_HEADERS);
+        }
+
+        let nextMethod = currentReq.method ?? 'GET';
+        let nextBody = currentReq.body;
+        if (
+          response.status === 303 ||
+          ((response.status === 301 || response.status === 302) && nextMethod.toUpperCase() === 'POST')
+        ) {
+          nextMethod = 'GET';
+          nextBody = undefined;
+          nextHeaders = stripHeaders(nextHeaders, new Set(['content-length', 'content-type']));
+        }
+
+        currentParsed = nextParsed;
+        currentReq = {
+          ...currentReq,
+          url: nextParsed.toString(),
+          method: nextMethod,
+          headers: nextHeaders,
+          body: nextBody,
+        };
+        continue;
+      }
+
+      return response;
+    }
+
+    throw new AppError('UPSTREAM_ERROR', `Too many redirects (exceeded ${MAX_REDIRECTS})`, 502);
+  }
+
+  private async executeSingleHop(
+    parsedUrl: URL,
+    req: TransportRequest,
+    timeoutMs: number,
+    maxBytes: number,
+    started: number,
+  ): Promise<TransportResponse> {
     const proxy = req.proxy;
     if (!proxy || proxy.protocol === 'direct') {
-      return this.doDirectRequest(parsedUrl, req, timeoutMs, maxBytes, started);
+      const resolvedTarget = await this.resolveSafeHost(parsedUrl.hostname, 'external');
+      return this.doDirectRequest(parsedUrl, resolvedTarget, req, timeoutMs, maxBytes, started);
     }
 
     if (!proxy.host || !proxy.port) {
       throw new AppError('BAD_REQUEST', 'Proxy host and port are required', 400);
     }
     assertSafeProxyHost(proxy.host, proxy.port);
+    const resolvedProxy = await this.resolveSafeHost(proxy.host, 'proxy');
 
     // Strictly fail if proxy fails — NEVER silently fall back to direct!
     const isHttps = parsedUrl.protocol === 'https:';
@@ -183,18 +389,61 @@ export class NodeAccountTransport implements AccountTransport {
 
     const rawSocket =
       proxy.protocol === 'socks5'
-        ? await connectSocks5Tunnel(proxy, parsedUrl.hostname, targetPort, timeoutMs)
-        : await connectHttpTunnel(proxy, parsedUrl.hostname, targetPort, timeoutMs);
+        ? await connectSocks5Tunnel(proxy, resolvedProxy, parsedUrl.hostname, targetPort, timeoutMs, req.signal)
+        : await connectHttpTunnel(proxy, resolvedProxy, parsedUrl.hostname, targetPort, timeoutMs, req.signal);
 
-    const transportSocket: net.Socket = isHttps
-      ? tls.connect({ socket: rawSocket, servername: parsedUrl.hostname })
-      : rawSocket;
+    let transportSocket: net.Socket = rawSocket;
+    let earlyError: Error | null = null;
+    const onEarlyError = (err: Error) => {
+      earlyError = err;
+      if (!transportSocket.destroyed) transportSocket.destroy();
+      if (!rawSocket.destroyed) rawSocket.destroy();
+    };
 
-    return this.sendOverSocket(parsedUrl, req, transportSocket, isHttps, timeoutMs, maxBytes, started);
+    try {
+      if (isHttps) {
+        transportSocket = tls.connect({ socket: rawSocket, servername: parsedUrl.hostname });
+      }
+      transportSocket.on('error', onEarlyError);
+      if (rawSocket !== transportSocket) {
+        rawSocket.on('error', onEarlyError);
+      }
+
+      if (req.signal?.aborted) {
+        throw new AppError('UPSTREAM_ERROR', 'Proxied request aborted by caller', 499);
+      }
+      if (earlyError) {
+        throw new AppError('UPSTREAM_ERROR', `TLS tunnel setup failed: ${(earlyError as Error).message}`, 502);
+      }
+
+      return await this.sendOverSocket(
+        parsedUrl,
+        req,
+        transportSocket,
+        rawSocket,
+        isHttps,
+        timeoutMs,
+        maxBytes,
+        started,
+        onEarlyError,
+      );
+    } catch (err) {
+      if (!transportSocket.destroyed) transportSocket.destroy();
+      if (!rawSocket.destroyed) rawSocket.destroy();
+      throw err;
+    } finally {
+      transportSocket.removeListener('error', onEarlyError);
+      if (rawSocket !== transportSocket) {
+        rawSocket.removeListener('error', onEarlyError);
+      }
+      if (!transportSocket.destroyed) transportSocket.destroy();
+      if (!rawSocket.destroyed) rawSocket.destroy();
+    }
   }
 
   private doDirectRequest(
     parsedUrl: URL,
+    resolvedTarget: ResolvedAddress,
     req: TransportRequest,
     timeoutMs: number,
     maxBytes: number,
@@ -214,7 +463,11 @@ export class NodeAccountTransport implements AccountTransport {
           agent: isHttps ? this.directHttpsAgent : this.directHttpAgent,
           timeout: timeoutMs,
           signal: req.signal,
-        },
+          lookup: (_hostname, _options, callback) => {
+            callback(null, resolvedTarget.address, resolvedTarget.family);
+          },
+          ...(isHttps ? { servername: parsedUrl.hostname } : {}),
+        } as https.RequestOptions,
         async (res) => {
           try {
             const bodyText = await readBoundedStream(res, maxBytes);
@@ -253,12 +506,59 @@ export class NodeAccountTransport implements AccountTransport {
     parsedUrl: URL,
     req: TransportRequest,
     socket: net.Socket,
+    rawSocket: net.Socket,
     isHttps: boolean,
     timeoutMs: number,
     maxBytes: number,
     started: number,
+    earlyErrorHandler?: (err: Error) => void,
   ): Promise<TransportResponse> {
     return new Promise((resolve, reject) => {
+      let settled = false;
+
+      const destroySockets = () => {
+        if (!socket.destroyed) socket.destroy();
+        if (rawSocket !== socket && !rawSocket.destroyed) rawSocket.destroy();
+      };
+
+      const onSocketError = (err: Error) => {
+        finishReject(new AppError('UPSTREAM_ERROR', `Proxied socket error: ${err.message}`, 502));
+      };
+
+      const cleanupListeners = () => {
+        socket.removeListener('error', onSocketError);
+        if (rawSocket !== socket) {
+          rawSocket.removeListener('error', onSocketError);
+        }
+      };
+
+      const finishResolve = (res: TransportResponse) => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        destroySockets();
+        resolve(res);
+      };
+
+      const finishReject = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        destroySockets();
+        reject(err);
+      };
+
+      socket.on('error', onSocketError);
+      if (rawSocket !== socket) {
+        rawSocket.on('error', onSocketError);
+      }
+      if (earlyErrorHandler) {
+        socket.removeListener('error', earlyErrorHandler);
+        if (rawSocket !== socket) {
+          rawSocket.removeListener('error', earlyErrorHandler);
+        }
+      }
+
       const mod = isHttps ? https : http;
       const clientReq = mod.request(
         {
@@ -266,9 +566,10 @@ export class NodeAccountTransport implements AccountTransport {
           port: parsedUrl.port || (isHttps ? 443 : 80),
           path: parsedUrl.pathname + parsedUrl.search,
           method: req.method ?? 'GET',
-          headers: { Host: parsedUrl.host, ...req.headers },
+          headers: { Host: parsedUrl.host, Connection: 'close', ...req.headers },
+          // Note: keep agent undefined so Node uses custom createConnection instead of spawning a default Agent that bypasses the tunnel socket
           createConnection: () => socket,
-          agent: false,
+          agent: undefined,
           timeout: timeoutMs,
           signal: req.signal,
         },
@@ -280,7 +581,7 @@ export class NodeAccountTransport implements AccountTransport {
               if (typeof v === 'string') headers[k.toLowerCase()] = v;
               else if (Array.isArray(v)) headers[k.toLowerCase()] = v.join(', ');
             }
-            resolve({
+            finishResolve({
               status: res.statusCode ?? 0,
               statusText: res.statusMessage ?? '',
               headers,
@@ -288,19 +589,17 @@ export class NodeAccountTransport implements AccountTransport {
               latencyMs: Date.now() - started,
             });
           } catch (err) {
-            reject(err);
+            finishReject(err);
           }
         },
       );
 
       clientReq.on('timeout', () => {
         clientReq.destroy();
-        socket.destroy();
-        reject(new AppError('UPSTREAM_TIMEOUT', `Proxied request timed out after ${timeoutMs}ms`, 504));
+        finishReject(new AppError('UPSTREAM_TIMEOUT', `Proxied request timed out after ${timeoutMs}ms`, 504));
       });
       clientReq.on('error', (err) => {
-        socket.destroy();
-        reject(new AppError('UPSTREAM_ERROR', `Proxied request failed: ${err.message}`, 502));
+        finishReject(new AppError('UPSTREAM_ERROR', `Proxied request failed: ${err.message}`, 502));
       });
 
       if (req.body) clientReq.write(req.body);

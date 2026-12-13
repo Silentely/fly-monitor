@@ -41,7 +41,11 @@ export interface CoreAppBundle {
 
 export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
   const app = new Hono<{ Variables: { user?: AuthUser } }>();
-  const budget = new ResourceBudgetManager(runtime.budget);
+  const budget = new ResourceBudgetManager(runtime.budget, {
+    db: runtime.db,
+    cache: runtime.cache,
+    runtimeMode: runtime.capabilities.runtime,
+  });
   const auth = new AuthService(runtime.db, runtime.sessionSecret);
   const accounts = new AccountService(runtime);
   const sync = new ResourceSyncEngine(runtime, accounts, budget);
@@ -142,6 +146,34 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
 
   // ==================== AUTH MIDDLEWARE FOR PROTECTED /api/v1/* ====================
 
+  type RequiredScope = 'read' | 'write' | 'admin';
+
+  const hasScope = (user: AuthUser | undefined, required: RequiredScope): boolean => {
+    if (!user) return false;
+    const normalized = (Array.isArray(user.scopes) ? user.scopes : [])
+      .map((s) => String(s).trim().toLowerCase())
+      .filter(Boolean);
+    if (normalized.includes('*') || normalized.includes('admin')) return true;
+    if (required === 'write') return normalized.includes('write');
+    if (required === 'read') return normalized.includes('read') || normalized.includes('write');
+    return false;
+  };
+
+  const requireScope = (required: RequiredScope) => (user?: AuthUser) => {
+    if (!hasScope(user, required)) {
+      throw new AppError('FORBIDDEN', `Insufficient token scope: "${required}" permission required`, 403);
+    }
+    return user!;
+  };
+
+  const requireRole = (allowed: UserRole[], requiredScope: RequiredScope = 'write') => (user?: AuthUser) => {
+    if (!user || !allowed.includes(user.role)) {
+      throw new AppError('FORBIDDEN', 'Insufficient role permissions for this operation', 403);
+    }
+    requireScope(requiredScope)(user);
+    return user;
+  };
+
   app.use('/api/v1/*', async (c, next) => {
     const path = c.req.path;
     if (
@@ -167,8 +199,10 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
       throw new AppError('UNAUTHORIZED', 'Authentication required', 401);
     }
 
+    const isSafeMethod = ['GET', 'HEAD', 'OPTIONS'].includes(c.req.method);
+
     // Basic CSRF origin check for cookie-authenticated mutations
-    if (user.authType === 'session' && !['GET', 'HEAD', 'OPTIONS'].includes(c.req.method)) {
+    if (user.authType === 'session' && !isSafeMethod) {
       const origin = c.req.header('origin');
       const host = c.req.header('host');
       if (origin && host) {
@@ -183,16 +217,15 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
       }
     }
 
+    // Enforce API token scope boundaries globally before dispatching to routes
+    requireScope('read')(user);
+    if (!isSafeMethod && path !== '/api/v1/explorer/execute') {
+      requireScope('write')(user);
+    }
+
     c.set('user', user);
     return next();
   });
-
-  const requireRole = (allowed: UserRole[]) => (user?: AuthUser) => {
-    if (!user || !allowed.includes(user.role)) {
-      throw new AppError('FORBIDDEN', 'Insufficient role permissions for this operation', 403);
-    }
-    return user;
-  };
 
   // ==================== SYSTEM, CAPABILITIES & DIAGNOSTICS ====================
 
@@ -200,6 +233,7 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
 
   app.get('/api/v1/system/diagnostics', async (c) => {
     const jobStats = await jobs.getStats();
+    await budget.loadPersistedDbWrites();
     const diagnostics = await runtime.getDiagnostics(jobStats, budget.getStats());
     return c.json(diagnostics);
   });
@@ -229,7 +263,20 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
   app.post('/api/v1/auth/tokens', async (c) => {
     const user = requireRole(['admin', 'operator'])(c.get('user'));
     const body = await c.req.json<{ name: string; scopes?: string[]; expiresInDays?: number }>();
-    const token = await auth.createApiToken(user.id, body.name, body.scopes ?? ['read'], body.expiresInDays);
+    const requestedScopes = (body.scopes && body.scopes.length > 0 ? body.scopes : ['read'])
+      .map((s) => String(s).trim().toLowerCase())
+      .filter(Boolean);
+    if (requestedScopes.length === 0) {
+      throw new AppError('BAD_REQUEST', 'At least one token scope is required', 400);
+    }
+    if (
+      user.authType === 'api_token' &&
+      requestedScopes.some((s) => s === '*' || s === 'admin') &&
+      !hasScope(user, 'admin')
+    ) {
+      throw new AppError('FORBIDDEN', 'Cannot issue token with higher scopes than current credentials', 403);
+    }
+    const token = await auth.createApiToken(user.id, body.name, requestedScopes, body.expiresInDays);
     await auth.writeAudit({ actor: user, action: 'token.create', resourceType: 'api_token', resourceId: token.id });
     return c.json(token, 201);
   });
@@ -347,6 +394,7 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
   app.post('/api/v1/accounts/:id/sync', async (c) => {
     const id = c.req.param('id');
     const res = await sync.syncAccount(id);
+    await budget.flushDbWrites();
     return c.json(res);
   });
 
@@ -1010,7 +1058,9 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
 
   app.post('/api/v1/billing/sync', async (c) => {
     const body = await c.req.json<{ accountId: string; orgSlug: string }>();
-    return c.json(await billing.syncOrganizationBilling(body.accountId, body.orgSlug));
+    const res = await billing.syncOrganizationBilling(body.accountId, body.orgSlug);
+    await budget.flushDbWrites();
+    return c.json(res);
   });
 
   app.post('/api/v1/billing/budgets', async (c) => {
@@ -1068,7 +1118,9 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
   app.post('/api/v1/monitoring/sync', async (c) => {
     requireRole(['admin', 'operator'])(c.get('user'));
     const body = await c.req.json<{ accountId: string; orgSlug: string; bucketMinutes?: number }>();
-    return c.json(await monitoring.syncOrganizationMetrics(body.accountId, body.orgSlug, body.bucketMinutes));
+    const res = await monitoring.syncOrganizationMetrics(body.accountId, body.orgSlug, body.bucketMinutes);
+    await budget.flushDbWrites();
+    return c.json(res);
   });
 
   // ==================== EXTENDED RESOURCES (POSTGRES & SPRITES) ====================
@@ -1407,10 +1459,12 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     if (!spec) throw new AppError('NOT_FOUND', 'Endpoint is not in the verified Fly.io catalog', 404);
 
     if (!spec.readOnly) {
-      requireRole(['admin'])(user);
+      requireRole(['admin'], 'write')(user);
       if (!body.allowWrite) {
         throw new AppError('FORBIDDEN', 'Write endpoints require explicit allowWrite confirmation and admin role', 403);
       }
+    } else {
+      requireScope('read')(user);
     }
 
     let resolvedPath = spec.path;
