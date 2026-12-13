@@ -1,3 +1,7 @@
+# Required repository configuration to enable GitHub Actions deployment:
+#   Variable: ENABLE_CF_ACTIONS_DEPLOY=true
+#   Secrets:  CLOUDFLARE_API_TOKEN (Account: Workers Scripts Edit, D1 Edit, Workers KV Storage Edit, Account Settings Read)
+#             CLOUDFLARE_ACCOUNT_ID
 name: Cloudflare Deploy
 
 on:
@@ -22,14 +26,14 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm run typecheck && pnpm run build && pnpm test
+      - run: pnpm run build && pnpm run typecheck && pnpm test
       - name: Apply D1 Migrations
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: npx wrangler d1 migrations apply fly-monitor --remote
+        run: npx --yes wrangler d1 migrations apply fly-monitor --remote
       - name: Deploy Worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: npx wrangler deploy
+        run: npx --yes wrangler deploy
