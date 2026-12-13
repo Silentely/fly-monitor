@@ -20,6 +20,7 @@
   <img src="https://img.shields.io/badge/Cloudflare-Workers%20%2B%20D1-F38020?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare Workers + D1" />
   <img src="https://img.shields.io/badge/Docker-256MB%20Ready-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker 256MB Ready" />
   <img src="https://img.shields.io/badge/Fly.io-Live%20Verified-7B3FE4?style=flat-square" alt="Fly.io Live Verified" />
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="License: MIT" /></a>
 </p>
 
 </div>
@@ -213,4 +214,4 @@ pnpm run test:perf      # Local SQLite + cache performance benchmark
 
 ## License
 
-Self-hosted project. See repository license terms if applicable.
+Released under the [MIT License](./LICENSE). Attribution (retaining the original copyright and license notice) is required for redistribution or derivative works.

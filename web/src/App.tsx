@@ -12,11 +12,13 @@ import {
   Sun,
   Moon,
   Languages,
+  Github,
   LogOut,
   Menu,
   X,
 } from 'lucide-react';
 import { apiRequest } from './lib/api';
+import { GITHUB_REPO_URL } from './lib/constants';
 import { getInitialLocale, persistLocale, t, type Locale } from './lib/i18n';
 import { AuthPage } from './pages/AuthPage';
 import { OverviewPage } from './pages/OverviewPage';
@@ -195,6 +197,16 @@ export function App() {
             </span>
           </div>
           <div className="topbar-right">
+            <a
+              className="btn btn-sm"
+              href={GITHUB_REPO_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              title={t(locale, 'githubRepo')}
+              aria-label={t(locale, 'githubRepo')}
+            >
+              <Github size={14} />
+            </a>
             <button
               className="btn btn-sm"
               onClick={toggleLocale}

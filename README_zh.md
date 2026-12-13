@@ -20,6 +20,7 @@
   <img src="https://img.shields.io/badge/Cloudflare-Workers%20%2B%20D1-F38020?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare Workers + D1" />
   <img src="https://img.shields.io/badge/Docker-256MB%20Ready-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker 256MB Ready" />
   <img src="https://img.shields.io/badge/Fly.io-Live%20Verified-7B3FE4?style=flat-square" alt="Fly.io 实测验证" />
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="License: MIT" /></a>
 </p>
 
 </div>
@@ -208,3 +209,9 @@ pnpm test               # 运行 Vitest 单元与集成测试
 pnpm run typecheck      # 全工作区严格 TypeScript 类型检查
 pnpm run test:perf      # 本地 SQLite 与缓存性能基准测试
 ```
+
+---
+
+## 开源许可
+
+本项目采用 [MIT License](./LICENSE) 开源发布。允许使用、修改、分发及商用，但须保留原作者版权声明及许可声明（署名）。

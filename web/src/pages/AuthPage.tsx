@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { Languages, ShieldCheck } from 'lucide-react';
+import { Github, Languages, ShieldCheck } from 'lucide-react';
 import { apiRequest } from '../lib/api';
+import { GITHUB_REPO_URL } from '../lib/constants';
 import { t, type Locale } from '../lib/i18n';
 
 export function AuthPage({
@@ -51,15 +52,27 @@ export function AuthPage({
               {runtime === 'cloudflare' ? t(locale, 'runtimeCf') : t(locale, 'runtimeDocker')}
             </div>
           </div>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={onToggleLocale}
-            title={t(locale, 'toggleLanguage')}
-            aria-label={t(locale, 'toggleLanguage')}
-          >
-            <Languages size={14} /> {locale === 'zh' ? 'EN' : '中文'}
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <a
+              className="btn btn-sm"
+              href={GITHUB_REPO_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              title={t(locale, 'githubRepo')}
+              aria-label={t(locale, 'githubRepo')}
+            >
+              <Github size={14} />
+            </a>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={onToggleLocale}
+              title={t(locale, 'toggleLanguage')}
+              aria-label={t(locale, 'toggleLanguage')}
+            >
+              <Languages size={14} /> {locale === 'zh' ? 'EN' : '中文'}
+            </button>
+          </div>
         </div>
 
         <h1 style={{ fontSize: 18, margin: '0 0 6px' }}>

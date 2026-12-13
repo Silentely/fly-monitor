@@ -28,6 +28,7 @@ const EN_DICT = {
   toggleTheme: 'Switch theme',
   switchToLight: 'Switch to light theme',
   switchToDark: 'Switch to dark theme',
+  githubRepo: 'GitHub Repository',
 
   // Runtime
   runtimeCf: 'Cloudflare Native',
@@ -599,6 +600,7 @@ const ZH_DICT: Record<TranslationKey, string> = {
   toggleTheme: '切换主题',
   switchToLight: '切换到浅色主题',
   switchToDark: '切换到深色主题',
+  githubRepo: 'GitHub 仓库',
 
   // Runtime
   runtimeCf: 'Cloudflare Native',
