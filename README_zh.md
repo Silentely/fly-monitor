@@ -187,6 +187,8 @@ curl https://<your-worker>.workers.dev/readyz
 | `DB` / `ASSETS` | **必填** | Cloudflare | `wrangler.jsonc` 中的 D1 数据库与静态资源绑定。 |
 | `CACHE` / `BACKUPS` | 可选 | Cloudflare | `wrangler.jsonc` 中的可选 KV 缓存与 R2 备份桶绑定。 |
 
+> **说明**：Telegram（`botToken` / `chatId`）、Discord、企业微信与 Webhook 等通知渠道凭据均在 Web 控制台（**任务、自动化与通知 → 通知渠道**）中配置并加密落库，**不是**环境变量。详见 [通知渠道与 Telegram 配置指南](./docs/notifications.md)。
+
 ---
 
 ## 文档导航
@@ -196,7 +198,7 @@ curl https://<your-worker>.workers.dev/readyz
 | **部署与运维** | [Cloudflare 原生部署指南](./docs/deployment-cloudflare.md) · [Docker 单容器部署指南](./docs/deployment-docker.md) · [加密备份与跨运行时迁移](./docs/backup-and-restore.md) |
 | **架构设计** | [架构总览](./docs/architecture.md) · [ADR-0001 双运行时决策](./docs/adr/0001-dual-runtime-architecture.md) · [双运行时兼容性矩阵](./docs/runtime-compatibility.md) |
 | **Fly.io 集成** | [API 覆盖与真实实测矩阵](./docs/api-coverage.md) · [账单规则引擎与精度说明](./docs/billing.md) |
-| **安全与性能** | [安全与加密隔离模型](./docs/security.md) · [性能与内存验收报告](./docs/performance.md) · [故障排查手册](./docs/troubleshooting.md) · [设计系统规范](./DESIGN.md) |
+| **安全与性能** | [通知渠道与 Telegram 配置指南](./docs/notifications.md) · [安全与加密隔离模型](./docs/security.md) · [性能与内存验收报告](./docs/performance.md) · [故障排查手册](./docs/troubleshooting.md) · [设计系统规范](./DESIGN.md) |
 
 ---
 

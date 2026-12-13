@@ -187,6 +187,8 @@ Open **`https://<your-worker>.workers.dev`** to initialize the admin account and
 | `DB` / `ASSETS` | **Yes** | Cloudflare | D1 database binding and Workers Static Assets binding in `wrangler.jsonc`. |
 | `CACHE` / `BACKUPS` | No | Cloudflare | Optional KV namespace and R2 bucket bindings in `wrangler.jsonc`. |
 
+> **Notification credentials (Telegram `botToken`/`chatId`, Discord, WeCom, Webhooks)** are configured in the Web UI (**Operations → Notification Channels**) and stored encrypted in the database — they are **not** environment variables. See [Notification Channels & Telegram Setup](./docs/notifications.md).
+
 ---
 
 ## Documentation
@@ -196,7 +198,7 @@ Open **`https://<your-worker>.workers.dev`** to initialize the admin account and
 | **Deployment** | [Cloudflare Native Guide](./docs/deployment-cloudflare.md) · [Docker Standalone Guide](./docs/deployment-docker.md) · [Backup & Cross-Runtime Restore](./docs/backup-and-restore.md) |
 | **Architecture** | [Architecture Overview](./docs/architecture.md) · [ADR-0001 Dual Runtime](./docs/adr/0001-dual-runtime-architecture.md) · [Runtime Compatibility Matrix](./docs/runtime-compatibility.md) |
 | **Fly.io Integration** | [API Coverage & Live Verification Matrix](./docs/api-coverage.md) · [Billing Policy & Accuracy](./docs/billing.md) |
-| **Security & Operations** | [Security Model](./docs/security.md) · [Performance & Memory Report](./docs/performance.md) · [Troubleshooting](./docs/troubleshooting.md) · [Design System](./DESIGN.md) |
+| **Security & Operations** | [Notification Channels & Telegram Setup](./docs/notifications.md) · [Security Model](./docs/security.md) · [Performance & Memory Report](./docs/performance.md) · [Troubleshooting](./docs/troubleshooting.md) · [Design System](./DESIGN.md) |
 
 ---
 
