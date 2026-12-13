@@ -1,0 +1,33 @@
+{
+  "name": "fly-monitor",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Lightweight Fly.io Multi-Account Monitoring & Management Platform (Cloudflare Native + Docker Standalone)",
+  "packageManager": "pnpm@10.34.7",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "dev:standalone": "pnpm --filter @fly-monitor/standalone dev",
+    "dev:web": "pnpm --filter @fly-monitor/web dev",
+    "dev:worker": "wrangler dev",
+    "build": "pnpm run build:packages && pnpm run build:web && pnpm run build:apps",
+    "build:packages": "pnpm --filter './packages/**' run build",
+    "build:web": "pnpm --filter @fly-monitor/web run build",
+    "build:apps": "pnpm --filter './apps/**' run build",
+    "typecheck": "pnpm -r run typecheck",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:perf": "node scripts/perf-benchmark.mjs",
+    "cf:deploy": "pnpm run build:web && wrangler deploy",
+    "cf:migrate:local": "wrangler d1 migrations apply fly-monitor --local",
+    "cf:migrate:remote": "wrangler d1 migrations apply fly-monitor --remote"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}

@@ -1,0 +1,412 @@
+import {
+  AppError,
+  generateId,
+  nowIso,
+  safeJsonParse,
+  type JobStatus,
+  type RuntimeContext,
+} from '@fly-monitor/shared';
+import { assertSafeExternalUrl, decryptSecret, encryptSecret } from '@fly-monitor/security';
+import { runRetentionCleanup } from '@fly-monitor/database';
+import type { ResourceSyncEngine } from './sync.js';
+import type { BillingService } from './billing.js';
+import type { ResourceBudgetManager } from './budget.js';
+
+export interface EnqueueJobInput {
+  jobType: string;
+  scopeKey?: string;
+  idempotencyKey?: string;
+  priority?: number;
+  payload?: Record<string, unknown>;
+  maxAttempts?: number;
+  runAfter?: string;
+}
+
+export class NotificationService {
+  private readonly runtime: RuntimeContext;
+
+  constructor(runtime: RuntimeContext) {
+    this.runtime = runtime;
+  }
+
+  async listChannels() {
+    const rows = await this.runtime.db.query<Record<string, unknown>>(
+      `SELECT id, name, channel_type, account_id, event_types, cooldown_sec, quiet_hours_json, enabled, last_sent_at, last_error, created_at
+       FROM notification_channels ORDER BY created_at DESC`,
+    );
+    return rows.map((r) => ({
+      ...r,
+      eventTypes: safeJsonParse<string[]>(String(r.event_types ?? '["*"]'), ['*']),
+      quietHours: safeJsonParse<Record<string, string> | null>(r.quiet_hours_json as string | null, null),
+      enabled: Boolean(r.enabled),
+    }));
+  }
+
+  async createChannel(input: {
+    name: string;
+    channelType: 'telegram' | 'discord' | 'webhook' | 'wecom' | 'in_app' | 'email';
+    config: Record<string, unknown>;
+    accountId?: string | null;
+    eventTypes?: string[];
+    cooldownSec?: number;
+    quietHours?: { start: string; end: string; tz?: string } | null;
+  }) {
+    if (!input.name?.trim()) throw new AppError('BAD_REQUEST', 'Channel name is required', 400);
+    if (input.channelType === 'webhook' || input.channelType === 'discord' || input.channelType === 'wecom') {
+      const url = String(input.config.webhookUrl ?? input.config.url ?? '');
+      if (url) assertSafeExternalUrl(url);
+    }
+
+    const id = generateId('ntf');
+    const configEnc = await encryptSecret(JSON.stringify(input.config), this.runtime.masterEncryptionKey, 'v1');
+    await this.runtime.db.execute(
+      `INSERT INTO notification_channels (id, name, channel_type, config_enc, account_id, event_types, cooldown_sec, quiet_hours_json, enabled)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+      [
+        id,
+        input.name.trim(),
+        input.channelType,
+        configEnc,
+        input.accountId || null,
+        JSON.stringify(input.eventTypes ?? ['*']),
+        Math.max(0, input.cooldownSec ?? 300),
+        input.quietHours ? JSON.stringify(input.quietHours) : null,
+      ],
+    );
+    return { id, name: input.name.trim(), channelType: input.channelType };
+  }
+
+  async dispatch(event: {
+    eventType: string;
+    severity: 'info' | 'warning' | 'critical' | 'recovery';
+    title: string;
+    body: string;
+    dedupKey?: string;
+    accountId?: string | null;
+  }): Promise<{ sent: number; suppressed: number; failed: number }> {
+    const channels = await this.runtime.db.query<{
+      id: string;
+      channel_type: string;
+      config_enc: string;
+      account_id: string | null;
+      event_types: string;
+      cooldown_sec: number;
+    }>('SELECT * FROM notification_channels WHERE enabled = 1');
+
+    let sent = 0;
+    let suppressed = 0;
+    let failed = 0;
+
+    // Always store an in-app notification record if no external channel or as audit trail
+    if (channels.length === 0) {
+      await this.runtime.db.execute(
+        `INSERT INTO notification_logs (id, channel_id, event_type, dedup_key, severity, title, body, status)
+         VALUES (?, NULL, ?, ?, ?, ?, ?, 'unread')`,
+        [generateId('nlg'), event.eventType, event.dedupKey ?? null, event.severity, event.title, event.body],
+      );
+      return { sent: 1, suppressed: 0, failed: 0 };
+    }
+
+    for (const ch of channels) {
+      if (ch.account_id && event.accountId && ch.account_id !== event.accountId) continue;
+      const types = safeJsonParse<string[]>(ch.event_types, ['*']);
+      if (!types.includes('*') && !types.includes(event.eventType)) continue;
+
+      if (event.dedupKey && ch.cooldown_sec > 0 && event.severity !== 'recovery') {
+        const since = new Date(Date.now() - ch.cooldown_sec * 1000).toISOString();
+        const recent = await this.runtime.db.queryOne<{ id: string }>(
+          `SELECT id FROM notification_logs WHERE channel_id = ? AND dedup_key = ? AND status = 'sent' AND created_at >= ? LIMIT 1`,
+          [ch.id, event.dedupKey, since],
+        );
+        if (recent) {
+          suppressed++;
+          continue;
+        }
+      }
+
+      try {
+        const cfg = JSON.parse(await decryptSecret(ch.config_enc, this.runtime.masterEncryptionKey)) as Record<string, string>;
+        await this.sendToChannel(ch.channel_type, cfg, event);
+        await this.runtime.db.execute(
+          `INSERT INTO notification_logs (id, channel_id, event_type, dedup_key, severity, title, body, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'sent')`,
+          [generateId('nlg'), ch.id, event.eventType, event.dedupKey ?? null, event.severity, event.title, event.body],
+        );
+        await this.runtime.db.execute('UPDATE notification_channels SET last_sent_at = ?, last_error = NULL WHERE id = ?', [
+          nowIso(),
+          ch.id,
+        ]);
+        sent++;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await this.runtime.db.execute(
+          `INSERT INTO notification_logs (id, channel_id, event_type, dedup_key, severity, title, body, status, error_message)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'failed', ?)`,
+          [generateId('nlg'), ch.id, event.eventType, event.dedupKey ?? null, event.severity, event.title, event.body, msg.slice(0, 300)],
+        );
+        await this.runtime.db.execute('UPDATE notification_channels SET last_error = ? WHERE id = ?', [msg.slice(0, 300), ch.id]);
+        failed++;
+      }
+    }
+
+    return { sent, suppressed, failed };
+  }
+
+  private async sendToChannel(
+    type: string,
+    cfg: Record<string, string>,
+    event: { severity: string; title: string; body: string; eventType: string },
+  ): Promise<void> {
+    if (type === 'in_app') return;
+
+    if (type === 'telegram') {
+      const url = `https://api.telegram.org/bot${encodeURIComponent(cfg.botToken ?? '')}/sendMessage`;
+      const res = await this.runtime.transport.request({
+        url,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: cfg.chatId,
+          text: `[Fly Monitor · ${event.severity.toUpperCase()}]\n${event.title}\n${event.body}`,
+        }),
+        timeoutMs: 10_000,
+      });
+      if (res.status >= 400) throw new Error(`Telegram error (${res.status})`);
+      return;
+    }
+
+    if (type === 'discord') {
+      const url = cfg.webhookUrl ?? cfg.url ?? '';
+      assertSafeExternalUrl(url);
+      const res = await this.runtime.transport.request({
+        url,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: `**[${event.severity.toUpperCase()}] ${event.title}**\n${event.body}` }),
+        timeoutMs: 10_000,
+      });
+      if (res.status >= 400) throw new Error(`Discord webhook error (${res.status})`);
+      return;
+    }
+
+    if (type === 'wecom') {
+      const url = cfg.webhookUrl ?? cfg.url ?? '';
+      assertSafeExternalUrl(url);
+      const res = await this.runtime.transport.request({
+        url,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ msgtype: 'text', text: { content: `[Fly Monitor] ${event.title}\n${event.body}` } }),
+        timeoutMs: 10_000,
+      });
+      if (res.status >= 400) throw new Error(`WeCom webhook error (${res.status})`);
+      return;
+    }
+
+    if (type === 'webhook') {
+      const url = cfg.webhookUrl ?? cfg.url ?? '';
+      assertSafeExternalUrl(url);
+      const res = await this.runtime.transport.request({
+        url,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source: 'fly-monitor', ...event, timestamp: nowIso() }),
+        timeoutMs: 10_000,
+      });
+      if (res.status >= 400) throw new Error(`Webhook error (${res.status})`);
+    }
+  }
+}
+
+export class PersistentJobEngine {
+  private readonly runtime: RuntimeContext;
+  private readonly sync: ResourceSyncEngine;
+  private readonly billing: BillingService;
+  private readonly budget: ResourceBudgetManager;
+  private readonly workerId = generateId('wrk');
+
+  constructor(
+    runtime: RuntimeContext,
+    sync: ResourceSyncEngine,
+    billing: BillingService,
+    budget: ResourceBudgetManager,
+  ) {
+    this.runtime = runtime;
+    this.sync = sync;
+    this.billing = billing;
+    this.budget = budget;
+  }
+
+  async enqueue(input: EnqueueJobInput): Promise<{ id: string; deduplicated: boolean }> {
+    if (input.idempotencyKey) {
+      const existing = await this.runtime.db.queryOne<{ id: string }>(
+        'SELECT id FROM jobs WHERE idempotency_key = ?',
+        [input.idempotencyKey],
+      );
+      if (existing) return { id: existing.id, deduplicated: true };
+    }
+
+    const id = generateId('job');
+    const now = nowIso();
+    await this.runtime.db.execute(
+      `INSERT INTO jobs (
+         id, job_type, scope_key, idempotency_key, priority, status, payload_json,
+         max_attempts, run_after, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
+      [
+        id,
+        input.jobType,
+        input.scopeKey ?? null,
+        input.idempotencyKey ?? null,
+        input.priority ?? 50,
+        JSON.stringify(input.payload ?? {}),
+        input.maxAttempts ?? 3,
+        input.runAfter ?? now,
+        now,
+        now,
+      ],
+    );
+    return { id, deduplicated: false };
+  }
+
+  async recoverExpiredLeases(): Promise<number> {
+    const now = nowIso();
+    const res = await this.runtime.db.execute(
+      `UPDATE jobs
+       SET status = CASE WHEN attempts >= max_attempts THEN 'expired' ELSE 'retry_scheduled' END,
+           lease_owner = NULL,
+           lease_expires_at = NULL,
+           error_message = COALESCE(error_message, 'Lease expired before completion'),
+           updated_at = ?
+       WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?`,
+      [now, now],
+    );
+    return res.changes;
+  }
+
+  async processBatch(maxJobs = 3): Promise<{ processed: number; recovered: number }> {
+    const recovered = await this.recoverExpiredLeases();
+    if (!this.budget.canRunBackgroundSync()) {
+      return { processed: 0, recovered };
+    }
+
+    const now = nowIso();
+    const candidates = await this.runtime.db.query<{
+      id: string;
+      job_type: string;
+      scope_key: string | null;
+      payload_json: string;
+      attempts: number;
+      max_attempts: number;
+    }>(
+      `SELECT id, job_type, scope_key, payload_json, attempts, max_attempts
+       FROM jobs
+       WHERE status IN ('pending', 'retry_scheduled') AND run_after <= ?
+       ORDER BY priority ASC, created_at ASC
+       LIMIT ?`,
+      [now, maxJobs],
+    );
+
+    let processed = 0;
+    for (const job of candidates) {
+      // Single-resource mutex check
+      if (job.scope_key) {
+        const runningSameScope = await this.runtime.db.queryOne<{ id: string }>(
+          `SELECT id FROM jobs WHERE scope_key = ? AND status = 'running' AND id != ? LIMIT 1`,
+          [job.scope_key, job.id],
+        );
+        if (runningSameScope) continue;
+      }
+
+      const leaseUntil = new Date(Date.now() + 60_000).toISOString();
+      const claimed = await this.runtime.db.execute(
+        `UPDATE jobs SET status = 'running', lease_owner = ?, lease_expires_at = ?,
+           attempts = attempts + 1, started_at = COALESCE(started_at, ?), updated_at = ?
+         WHERE id = ? AND status IN ('pending', 'retry_scheduled')`,
+        [this.workerId, leaseUntil, now, now, job.id],
+      );
+      if (claimed.changes === 0) continue;
+
+      processed++;
+      try {
+        const payload = safeJsonParse<Record<string, unknown>>(job.payload_json, {});
+        const result = await this.executeJob(job.job_type, payload);
+        await this.runtime.db.execute(
+          `UPDATE jobs SET status = 'succeeded', result_json = ?, lease_owner = NULL,
+             lease_expires_at = NULL, finished_at = ?, updated_at = ?
+           WHERE id = ?`,
+          [JSON.stringify(result), nowIso(), nowIso(), job.id],
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const nextStatus: JobStatus = job.attempts + 1 >= job.max_attempts ? 'failed' : 'retry_scheduled';
+        const backoffMs = Math.min(300_000, 15_000 * Math.pow(2, job.attempts));
+        await this.runtime.db.execute(
+          `UPDATE jobs SET status = ?, error_message = ?, lease_owner = NULL, lease_expires_at = NULL,
+             run_after = ?, updated_at = ?
+           WHERE id = ?`,
+          [nextStatus, msg.slice(0, 500), new Date(Date.now() + backoffMs).toISOString(), nowIso(), job.id],
+        );
+      }
+    }
+
+    return { processed, recovered };
+  }
+
+  private async executeJob(jobType: string, payload: Record<string, unknown>): Promise<unknown> {
+    if (jobType === 'account_sync') {
+      const accountId = String(payload.accountId ?? '');
+      return this.sync.syncAccount(accountId);
+    }
+    if (jobType === 'billing_sync') {
+      return this.billing.syncOrganizationBilling(String(payload.accountId ?? ''), String(payload.orgSlug ?? ''));
+    }
+    if (jobType === 'retention_cleanup') {
+      return runRetentionCleanup(this.runtime.db);
+    }
+    return { skipped: true, reason: `No handler registered for ${jobType}` };
+  }
+
+  async scheduleDueAccountSyncs(): Promise<number> {
+    const accounts = await this.runtime.db.query<{
+      id: string;
+      sync_interval_sec: number;
+      last_synced_at: string | null;
+    }>('SELECT id, sync_interval_sec, last_synced_at FROM accounts WHERE enabled = 1');
+
+    let enqueued = 0;
+    const nowMs = Date.now();
+    for (const acc of accounts) {
+      const lastMs = acc.last_synced_at ? new Date(acc.last_synced_at).getTime() : 0;
+      if (nowMs - lastMs >= acc.sync_interval_sec * 1000) {
+        const bucket = Math.floor(nowMs / (acc.sync_interval_sec * 1000));
+        const res = await this.enqueue({
+          jobType: 'account_sync',
+          scopeKey: `account:${acc.id}`,
+          idempotencyKey: `sync:${acc.id}:${bucket}`,
+          priority: 50,
+          payload: { accountId: acc.id },
+        });
+        if (!res.deduplicated) enqueued++;
+      }
+    }
+    return enqueued;
+  }
+
+  async getStats(): Promise<{ pending: number; running: number; failed24h: number }> {
+    const since24h = new Date(Date.now() - 86_400_000).toISOString();
+    const row = await this.runtime.db.queryOne<{ pending: number; running: number; failed24h: number }>(
+      `SELECT
+         SUM(CASE WHEN status IN ('pending', 'retry_scheduled', 'waiting') THEN 1 ELSE 0 END) AS pending,
+         SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS running,
+         SUM(CASE WHEN status = 'failed' AND updated_at >= ? THEN 1 ELSE 0 END) AS failed24h
+       FROM jobs`,
+      [since24h],
+    );
+    return {
+      pending: Number(row?.pending ?? 0),
+      running: Number(row?.running ?? 0),
+      failed24h: Number(row?.failed24h ?? 0),
+    };
+  }
+}

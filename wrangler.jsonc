@@ -1,0 +1,31 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "fly-monitor",
+  "main": "apps/worker/src/index.ts",
+  "compatibility_date": "2026-09-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": "./web/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/healthz", "/readyz"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "fly-monitor",
+      "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "triggers": {
+    "crons": ["*/5 * * * *"]
+  },
+  "vars": {
+    "APP_VERSION": "1.0.0"
+  }
+  // Optional KV cache binding (uncomment when provisioned):
+  // "kv_namespaces": [{ "binding": "CACHE", "id": "REPLACE_WITH_KV_ID" }],
+  // Optional R2 archive binding (uncomment when provisioned):
+  // "r2_buckets": [{ "binding": "BACKUPS", "bucket_name": "fly-monitor-backups" }]
+}

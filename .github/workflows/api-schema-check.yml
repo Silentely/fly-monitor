@@ -1,0 +1,17 @@
+name: Upstream API Schema Check
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check Fly.io OpenAPI Endpoints
+        run: node scripts/check-upstream-schemas.mjs

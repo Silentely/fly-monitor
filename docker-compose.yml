@@ -1,0 +1,28 @@
+services:
+  fly-monitor:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ghcr.io/silentely/fly-monitor:latest
+    container_name: fly-monitor
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: 1.0
+    ports:
+      - "8080:8080"
+    environment:
+      PORT: "8080"
+      DATA_DIR: "/data"
+      MASTER_ENCRYPTION_KEY: "${MASTER_ENCRYPTION_KEY:?Set a 32+ char random key}"
+      SESSION_SECRET: "${SESSION_SECRET:?Set a 32+ char random secret}"
+      ENABLE_FLYCTL: "false"
+    volumes:
+      - fly_monitor_data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  fly_monitor_data:

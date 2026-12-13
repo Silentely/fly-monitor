@@ -1,0 +1,95 @@
+import { CLOUDFLARE_DEFAULT_BUDGET, type RuntimeContext } from '@fly-monitor/shared';
+import {
+  CloudflareAccountTransport,
+  CloudflareD1Provider,
+  CloudflareKVCacheProvider,
+  CloudflareR2Provider,
+  NoopCacheProvider,
+  collectCloudflareDiagnostics,
+  createCloudflareCapabilities,
+  type D1DatabaseLike,
+  type KVNamespaceLike,
+  type R2BucketLike,
+} from '@fly-monitor/runtime-cloudflare';
+import { createCoreApp } from '@fly-monitor/core';
+
+export interface WorkerEnv {
+  DB: D1DatabaseLike;
+  CACHE?: KVNamespaceLike;
+  BACKUPS?: R2BucketLike;
+  ASSETS?: { fetch(req: Request): Promise<Response> };
+  MASTER_ENCRYPTION_KEY: string;
+  SESSION_SECRET: string;
+  APP_VERSION?: string;
+  GIT_COMMIT?: string;
+  BUILD_TIME?: string;
+}
+
+function createRuntimeFromEnv(env: WorkerEnv): RuntimeContext {
+  const db = new CloudflareD1Provider(env.DB);
+  const cache = env.CACHE ? new CloudflareKVCacheProvider(env.CACHE) : new NoopCacheProvider();
+  const objectStorage = new CloudflareR2Provider(env.BACKUPS);
+  const transport = new CloudflareAccountTransport();
+  const budget = CLOUDFLARE_DEFAULT_BUDGET;
+  const capabilities = createCloudflareCapabilities({
+    version: env.APP_VERSION ?? '1.0.0',
+    gitCommit: env.GIT_COMMIT ?? 'local',
+    buildTime: env.BUILD_TIME ?? new Date().toISOString(),
+    hasKV: Boolean(env.CACHE),
+    hasR2: Boolean(env.BACKUPS),
+  });
+
+  return {
+    db,
+    cache,
+    transport,
+    objectStorage,
+    capabilities,
+    budget,
+    masterEncryptionKey: env.MASTER_ENCRYPTION_KEY,
+    sessionSecret: env.SESSION_SECRET,
+    getDiagnostics: (jobStats, budgetStats) =>
+      collectCloudflareDiagnostics(cache, budget, jobStats, budgetStats),
+  };
+}
+
+export default {
+  async fetch(
+    request: Request,
+    env: WorkerEnv,
+    ctx: { waitUntil(p: Promise<unknown>): void; passThroughOnException(): void; props?: unknown },
+  ): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname.startsWith('/api/') || url.pathname === '/healthz' || url.pathname === '/readyz') {
+      const runtime = createRuntimeFromEnv(env);
+      const { app } = createCoreApp(runtime);
+      return app.fetch(request, env, ctx as never);
+    }
+
+    // Delegate static assets & SPA routes to Workers Static Assets
+    if (env.ASSETS) {
+      const assetRes = await env.ASSETS.fetch(request);
+      if (assetRes.status !== 404) return assetRes;
+      // SPA history fallback for client-side routes
+      return env.ASSETS.fetch(new Request(new URL('/index.html', url.origin), request));
+    }
+
+    return new Response('Fly Monitor Worker API is running. Static assets binding not attached.', { status: 200 });
+  },
+
+  async scheduled(
+    _event: { cron: string; scheduledTime: number },
+    env: WorkerEnv,
+    ctx: { waitUntil(p: Promise<unknown>): void },
+  ): Promise<void> {
+    const runtime = createRuntimeFromEnv(env);
+    const { jobs } = createCoreApp(runtime);
+    ctx.waitUntil(
+      (async () => {
+        await jobs.scheduleDueAccountSyncs();
+        // Keep Cron execution strictly bounded for Cloudflare Free 10ms CPU / 50 subrequests
+        await jobs.processBatch(2);
+      })(),
+    );
+  },
+};

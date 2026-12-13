@@ -1,0 +1,58 @@
+export type Locale = 'zh' | 'en';
+
+const DICT: Record<Locale, Record<string, string>> = {
+  zh: {
+    brandSub: '多账号基础设施控制台',
+    navInfra: '基础设施',
+    navOps: '运维与系统',
+    overview: '全局概览',
+    accounts: '账号与组织',
+    apps: '应用与 Machines',
+    billing: '账单与预算',
+    monitoring: '监控与流量',
+    operations: '任务与自动化',
+    proxies: '网络与代理',
+    explorer: 'API Explorer',
+    diagnostics: '自监控与设置',
+    logout: '退出登录',
+    refresh: '刷新',
+    syncNow: '立即同步',
+    setupTitle: '初始化 Fly Monitor 管理员',
+    loginTitle: '登录 Fly Monitor',
+    username: '用户名',
+    password: '密码',
+    setupBtn: '创建管理员并进入',
+    loginBtn: '登录',
+    runtimeCf: 'Cloudflare Native',
+    runtimeDocker: 'Docker Standalone',
+  },
+  en: {
+    brandSub: 'Multi-Account Ops Console',
+    navInfra: 'Infrastructure',
+    navOps: 'Operations',
+    overview: 'Overview',
+    accounts: 'Accounts & Orgs',
+    apps: 'Apps & Machines',
+    billing: 'Billing & Budgets',
+    monitoring: 'Monitoring & Traffic',
+    operations: 'Jobs & Automation',
+    proxies: 'Network & Proxies',
+    explorer: 'API Explorer',
+    diagnostics: 'Diagnostics & Settings',
+    logout: 'Sign Out',
+    refresh: 'Refresh',
+    syncNow: 'Sync Now',
+    setupTitle: 'Initialize Fly Monitor Admin',
+    loginTitle: 'Sign in to Fly Monitor',
+    username: 'Username',
+    password: 'Password',
+    setupBtn: 'Create Admin & Continue',
+    loginBtn: 'Sign In',
+    runtimeCf: 'Cloudflare Native',
+    runtimeDocker: 'Docker Standalone',
+  },
+};
+
+export function t(locale: Locale, key: string): string {
+  return DICT[locale]?.[key] ?? DICT.en[key] ?? key;
+}
