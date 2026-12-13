@@ -46,6 +46,7 @@ export interface TransportRequest {
   body?: string | Uint8Array;
   timeoutMs?: number;
   maxResponseBytes?: number;
+  reserveSubrequests?: (count: number) => void;
   signal?: AbortSignal;
   proxy?: ProxyConfig | null;
 }
@@ -87,5 +88,6 @@ export interface RuntimeContext {
   budget: ResourceBudgetConfig;
   masterEncryptionKey: string;
   sessionSecret: string;
+  bootstrapToken?: string;
   getDiagnostics(jobStats: { pending: number; running: number; failed24h: number }, budgetStats: { dbWritesToday: number; degradedMode: boolean }): Promise<SelfDiagnostics>;
 }

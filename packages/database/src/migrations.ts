@@ -6,7 +6,7 @@ export interface Migration {
   sql: string;
 }
 
-export const LATEST_SCHEMA_VERSION = '0003';
+export const LATEST_SCHEMA_VERSION = '0006';
 
 export const MIGRATIONS: Migration[] = [
   {
@@ -403,6 +403,36 @@ CREATE INDEX IF NOT EXISTS idx_system_logs_created ON system_logs(created_at DES
 CREATE INDEX IF NOT EXISTS idx_system_logs_level_created ON system_logs(level, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_system_logs_category_created ON system_logs(category, created_at DESC);
 `,
+  },
+  {
+    version: '0004',
+    name: 'account_sync_progress',
+    sql: `CREATE TABLE IF NOT EXISTS account_sync_progress (
+  account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+  generation TEXT NOT NULL,
+  org_slug TEXT,
+  next_app_name TEXT,
+  scan_error TEXT
+);`,
+  },
+  {
+    version: '0005',
+    name: 'login_rate_limits',
+    sql: `CREATE TABLE IF NOT EXISTS login_rate_limits (key TEXT PRIMARY KEY, minute INTEGER NOT NULL, hits INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_login_rate_limits_minute ON login_rate_limits(minute);`,
+  },
+  {
+    version: '0006',
+    name: 'backup_restore_parts',
+    sql: `CREATE TABLE IF NOT EXISTS backup_restore_parts (
+  owner_id TEXT NOT NULL,
+  upload_id TEXT NOT NULL,
+  part_index INTEGER NOT NULL,
+  payload TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  PRIMARY KEY (owner_id, upload_id, part_index)
+);
+CREATE INDEX IF NOT EXISTS idx_backup_restore_parts_created ON backup_restore_parts(created_at);`,
   },
 ];
 

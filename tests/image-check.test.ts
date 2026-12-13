@@ -259,6 +259,7 @@ describe('Automated image update detection, Telegram notification & rolling auto
       budget: DOCKER_DEFAULT_BUDGET,
       masterEncryptionKey: 'test-master-key-0123456789abcdef',
       sessionSecret: 'test-session-secret-0123456789abcdef',
+      bootstrapToken: 'test-bootstrap-token-use-only-in-tests',
       getDiagnostics: (jobStats, budgetStats) => monitor.collect(db, cache, DOCKER_DEFAULT_BUDGET, jobStats, budgetStats),
     };
 
@@ -270,7 +271,7 @@ describe('Automated image update detection, Telegram notification & rolling auto
     const setupRes = await app.request('/api/v1/auth/setup', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: 'admin', password: 'StrongPassword123!' }),
+      body: JSON.stringify({ username: 'admin', password: 'StrongPassword123!', bootstrapToken: runtime.bootstrapToken }),
     });
     expect(setupRes.status).toBe(201);
     cookie = (setupRes.headers.get('set-cookie') ?? '').split(';')[0]!;
@@ -303,6 +304,31 @@ describe('Automated image update detection, Telegram notification & rolling auto
   afterEach(async () => {
     monitor.stop();
     await db.close();
+  });
+
+  it('applies rule scope before limiting the batch and resumes a global scan', async () => {
+    const engine = createCoreApp({
+      ...runtime, budget: { ...runtime.budget, maxRecordsPerBatch: 1 },
+    }).imageUpdate;
+    await db.execute(
+      "INSERT INTO automation_rules (id, name, rule_type, scope_type, condition_json) VALUES (?, ?, 'auto_image_update', ?, ?)",
+      ['scoped', 'Scoped', 'app', JSON.stringify({ appNames: ['app-private'] })],
+    );
+    await db.execute("INSERT INTO automation_rules (id, name, rule_type, scope_type) VALUES ('global', 'Global', 'auto_image_update', 'all')");
+    expect(await engine.runImageCheckRule('scoped')).toMatchObject({ items: [{ appName: 'app-private' }] });
+    expect(await engine.runImageCheckRule('global')).toMatchObject({ items: [{ appName: 'app-new' }] });
+    expect(await engine.runImageCheckRule('global')).toMatchObject({ items: [{ appName: 'app-same' }] });
+  });
+
+  it('falls back to in-app delivery when configured channels do not match the event', async () => {
+    await db.execute(
+      "INSERT INTO notification_channels (id, name, channel_type, config_enc, event_types) VALUES ('unrelated', 'Other', 'telegram', 'unused', ?)",
+      [JSON.stringify(['unrelated.event'])],
+    );
+    const { notifications } = createCoreApp(runtime);
+    const event = { eventType: 'image.update', severity: 'info' as const, title: 'Update', body: 'New image', preferTelegram: true };
+    expect(await notifications.dispatch(event)).toMatchObject({ sent: 1, failed: 0 });
+    expect(await notifications.dispatch({ ...event, channelIds: ['unrelated'] })).toMatchObject({ sent: 0, failed: 1 });
   });
 
   it('validates Telegram & webhook notification channel credentials and supports single-channel test send', async () => {
@@ -667,8 +693,8 @@ describe('Automated image update detection, Telegram notification & rolling auto
     expect(byApp['app-new']).toBe('skipped_conflict');
     // 2. All-stopped app not started
     expect(byApp['app-stopped']).toBe('skipped_stopped');
-    expect(state.telegramCalls[0]?.body.text).toContain('应用 app-stopped 有新镜像，已跳过自动更新');
-    expect(state.telegramCalls[0]?.body.text).toContain('应用已停止，跳过更新以保留停止或自动停止状态。');
+    const stoppedNotification = state.telegramCalls.find((call) => call.body.text.includes('应用 app-stopped 有新镜像，已跳过自动更新'));
+    expect(stoppedNotification?.body.text).toContain('应用已停止，跳过更新以保留停止或自动停止状态。');
     // 3. Mixed app updates started machine normally and sets skip_launch: true on stopped machine
     expect(byApp['app-mixed']).toBe('updated');
     const mixCall1 = state.updateMachineCalls.find((c) => c.machineId === 'm-mix-1');

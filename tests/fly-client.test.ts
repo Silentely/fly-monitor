@@ -148,6 +148,7 @@ describe('FlyApiClient & Live-Verified Edge Cases', () => {
       budget: DOCKER_DEFAULT_BUDGET,
       masterEncryptionKey: 'live-edge-test-master-key-32-chars!!',
       sessionSecret: 'live-edge-test-session-secret-32-ch!',
+      bootstrapToken: 'test-bootstrap-token-use-only-in-tests',
       getDiagnostics: (j, b) => selfMonitor.collect(db, cache, DOCKER_DEFAULT_BUDGET, j, b),
     };
 
@@ -156,7 +157,7 @@ describe('FlyApiClient & Live-Verified Edge Cases', () => {
       const setup = await app.request('/api/v1/auth/setup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: 'admin', password: 'StrongPassword123!' }),
+        body: JSON.stringify({ username: 'admin', password: 'StrongPassword123!', bootstrapToken: runtime.bootstrapToken }),
       });
       const cookie = setup.headers.get('set-cookie')!.split(';')[0]!;
 

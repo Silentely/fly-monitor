@@ -141,6 +141,7 @@ cp .env.example .env
 # 2. 生成强随机密钥（>= 32 字符）并写入 .env
 openssl rand -hex 32   # -> MASTER_ENCRYPTION_KEY
 openssl rand -hex 32   # -> SESSION_SECRET
+openssl rand -hex 32   # -> BOOTSTRAP_TOKEN，仅首次初始化使用
 
 # 3. 构建并启动容器
 docker compose up -d --build
@@ -153,7 +154,7 @@ curl http://localhost:8080/healthz
 curl http://localhost:8080/readyz
 ```
 
-浏览器打开 **`http://localhost:8080`** 完成首次管理员账号初始化。
+浏览器打开 **`http://localhost:8080`**，输入初始化令牌并创建管理员账号。完成后移除令牌配置。
 
 ---
 
@@ -179,6 +180,7 @@ npx wrangler deploy
 # 5. 配置加密运行时密钥（切勿提交至 Git）
 npx wrangler secret put MASTER_ENCRYPTION_KEY
 npx wrangler secret put SESSION_SECRET
+npx wrangler secret put BOOTSTRAP_TOKEN
 ```
 
 将下列示例域名替换为实际 Worker 域名。
@@ -188,7 +190,7 @@ curl https://your-worker.your-subdomain.workers.dev/healthz
 curl https://your-worker.your-subdomain.workers.dev/readyz
 ```
 
-在浏览器中打开你的 Worker URL， 初始化管理员并接入你的第一个 Fly.io Token。
+在浏览器中打开 Worker URL，输入初始化令牌并创建管理员账号。完成后移除该令牌。
 
 ---
 
@@ -198,6 +200,7 @@ curl https://your-worker.your-subdomain.workers.dev/readyz
 |---|---|---|---|
 | `MASTER_ENCRYPTION_KEY` | **必填** | 全部 | 主加密密钥（至少 16 字符，推荐 32 字节 hex），用于 AES-256-GCM 凭据与备份加密。**还原旧备份时需要原密钥。** |
 | `SESSION_SECRET` | **必填** | 全部 | HMAC-SHA256 会话 Cookie 签名密钥（至少 16 字符，推荐 32 字节 hex）。 |
+| `BOOTSTRAP_TOKEN` | 仅首次初始化必填 | 全部 | 单独生成的一次性管理员初始化令牌，至少 32 字符。 |
 | `PORT` | 可选 | Docker | HTTP 监听端口（默认 `8080`）。 |
 | `DATA_DIR` | 可选 | Docker | SQLite 持久化存储目录（默认 `/data`）。 |
 | `NODE_OPTIONS` | 可选 | Docker | 低内存容器堆上限（Docker 镜像默认 `--max-old-space-size=160`）。 |

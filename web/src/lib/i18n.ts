@@ -52,6 +52,7 @@ const EN_DICT = {
 
   // Auth
   setupTitle: 'Initialize Fly Monitor Admin',
+  bootstrapToken: 'Deployment setup token',
   loginTitle: 'Sign in to Fly Monitor',
   loginDesc: 'Sign in with your administrator credentials.',
   setupDesc: 'First launch: create your local administrator account (min 8 chars, hashed with PBKDF2-SHA256).',
@@ -105,6 +106,7 @@ const EN_DICT = {
   accountsSavedMsg: 'Account saved with AES-256-GCM encryption. Click Verify or Sync to connect.',
   accountsVerifyDone: 'Verify completed: {detail}',
   accountsSyncDone: 'Sync completed: {detail}',
+  accountsSyncPartial: 'Partial sync saved. The next sync will resume from this point.',
   accountsDeleteConfirm: 'Remove "{name}" from Fly Monitor? (Only deletes local config; remote Fly.io resources remain untouched)',
   accountsColAccount: 'Account',
   accountsColOrgs: 'Organizations',
@@ -236,6 +238,7 @@ const EN_DICT = {
   billingColConfidence: 'Confidence',
   billingEmpty: 'No billing snapshots synced yet. Add an account and sync billing to view official figures.',
   billingSyncedTime: 'Synced {time}',
+  billingAttemptTime: 'Last attempt {time}',
   billingBilledByParent: 'Billed by Parent',
   billingEstExhausted: 'Est. exhausted: {date}',
   billingSyncBtn: 'Sync',
@@ -665,6 +668,7 @@ const ZH_DICT: Record<TranslationKey, string> = {
 
   // Auth
   setupTitle: '初始化 Fly Monitor 管理员',
+  bootstrapToken: '部署初始化令牌',
   loginTitle: '登录 Fly Monitor',
   loginDesc: '使用管理员账号登录多账号基础设施控制台。',
   setupDesc: '首次启动：请创建本地管理员账号（密码至少 8 位，使用 PBKDF2-SHA256 哈希存储）。',
@@ -718,6 +722,7 @@ const ZH_DICT: Record<TranslationKey, string> = {
   accountsSavedMsg: '账号已通过 AES-256-GCM 加密保存，点击「验证」或「同步」开始连接。',
   accountsVerifyDone: '验证完成：{detail}',
   accountsSyncDone: '同步完成：{detail}',
+  accountsSyncPartial: '已保存部分同步结果。下一次同步会从此处继续。',
   accountsDeleteConfirm: '确定从 Fly Monitor 中移除「{name}」吗？（仅删除本地配置，不影响远端 Fly.io 资源）',
   accountsColAccount: '账号',
   accountsColOrgs: '组织',
@@ -849,6 +854,7 @@ const ZH_DICT: Record<TranslationKey, string> = {
   billingColConfidence: '数据可信度',
   billingEmpty: '尚未同步账单快照。请添加账号并同步账单以查看官方数据。',
   billingSyncedTime: '同步于 {time}',
+  billingAttemptTime: '最近尝试于 {time}',
   billingBilledByParent: '由父组织统一计费',
   billingEstExhausted: '预计耗尽：{date}',
   billingSyncBtn: '同步',

@@ -32,6 +32,7 @@ export interface EnqueueJobInput {
   payload?: Record<string, unknown>;
   maxAttempts?: number;
   runAfter?: string;
+  coalesce?: boolean;
 }
 
 export class NotificationService {
@@ -113,6 +114,7 @@ export class NotificationService {
     dedupKey?: string;
     accountId?: string | null;
     channelIds?: string[];
+    preferTelegram?: boolean;
     cooldownOverrideSec?: number;
   }): Promise<{
     sent: number;
@@ -134,14 +136,23 @@ export class NotificationService {
         ? new Set(event.channelIds.map((id) => String(id).trim()).filter(Boolean))
         : null;
 
-    const channels = requestedIds
-      ? allChannels.filter((ch) => requestedIds.has(ch.id))
-      : allChannels;
+    const eligible = allChannels.filter((channel) => {
+      if (requestedIds && !requestedIds.has(channel.id)) return false;
+      if (channel.account_id && channel.account_id !== event.accountId) return false;
+      const types = safeJsonParse<string[]>(channel.event_types, ['*']);
+      return types.includes('*') || types.includes(event.eventType);
+    });
+    const telegramChannels = !requestedIds && event.preferTelegram
+      ? eligible.filter((channel) => channel.channel_type === 'telegram') : [];
+    const channels = telegramChannels.length ? telegramChannels : eligible;
 
     let sent = 0;
     let suppressed = 0;
     let failed = 0;
     const errors: Array<{ channelId: string; channelType: string; message: string }> = [];
+    if (!channels.length && requestedIds) {
+      return { sent, suppressed, failed: 1, errors: [{ channelId: '', channelType: '', message: 'No eligible notification channel' }] };
+    }
 
     // Always store an in-app notification record if no external channel configured (when no specific channelIds forced)
     if (channels.length === 0 && !requestedIds) {
@@ -166,10 +177,6 @@ export class NotificationService {
     }
 
     for (const ch of channels) {
-      if (ch.account_id && event.accountId && ch.account_id !== event.accountId) continue;
-      const types = safeJsonParse<string[]>(ch.event_types, ['*']);
-      if (!types.includes('*') && !types.includes(event.eventType)) continue;
-
       const effectiveCooldown =
         event.cooldownOverrideSec !== undefined
           ? Math.max(0, event.cooldownOverrideSec)
@@ -303,6 +310,10 @@ export const DEFAULT_JOB_LEASE_MS: Record<string, number> = {
   retention_cleanup: 120_000,
 };
 
+const JOB_DB_NOW = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
+const JOB_DB_TIME_AFTER = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?)";
+const ACTIVE_LEASE = `id = ? AND status = 'running' AND lease_owner = ? AND lease_expires_at > ${JOB_DB_NOW}`;
+
 export interface JobEngineOptions {
   leaseTtlByType?: Record<string, number>;
   defaultLeaseMs?: number;
@@ -318,7 +329,6 @@ export class PersistentJobEngine {
   private readonly monitoring?: MonitoringService;
   private readonly imageUpdate?: ImageUpdateService;
   private readonly systemLogs?: SystemLogService;
-  private readonly workerId = generateId('wrk');
   private readonly leaseTtlByType: Record<string, number>;
   private readonly defaultLeaseMs: number;
   private readonly leaseRenewIntervalMs?: number;
@@ -352,17 +362,14 @@ export class PersistentJobEngine {
     return this.defaultLeaseMs;
   }
 
-  async renewLease(jobId: string, leaseMs: number): Promise<boolean> {
-    const now = nowIso();
-    const nextLeaseUntil = new Date(Date.now() + leaseMs).toISOString();
+  private async renewLease(jobId: string, leaseToken: string, leaseMs: number): Promise<void> {
     const res = await this.runtime.db.execute(
       `UPDATE jobs
-       SET lease_expires_at = ?, updated_at = ?
-       WHERE id = ? AND status = 'running' AND lease_owner = ?`,
-      [nextLeaseUntil, now, jobId, this.workerId],
+       SET lease_expires_at = ${JOB_DB_TIME_AFTER}, updated_at = ${JOB_DB_NOW}
+       WHERE ${ACTIVE_LEASE}`,
+      [`+${leaseMs / 1000} seconds`, jobId, leaseToken],
     );
     if (res.changes > 0) this.budget.recordDbWrite(1);
-    return res.changes > 0;
   }
 
   async enqueue(input: EnqueueJobInput): Promise<{ id: string; deduplicated: boolean }> {
@@ -376,11 +383,15 @@ export class PersistentJobEngine {
 
     const id = generateId('job');
     const now = nowIso();
-    await this.runtime.db.execute(
+    const inserted = await this.runtime.db.execute(
       `INSERT INTO jobs (
          id, job_type, scope_key, idempotency_key, priority, status, payload_json,
          max_attempts, run_after, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
+       ) SELECT ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?
+         WHERE NOT EXISTS (
+           SELECT 1 FROM jobs WHERE ? = 1 AND job_type = ? AND scope_key = ?
+           AND status IN ('pending', 'running', 'retry_scheduled')
+         ) ON CONFLICT(idempotency_key) DO NOTHING`,
       [
         id,
         input.jobType,
@@ -392,23 +403,33 @@ export class PersistentJobEngine {
         input.runAfter ?? now,
         now,
         now,
+        input.coalesce ? 1 : 0,
+        input.jobType,
+        input.scopeKey ?? null,
       ],
     );
+    if (!inserted.changes) {
+      const existing = await this.runtime.db.queryOne<{ id: string }>(
+        `SELECT id FROM jobs WHERE idempotency_key = ? OR (
+           job_type = ? AND scope_key = ? AND status IN ('pending', 'running', 'retry_scheduled')
+         ) LIMIT 1`,
+        [input.idempotencyKey ?? null, input.jobType, input.scopeKey ?? null],
+      );
+      return { id: existing?.id ?? id, deduplicated: true };
+    }
     this.budget.recordDbWrite(1);
     return { id, deduplicated: false };
   }
 
   async recoverExpiredLeases(): Promise<number> {
-    const now = nowIso();
     const res = await this.runtime.db.execute(
       `UPDATE jobs
        SET status = CASE WHEN attempts >= max_attempts THEN 'expired' ELSE 'retry_scheduled' END,
            lease_owner = NULL,
            lease_expires_at = NULL,
            error_message = COALESCE(error_message, 'Lease expired before completion'),
-           updated_at = ?
-       WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?`,
-      [now, now],
+           updated_at = ${JOB_DB_NOW}
+       WHERE status = 'running' AND lease_expires_at <= ${JOB_DB_NOW}`,
     );
     if (res.changes > 0) {
       this.budget.recordDbWrite(1);
@@ -438,7 +459,7 @@ export class PersistentJobEngine {
       `SELECT id, job_type, scope_key, payload_json, attempts, max_attempts
        FROM jobs
        WHERE status IN ('pending', 'retry_scheduled') AND run_after <= ?
-       ORDER BY priority ASC, created_at ASC
+       ORDER BY priority - MAX(0, (unixepoch('now') - unixepoch(run_after)) / 15), created_at ASC
        LIMIT ?`,
       [now, maxJobs],
     );
@@ -446,22 +467,18 @@ export class PersistentJobEngine {
     let processed = 0;
     try {
       for (const job of candidates) {
-        // Single-resource mutex check
-        if (job.scope_key) {
-          const runningSameScope = await this.runtime.db.queryOne<{ id: string }>(
-            `SELECT id FROM jobs WHERE scope_key = ? AND status = 'running' AND id != ? LIMIT 1`,
-            [job.scope_key, job.id],
-          );
-          if (runningSameScope) continue;
-        }
-
         const leaseMs = this.getLeaseDurationMs(job.job_type);
-        const leaseUntil = new Date(Date.now() + leaseMs).toISOString();
+        const leaseToken = generateId('lease');
+        // Check scope and the selected attempt inside the same write that claims the lease.
         const claimed = await this.runtime.db.execute(
-          `UPDATE jobs SET status = 'running', lease_owner = ?, lease_expires_at = ?,
-             attempts = attempts + 1, started_at = COALESCE(started_at, ?), updated_at = ?
-           WHERE id = ? AND status IN ('pending', 'retry_scheduled')`,
-          [this.workerId, leaseUntil, now, now, job.id],
+          `UPDATE jobs SET status = 'running', lease_owner = ?, lease_expires_at = ${JOB_DB_TIME_AFTER},
+             attempts = attempts + 1, started_at = COALESCE(started_at, ${JOB_DB_NOW}), updated_at = ${JOB_DB_NOW}
+           WHERE id = ? AND status IN ('pending', 'retry_scheduled') AND attempts = ? AND run_after <= ${JOB_DB_NOW}
+             AND NOT EXISTS (
+               SELECT 1 FROM jobs AS active
+               WHERE active.scope_key = NULLIF(jobs.scope_key, '') AND active.status = 'running'
+             )`,
+          [leaseToken, `+${leaseMs / 1000} seconds`, job.id, job.attempts],
         );
         if (claimed.changes === 0) continue;
         this.budget.recordDbWrite(1);
@@ -472,7 +489,7 @@ export class PersistentJobEngine {
         let heartbeat: ReturnType<typeof setInterval> | null = null;
         if (renewEveryMs > 0) {
           heartbeat = setInterval(() => {
-            void this.renewLease(job.id, leaseMs).catch(() => {});
+            void this.renewLease(job.id, leaseToken, leaseMs).catch(() => {});
           }, renewEveryMs);
           if (typeof heartbeat === 'object' && 'unref' in heartbeat && typeof heartbeat.unref === 'function') {
             heartbeat.unref();
@@ -482,24 +499,25 @@ export class PersistentJobEngine {
         try {
           const payload = safeJsonParse<Record<string, unknown>>(job.payload_json, {});
           const result = await this.executeJob(job.job_type, payload);
-          await this.runtime.db.execute(
+          const completed = await this.runtime.db.execute(
             `UPDATE jobs SET status = 'succeeded', result_json = ?, lease_owner = NULL,
-               lease_expires_at = NULL, finished_at = ?, updated_at = ?
-             WHERE id = ?`,
-            [JSON.stringify(result), nowIso(), nowIso(), job.id],
+               lease_expires_at = NULL, finished_at = ${JOB_DB_NOW}, updated_at = ${JOB_DB_NOW}
+             WHERE ${ACTIVE_LEASE}`,
+            [JSON.stringify(result), job.id, leaseToken],
           );
-          this.budget.recordDbWrite(1);
+          if (completed.changes > 0) this.budget.recordDbWrite(1);
         } catch (err) {
           const rawMsg = err instanceof Error ? err.message : String(err);
           const msg = redactSensitiveText(rawMsg).slice(0, 500);
           const nextStatus: JobStatus = job.attempts + 1 >= job.max_attempts ? 'failed' : 'retry_scheduled';
           const backoffMs = Math.min(300_000, 15_000 * Math.pow(2, job.attempts));
-          await this.runtime.db.execute(
+          const failed = await this.runtime.db.execute(
             `UPDATE jobs SET status = ?, error_message = ?, lease_owner = NULL, lease_expires_at = NULL,
-               run_after = ?, updated_at = ?
-             WHERE id = ?`,
-            [nextStatus, msg, new Date(Date.now() + backoffMs).toISOString(), nowIso(), job.id],
+               run_after = ${JOB_DB_TIME_AFTER}, updated_at = ${JOB_DB_NOW}
+             WHERE ${ACTIVE_LEASE}`,
+            [nextStatus, msg, `+${backoffMs / 1000} seconds`, job.id, leaseToken],
           );
+          if (failed.changes === 0) continue;
           this.budget.recordDbWrite(1);
           await this.systemLogs?.error('jobs', `Job "${job.job_type}" (${job.id}) ${nextStatus}: ${msg}`, {
             accountId: typeof payloadAccountId(job.payload_json) === 'string' ? payloadAccountId(job.payload_json) : null,
@@ -530,7 +548,9 @@ export class PersistentJobEngine {
       return this.sync.syncAccount(accountId);
     }
     if (jobType === 'billing_sync') {
-      return this.billing.syncOrganizationBilling(String(payload.accountId ?? ''), String(payload.orgSlug ?? ''));
+      const result = await this.billing.syncOrganizationBilling(String(payload.accountId ?? ''), String(payload.orgSlug ?? ''));
+      if (!result.ok) throw new AppError('UPSTREAM_ERROR', result.error ?? 'Billing sync failed', 502);
+      return result;
     }
     if (jobType === 'metrics_sync') {
       if (!this.monitoring) {
@@ -565,20 +585,30 @@ export class PersistentJobEngine {
       id: string;
       sync_interval_sec: number;
       last_synced_at: string | null;
-    }>('SELECT id, sync_interval_sec, last_synced_at FROM accounts WHERE enabled = 1');
+      continuation: string | null;
+    }>(`SELECT a.id, a.sync_interval_sec, a.last_synced_at, p.generation AS continuation
+        FROM accounts a
+        LEFT JOIN account_sync_progress p ON p.account_id = a.id AND p.org_slug IS NOT NULL
+        WHERE a.enabled = 1 AND NOT EXISTS (
+          SELECT 1 FROM jobs j WHERE j.scope_key = 'account:' || a.id
+            AND j.job_type = 'account_sync' AND j.status IN ('pending', 'running', 'retry_scheduled')
+        )`);
 
     let enqueued = 0;
     const nowMs = Date.now();
     for (const acc of accounts) {
       if (maxEnqueue !== undefined && enqueued >= maxEnqueue) break;
       const lastMs = acc.last_synced_at ? new Date(acc.last_synced_at).getTime() : 0;
-      if (nowMs - lastMs >= acc.sync_interval_sec * 1000) {
+      if (acc.continuation || nowMs - lastMs >= acc.sync_interval_sec * 1000) {
         const bucket = Math.floor(nowMs / (acc.sync_interval_sec * 1000));
         const res = await this.enqueue({
           jobType: 'account_sync',
           scopeKey: `account:${acc.id}`,
-          idempotencyKey: `sync:${acc.id}:${bucket}`,
+          idempotencyKey: acc.continuation
+            ? `sync:${acc.id}:continue:${acc.continuation}:${bucket}`
+            : `sync:${acc.id}:${bucket}`,
           priority: 50,
+          coalesce: true,
           payload: { accountId: acc.id },
         });
         if (!res.deduplicated) enqueued++;
@@ -605,7 +635,10 @@ export class PersistentJobEngine {
        FROM organizations o
        JOIN account_organizations ao ON ao.organization_id = o.id
        JOIN accounts a ON a.id = ao.account_id
-       WHERE a.enabled = 1
+       WHERE a.enabled = 1 AND NOT EXISTS (
+         SELECT 1 FROM jobs j WHERE j.scope_key = 'billing:' || o.fly_org_slug
+           AND j.job_type = 'billing_sync' AND j.status IN ('pending', 'running', 'retry_scheduled')
+       )
        ORDER BY CASE WHEN o.primary_account_id = a.id THEN 0 ELSE 1 END, ao.is_primary DESC, a.created_at ASC`,
     );
 
@@ -627,6 +660,7 @@ export class PersistentJobEngine {
           scopeKey: `billing:${row.org_slug}`,
           idempotencyKey: `billing:${row.org_slug}:${bucket}`,
           priority: 55,
+          coalesce: true,
           payload: { accountId: row.account_id, orgSlug: row.org_slug },
         });
         if (!res.deduplicated) enqueued++;
@@ -653,7 +687,10 @@ export class PersistentJobEngine {
          (SELECT MAX(m.created_at) FROM metrics_aggregates m WHERE m.org_slug = s.org_slug) AS last_metrics_synced_at
        FROM apps_snapshot s
        JOIN accounts a ON a.id = s.account_id
-       WHERE a.enabled = 1
+       WHERE a.enabled = 1 AND NOT EXISTS (
+         SELECT 1 FROM jobs j WHERE j.scope_key = 'metrics:' || s.org_slug
+           AND j.job_type = 'metrics_sync' AND j.status IN ('pending', 'running', 'retry_scheduled')
+       )
        GROUP BY s.org_slug`,
     );
 
@@ -669,6 +706,7 @@ export class PersistentJobEngine {
           scopeKey: `metrics:${row.org_slug}`,
           idempotencyKey: `metrics:${row.org_slug}:${bucket}`,
           priority: 60,
+          coalesce: true,
           payload: { accountId: row.account_id, orgSlug: row.org_slug, bucketMinutes },
         });
         if (!res.deduplicated) enqueued++;
@@ -683,7 +721,11 @@ export class PersistentJobEngine {
     if (maxEnqueue !== undefined && maxEnqueue <= 0) return 0;
 
     const rules = await this.runtime.db.query<ImageCheckRuleRow>(
-      `SELECT * FROM automation_rules WHERE enabled = 1 AND rule_type = 'auto_image_update'`,
+      `SELECT * FROM automation_rules a WHERE a.enabled = 1 AND a.rule_type = 'auto_image_update'
+       AND NOT EXISTS (
+         SELECT 1 FROM jobs j WHERE j.scope_key = 'image_check:' || a.id
+           AND j.job_type = 'image_check' AND j.status IN ('pending', 'running', 'retry_scheduled')
+       )`,
     );
 
     const nowMs = Date.now();
@@ -699,6 +741,7 @@ export class PersistentJobEngine {
           scopeKey: `image_check:${row.id}`,
           idempotencyKey: `image_check:${row.id}:${bucket}`,
           priority: 65,
+          coalesce: true,
           payload: { ruleId: row.id },
         });
         if (!res.deduplicated) enqueued++;
@@ -715,6 +758,7 @@ export class PersistentJobEngine {
       scopeKey: 'system:retention',
       idempotencyKey: `retention:${dayKey}`,
       priority: 90,
+      coalesce: true,
       payload: {},
     });
     return res.deduplicated ? 0 : 1;
@@ -808,13 +852,15 @@ export class PersistentJobEngine {
     };
   }
 
-  async getStats(): Promise<{ pending: number; running: number; failed24h: number }> {
+  async getStats(): Promise<{ pending: number; running: number; failed24h: number; oldestReadyAgeSec: number | null }> {
     const since24h = new Date(Date.now() - 86_400_000).toISOString();
-    const row = await this.runtime.db.queryOne<{ pending: number; running: number; failed24h: number }>(
+    const row = await this.runtime.db.queryOne<{ pending: number; running: number; failed24h: number; oldestReadyAgeSec: number | null }>(
       `SELECT
          SUM(CASE WHEN status IN ('pending', 'retry_scheduled', 'waiting') THEN 1 ELSE 0 END) AS pending,
          SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS running,
-         SUM(CASE WHEN status = 'failed' AND updated_at >= ? THEN 1 ELSE 0 END) AS failed24h
+         SUM(CASE WHEN status = 'failed' AND updated_at >= ? THEN 1 ELSE 0 END) AS failed24h,
+         MAX(CASE WHEN status IN ('pending', 'retry_scheduled') AND run_after <= ${JOB_DB_NOW}
+             THEN unixepoch('now') - unixepoch(run_after) END) AS oldestReadyAgeSec
        FROM jobs`,
       [since24h],
     );
@@ -822,6 +868,7 @@ export class PersistentJobEngine {
       pending: Number(row?.pending ?? 0),
       running: Number(row?.running ?? 0),
       failed24h: Number(row?.failed24h ?? 0),
+      oldestReadyAgeSec: row?.oldestReadyAgeSec ?? null,
     };
   }
 }

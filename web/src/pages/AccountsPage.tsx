@@ -85,9 +85,11 @@ export function AccountsPage({ locale }: { locale: Locale }) {
     try {
       const res = await apiRequest<Record<string, unknown>>(`/api/v1/accounts/${id}/${action}`, { method: 'POST' });
       const detail = JSON.stringify(res).slice(0, 180);
+      const message = action === 'verify' ? 'accountsVerifyDone'
+        : res.partial === true ? 'accountsSyncPartial' : 'accountsSyncDone';
       setFeedback({
         type: 'info',
-        text: t(locale, action === 'verify' ? 'accountsVerifyDone' : 'accountsSyncDone', { detail }),
+        text: t(locale, message, { detail }),
       });
       await load();
     } catch (err) {

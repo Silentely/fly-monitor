@@ -21,3 +21,7 @@ jobs:
       - run: pnpm run build
       - run: pnpm run typecheck
       - run: pnpm test
+      - run: pnpm exec wrangler deploy --dry-run
+      - run: bash scripts/smoke-runtime.sh worker
+      - run: docker build -t fly-monitor:ci .
+      - run: bash scripts/smoke-runtime.sh docker fly-monitor:ci

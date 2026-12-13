@@ -1,7 +1,10 @@
 import {
+  AppError,
   generateId,
   nowIso,
   sha256Hex,
+  type AccountTransport,
+  type BatchStatement,
   type RuntimeContext,
 } from '@fly-monitor/shared';
 import type { AccountService } from './accounts.js';
@@ -19,6 +22,20 @@ export interface SyncAccountResult {
   volumesDeleted: number;
   dbWritesSkipped: number;
   errors: string[];
+  partial: boolean;
+}
+
+interface SyncCursor {
+  org_slug: string;
+  next_app_name: string | null;
+}
+
+// Leave headroom in the Workers Free allowance of 50 external subrequests.
+const WORKER_SYNC_SUBREQUESTS = 45;
+class SyncSubrequestBudgetError extends AppError {
+  constructor() {
+    super('BUDGET_EXCEEDED', 'Account sync has reached its outbound request budget', 429);
+  }
 }
 
 const SENSITIVE_ENV_KEY_RE = /(?:pass|pwd|secret|token|key|private|credential|auth)/i;
@@ -69,9 +86,25 @@ export class ResourceSyncEngine {
           volumesDeleted: 0,
           dbWritesSkipped: 0,
           errors: [],
+          partial: false,
         };
 
-        const { client, account } = await this.accounts.createFlyClient(accountId);
+        let remainingSubrequests = WORKER_SYNC_SUBREQUESTS;
+        const baseTransport = this.runtime.transport;
+        const transport: AccountTransport = this.runtime.capabilities.runtime === 'cloudflare'
+          ? {
+              supportedProtocols: baseTransport.supportedProtocols,
+              testProxy: baseTransport.testProxy.bind(baseTransport),
+              request: (req) => baseTransport.request({
+                ...req,
+                reserveSubrequests: (count) => {
+                  if (count > remainingSubrequests) throw new SyncSubrequestBudgetError();
+                  remainingSubrequests -= count;
+                },
+              }),
+            }
+          : baseTransport;
+        const { client, account } = await this.accounts.createFlyClient(accountId, transport);
         if (!account.enabled) {
           result.errors.push('Account is disabled');
           await this.systemLogs?.warn('sync', `Skipped sync for disabled account "${account.name}"`, {
@@ -80,44 +113,53 @@ export class ResourceSyncEngine {
           return result;
         }
 
-        const orgs = await this.runtime.db.query<{ id: string; fly_org_slug: string }>(
+        const listOrganizations = () => this.runtime.db.query<{ id: string; fly_org_slug: string }>(
           `SELECT o.id, o.fly_org_slug
            FROM account_organizations ao
            JOIN organizations o ON o.id = ao.organization_id
-           WHERE ao.account_id = ?`,
+           WHERE ao.account_id = ?
+           ORDER BY o.fly_org_slug COLLATE BINARY`,
           [accountId],
         );
+        const progress = await this.runtime.db.queryOne<{
+          generation: string;
+          org_slug: string | null;
+          next_app_name: string | null;
+          scan_error: string | null;
+        }>('SELECT generation, org_slug, next_app_name, scan_error FROM account_sync_progress WHERE account_id = ?', [accountId]);
 
+        let orgs = await listOrganizations();
         if (orgs.length === 0) {
           try {
-            await this.accounts.verifyAccount(accountId);
+            await this.accounts.verifyAccount(accountId, transport);
+            orgs = await listOrganizations();
           } catch (err) {
             result.errors.push(err instanceof Error ? err.message : String(err));
             return result;
           }
         }
 
-        const refreshedOrgs = await this.runtime.db.query<{ id: string; fly_org_slug: string }>(
-          `SELECT o.id, o.fly_org_slug
-           FROM account_organizations ao
-           JOIN organizations o ON o.id = ao.organization_id
-           WHERE ao.account_id = ?`,
-          [accountId],
-        );
-
         let apiCalls = 0;
         const maxCalls = this.runtime.budget.maxApiRequestsPerTask;
-
-        for (const org of refreshedOrgs) {
-          if (apiCalls >= maxCalls) break;
-          result.orgsSynced++;
+        let next: SyncCursor | null = null;
+        orgLoop: for (const org of orgs) {
+          if (progress?.org_slug && org.fly_org_slug < progress.org_slug) continue;
+          next = {
+            org_slug: org.fly_org_slug,
+            next_app_name: org.fly_org_slug === progress?.org_slug ? progress.next_app_name : null,
+          };
+          if (apiCalls >= maxCalls || remainingSubrequests < 3) break;
           try {
             apiCalls++;
             const appsRes = await client.listApps(org.fly_org_slug);
-            const apps = appsRes.data.apps ?? [];
+            result.orgsSynced++;
+            const remoteApps = appsRes.data.apps ?? [];
+            const apps = remoteApps
+              .filter((app) => next?.next_app_name == null || app.name >= next.next_app_name)
+              .sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 
             // Reconcile deleted apps: remove local snapshots that no longer exist in Fly.io for this org
-            const remoteAppNames = new Set(apps.map((a) => a.name));
+            const remoteAppNames = new Set(remoteApps.map((a) => a.name));
             const localApps = await this.runtime.db.query<{ id: string; app_name: string }>(
               'SELECT id, app_name FROM apps_snapshot WHERE org_slug = ?',
               [org.fly_org_slug],
@@ -141,8 +183,9 @@ export class ResourceSyncEngine {
             }
 
             for (const app of apps) {
-              if (apiCalls >= maxCalls) break;
-              result.appsSynced++;
+              next.next_app_name = app.name;
+              // The cursor advances only after both requests and the snapshot batch.
+              if (apiCalls + 2 > maxCalls || remainingSubrequests < 6) break orgLoop;
 
               let machines: Array<Record<string, unknown>> = [];
               let volumes: Array<Record<string, unknown>> = [];
@@ -153,17 +196,17 @@ export class ResourceSyncEngine {
                 machines = (await client.listMachines(app.name)).data ?? [];
                 machinesFetched = true;
               } catch (err) {
+                if (err instanceof SyncSubrequestBudgetError) throw err;
                 result.errors.push(`machines(${app.name}): ${err instanceof Error ? err.message : String(err)}`);
               }
 
-              if (apiCalls < maxCalls) {
-                try {
-                  apiCalls++;
-                  volumes = (await client.listVolumes(app.name)).data ?? [];
-                  volumesFetched = true;
-                } catch {
-                  // Volumes may not be accessible or empty
-                }
+              try {
+                apiCalls++;
+                volumes = (await client.listVolumes(app.name)).data ?? [];
+                volumesFetched = true;
+              } catch (err) {
+                if (err instanceof SyncSubrequestBudgetError) throw err;
+                // Volumes may not be accessible for this token.
               }
 
               const runningCount = machines.filter((m) => m.state === 'started').length;
@@ -218,14 +261,14 @@ export class ResourceSyncEngine {
                 [org.fly_org_slug, app.name],
               );
 
-              const appSnapshotId = existingApp?.id ?? generateId('app');
+              const writes: BatchStatement[] = [];
               const now = nowIso();
 
               if (existingApp && existingApp.snapshot_hash === snapshotHash) {
                 result.dbWritesSkipped++;
               } else {
-                await this.runtime.db.execute(
-                  `INSERT INTO apps_snapshot (
+                writes.push({
+                  sql: `INSERT INTO apps_snapshot (
                      id, account_id, organization_id, org_slug, app_name, fly_app_id, status, hostname,
                      machine_count, running_machine_count, current_image, current_digest, regions,
                      process_groups, snapshot_hash, sync_state, last_synced_at, updated_at
@@ -242,8 +285,8 @@ export class ResourceSyncEngine {
                      sync_state = 'synced',
                      last_synced_at = excluded.last_synced_at,
                      updated_at = excluded.updated_at`,
-                  [
-                    appSnapshotId,
+                  params: [
+                    existingApp?.id ?? generateId('app'),
                     accountId,
                     org.id,
                     org.fly_org_slug,
@@ -261,13 +304,16 @@ export class ResourceSyncEngine {
                     now,
                     now,
                   ],
-                );
-                this.budget.recordDbWrite(1);
+                });
               }
 
               // Sync machines incrementally
+              const existingMachines = new Map(machines.length
+                ? (await this.runtime.db.query<{ machine_id: string; snapshot_hash: string | null }>(
+                    'SELECT machine_id, snapshot_hash FROM machines_snapshot WHERE app_name = ?', [app.name],
+                  )).map((row) => [row.machine_id, row])
+                : []);
               for (const m of machines) {
-                result.machinesSynced++;
                 const mId = String(m.id ?? '');
                 if (!mId) continue;
                 const cfg = (m.config ?? {}) as {
@@ -292,21 +338,18 @@ export class ResourceSyncEngine {
                 const mHash = await sha256Hex(
                   JSON.stringify({ state: m.state, region: m.region, image: cfg.image, digest: imgRef.digest, healthStatus }),
                 );
-                const existingM = await this.runtime.db.queryOne<{ snapshot_hash: string | null }>(
-                  'SELECT snapshot_hash FROM machines_snapshot WHERE app_name = ? AND machine_id = ?',
-                  [app.name, mId],
-                );
+                const existingM = existingMachines.get(mId);
                 if (existingM && existingM.snapshot_hash === mHash) {
                   result.dbWritesSkipped++;
                   continue;
                 }
-                await this.runtime.db.execute(
-                  `INSERT INTO machines_snapshot (
+                writes.push({
+                  sql: `INSERT INTO machines_snapshot (
                      id, app_snapshot_id, account_id, app_name, machine_id, name, state, region,
                      instance_id, private_ip, image_ref, image_digest, cpus, cpu_kind, memory_mb,
                      auto_stop, auto_start, process_group, health_status, config_json, snapshot_hash,
                      last_synced_at, updated_at
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ) VALUES (?, (SELECT id FROM apps_snapshot WHERE org_slug = ? AND app_name = ?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(app_name, machine_id) DO UPDATE SET
                      name = excluded.name,
                      state = excluded.state,
@@ -326,9 +369,10 @@ export class ResourceSyncEngine {
                      snapshot_hash = excluded.snapshot_hash,
                      last_synced_at = excluded.last_synced_at,
                      updated_at = excluded.updated_at`,
-                  [
+                  params: [
                     generateId('mch'),
-                    appSnapshotId,
+                    org.fly_org_slug,
+                    app.name,
                     accountId,
                     app.name,
                     mId,
@@ -351,8 +395,7 @@ export class ResourceSyncEngine {
                     now,
                     now,
                   ],
-                );
-                this.budget.recordDbWrite(1);
+                });
               }
 
               // Reconcile deleted machines when listMachines succeeded
@@ -372,8 +415,19 @@ export class ResourceSyncEngine {
               }
 
               // Sync volumes incrementally
+              const existingVolumes = new Map(volumes.length
+                ? (await this.runtime.db.query<{
+                    volume_id: string;
+                    state: string | null;
+                    size_gb: number;
+                    attached_machine_id: string | null;
+                    snapshot_retention: number | null;
+                  }>(
+                    'SELECT volume_id, state, size_gb, attached_machine_id, snapshot_retention FROM volumes_snapshot WHERE app_name = ?',
+                    [app.name],
+                  )).map((row) => [row.volume_id, row])
+                : []);
               for (const v of volumes) {
-                result.volumesSynced++;
                 const volId = String(v.id ?? '');
                 if (!volId) continue;
                 const volState = String(v.state ?? 'unknown');
@@ -381,15 +435,7 @@ export class ResourceSyncEngine {
                 const volAttached = v.attached_machine_id ? String(v.attached_machine_id) : null;
                 const volRetention = Number(v.snapshot_retention ?? 5);
 
-                const existingVol = await this.runtime.db.queryOne<{
-                  state: string | null;
-                  size_gb: number;
-                  attached_machine_id: string | null;
-                  snapshot_retention: number | null;
-                }>(
-                  'SELECT state, size_gb, attached_machine_id, snapshot_retention FROM volumes_snapshot WHERE app_name = ? AND volume_id = ?',
-                  [app.name, volId],
-                );
+                const existingVol = existingVolumes.get(volId);
                 if (
                   existingVol &&
                   existingVol.state === volState &&
@@ -401,8 +447,8 @@ export class ResourceSyncEngine {
                   continue;
                 }
 
-                await this.runtime.db.execute(
-                  `INSERT INTO volumes_snapshot (
+                writes.push({
+                  sql: `INSERT INTO volumes_snapshot (
                      id, account_id, app_name, volume_id, name, state, size_gb, region, zone,
                      encrypted, attached_machine_id, snapshot_retention, last_synced_at
                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -412,7 +458,7 @@ export class ResourceSyncEngine {
                      attached_machine_id = excluded.attached_machine_id,
                      snapshot_retention = excluded.snapshot_retention,
                      last_synced_at = excluded.last_synced_at`,
-                  [
+                  params: [
                     generateId('vol'),
                     accountId,
                     app.name,
@@ -427,8 +473,11 @@ export class ResourceSyncEngine {
                     volRetention,
                     now,
                   ],
-                );
-                this.budget.recordDbWrite(1);
+                });
+              }
+              if (writes.length) {
+                await this.runtime.db.batch(writes);
+                this.budget.recordDbWrite(writes.length);
               }
 
               // Reconcile deleted volumes when listVolumes succeeded
@@ -446,29 +495,46 @@ export class ResourceSyncEngine {
                   }
                 }
               }
+
+              result.appsSynced++;
+              result.machinesSynced += machines.length;
+              result.volumesSynced += volumes.length;
             }
           } catch (err) {
+            if (err instanceof SyncSubrequestBudgetError) break;
             result.errors.push(`org(${org.fly_org_slug}): ${err instanceof Error ? err.message : String(err)}`);
           }
+          next = null;
         }
 
+        result.partial = next !== null;
         const now = nowIso();
-        await this.runtime.db.execute(
-          `UPDATE accounts SET
-             last_synced_at = ?, last_connected_at = CASE WHEN ? = '' THEN ? ELSE last_connected_at END,
-             status = CASE WHEN ? = '' THEN 'active' ELSE status END,
-             last_error = ?, updated_at = ?
-           WHERE id = ?`,
-          [
-            now,
-            result.errors.join('; '),
-            now,
-            result.errors.join('; '),
-            result.errors.length > 0 ? result.errors.join('; ').slice(0, 500) : null,
-            now,
-            accountId,
-          ],
-        );
+        const generation = generateId('sync');
+        const error = [progress?.scan_error, ...result.errors].filter(Boolean).join('; ').slice(0, 500) || null;
+        const completedAt = !result.partial && !error ? now : null;
+        await this.runtime.db.batch([
+          {
+            sql: `INSERT INTO account_sync_progress (account_id, generation, org_slug, next_app_name, scan_error)
+                  SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM accounts WHERE id = ?)
+                  ON CONFLICT(account_id) DO UPDATE SET generation = excluded.generation,
+                    org_slug = excluded.org_slug, next_app_name = excluded.next_app_name, scan_error = excluded.scan_error
+                  WHERE generation = ?`,
+            params: [accountId, generation, next?.org_slug ?? null, next?.next_app_name ?? null,
+              result.partial ? error : null, accountId, progress?.generation ?? null],
+          },
+          {
+            sql: `UPDATE accounts SET
+                    last_synced_at = COALESCE(?, last_synced_at),
+                    last_connected_at = COALESCE(?, last_connected_at),
+                    status = CASE WHEN ? IS NOT NULL THEN 'active' ELSE status END,
+                    last_error = ?, updated_at = ?
+                  WHERE id = ? AND EXISTS (
+                    SELECT 1 FROM account_sync_progress WHERE account_id = accounts.id AND generation = ?
+                  )`,
+            params: [completedAt, completedAt, completedAt, error, now, accountId, generation],
+          },
+        ]);
+        this.budget.recordDbWrite(2);
 
         await this.runtime.cache.delete('overview:summary');
         if (result.errors.length > 0) {

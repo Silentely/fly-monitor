@@ -11,21 +11,24 @@ import {
   type KVNamespaceLike,
   type R2BucketLike,
 } from '@fly-monitor/runtime-cloudflare';
-import { createCoreApp } from '@fly-monitor/core';
+import { createCoreApp, requireRuntimeSecret } from '@fly-monitor/core';
 
 export interface WorkerEnv {
   DB: D1DatabaseLike;
   CACHE?: KVNamespaceLike;
   BACKUPS?: R2BucketLike;
   ASSETS?: { fetch(req: Request): Promise<Response> };
-  MASTER_ENCRYPTION_KEY: string;
-  SESSION_SECRET: string;
+  MASTER_ENCRYPTION_KEY?: string;
+  SESSION_SECRET?: string;
+  BOOTSTRAP_TOKEN?: string;
   APP_VERSION?: string;
   GIT_COMMIT?: string;
   BUILD_TIME?: string;
 }
 
 function createRuntimeFromEnv(env: WorkerEnv): RuntimeContext {
+  const masterEncryptionKey = requireRuntimeSecret('MASTER_ENCRYPTION_KEY', env.MASTER_ENCRYPTION_KEY);
+  const sessionSecret = requireRuntimeSecret('SESSION_SECRET', env.SESSION_SECRET);
   const db = new CloudflareD1Provider(env.DB);
   const cache = env.CACHE ? new CloudflareKVCacheProvider(env.CACHE) : new NoopCacheProvider();
   const objectStorage = new CloudflareR2Provider(env.BACKUPS);
@@ -46,8 +49,9 @@ function createRuntimeFromEnv(env: WorkerEnv): RuntimeContext {
     objectStorage,
     capabilities,
     budget,
-    masterEncryptionKey: env.MASTER_ENCRYPTION_KEY,
-    sessionSecret: env.SESSION_SECRET,
+    masterEncryptionKey,
+    sessionSecret,
+    bootstrapToken: env.BOOTSTRAP_TOKEN,
     getDiagnostics: (jobStats, budgetStats) =>
       collectCloudflareDiagnostics(cache, budget, jobStats, budgetStats),
   };
@@ -63,7 +67,7 @@ export default {
     if (url.pathname.startsWith('/api/') || url.pathname === '/healthz' || url.pathname === '/readyz') {
       const runtime = createRuntimeFromEnv(env);
       const { app } = createCoreApp(runtime);
-      return app.fetch(request, env, ctx as never);
+      return app.fetch(request, { clientAddress: request.headers.get('CF-Connecting-IP') ?? undefined }, ctx as never);
     }
 
     // Delegate static assets & SPA routes to Workers Static Assets
@@ -88,7 +92,11 @@ export default {
       (async () => {
         try {
           // Bound both enqueue fan-out and batch execution to stay well within Cloudflare Free 50 subrequests / 10ms CPU
-          await jobs.scheduleDueJobs({ maxEnqueue: 10 });
+          try {
+            await jobs.scheduleDueJobs({ maxEnqueue: 10 });
+          } catch (err) {
+            await systemLogs.error('jobs', `Cloudflare cron enqueue failed: ${err instanceof Error ? err.message : String(err)}`);
+          }
           await jobs.processBatch(1);
         } catch (err) {
           await systemLogs.error('jobs', `Cloudflare cron tick failed: ${err instanceof Error ? err.message : String(err)}`);

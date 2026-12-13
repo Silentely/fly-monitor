@@ -62,13 +62,14 @@ npx wrangler d1 migrations apply fly-monitor --remote
 npx wrangler deploy
 ```
 
-### 6. Set Encrypted Runtime Secrets
+### 6. Set Runtime and Bootstrap Secrets
 
-Generate two strong random secrets (`openssl rand -hex 32`) and upload them as Cloudflare Worker secrets (**minimum 16 characters each**):
+Generate three independent random values with `openssl rand -hex 32` and upload them as Worker secrets for an initial deployment. The API stays unavailable while either runtime key is missing or invalid. Initial setup also requires the configured bootstrap token.
 
 ```bash
 npx wrangler secret put MASTER_ENCRYPTION_KEY
 npx wrangler secret put SESSION_SECRET
+npx wrangler secret put BOOTSTRAP_TOKEN
 ```
 
 > **Critical**: Keep the original `MASTER_ENCRYPTION_KEY` to decrypt existing credentials and restore backups encrypted with it.
@@ -88,7 +89,7 @@ curl https://your-worker.your-subdomain.workers.dev/api/v1/auth/status
 # -> {"initialized":false,"authenticated":false,"user":null,"runtime":"cloudflare"}
 ```
 
-Open your Worker URL in your browser to create the initial admin user.
+Open your Worker URL and enter the bootstrap token to create the initial admin user. After successful setup, remove the bootstrap secret with `npx wrangler secret delete BOOTSTRAP_TOKEN`. Existing deployments with an administrator can leave it unset.
 
 ---
 
@@ -104,7 +105,7 @@ In the repository, go to **Settings → Secrets and variables → Actions** and 
 | Repository secret | `CLOUDFLARE_ACCOUNT_ID` | Cloudflare account that owns both resources |
 | Repository secret | `CLOUDFLARE_API_TOKEN` | API token with Workers Scripts Edit, D1 Edit, Workers KV Storage Edit, and Account Settings Read for that account |
 
-Create the D1 database and KV namespace in the target account before running the workflow. The workflow generates a Wrangler config from `wrangler.jsonc` and applies both resource IDs to it. D1 migrations and Worker deployment use that generated config. On the first deployment, set both Worker secrets as shown in step 6 before creating the administrator.
+Create the D1 database and KV namespace in the target account before running the workflow. The workflow generates a Wrangler config from `wrangler.jsonc` and applies both resource IDs to it. D1 migrations and Worker deployment use that generated config. On the first deployment, configure the runtime and bootstrap secrets as shown in step 6 before creating the administrator.
 
 After saving the settings, open **Actions → Cloudflare Deploy → Run workflow** and select `main` to start a run.
 

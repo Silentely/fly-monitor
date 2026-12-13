@@ -118,6 +118,7 @@ describe('Billing usage sync', () => {
 
   it('persists and updates billing_status from organizations and exposes billingStatus in overview', async () => {
     const db = new NodeSqliteProvider(':memory:');
+    let upstreamUnavailable = false;
     try {
       await runMigrations(db);
       const runtime: RuntimeContext = {
@@ -126,6 +127,9 @@ describe('Billing usage sync', () => {
           supportedProtocols: ['direct'],
           async request(req) {
             const u = new URL(req.url);
+            if (upstreamUnavailable) {
+              return { status: 403, statusText: 'Forbidden', headers: {}, bodyText: '{}', latencyMs: 1 };
+            }
             if (u.pathname.endsWith('/usage')) {
               return { status: 200, statusText: 'OK', headers: {}, bodyText: JSON.stringify({ usage: [] }), latencyMs: 1 };
             }
@@ -182,6 +186,14 @@ describe('Billing usage sync', () => {
         ['personal'],
       );
       expect(updatedSnap?.billing_status).toBe('DELINQUENT');
+
+      const snapshots = await db.query('SELECT id, data_source, synced_at, unavailable_fields FROM billing_snapshots');
+      upstreamUnavailable = true;
+      expect(await billing.syncOrganizationBilling(id, 'personal')).toMatchObject({ ok: false });
+      expect(await db.query('SELECT id, data_source, synced_at, unavailable_fields FROM billing_snapshots WHERE data_source = ?',
+        ['official'])).toEqual(snapshots);
+      expect(await db.queryOne("SELECT updated_at FROM system_settings WHERE key LIKE 'billing_attempt:%'"))
+        .toMatchObject({ updated_at: expect.any(String) });
 
       const updatedOverview = await billing.getBillingOverview();
       expect(updatedOverview.organizations[0]?.billingStatus).toBe('DELINQUENT');

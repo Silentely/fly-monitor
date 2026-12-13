@@ -14,6 +14,7 @@ import { FLY_API_CATALOG, FLY_BASE_URLS } from '@fly-monitor/provider-fly';
 import { ResourceBudgetManager } from './budget.js';
 import { AuthService, type AuthUser } from './auth.js';
 import { AccountService } from './accounts.js';
+import { BackupUpload } from './backup-upload.js';
 import { SystemLogService } from './system-logs.js';
 import { ResourceSyncEngine } from './sync.js';
 import { BillingService, BILLING_POLICIES_2026_12 } from './billing.js';
@@ -26,11 +27,44 @@ import {
   type ImageCheckRuleRow,
 } from './image-update.js';
 import { parseImageReference, type RegistryCredentials } from './registry.js';
+import { assertNoActiveDeployment, reconcileSourceDeployments, remoteDeploymentFields, type LocalSourceDeployment } from './deployment-state.js';
 
 const SESSION_COOKIE = 'fm_session';
 
+function safeMachineFields(value: unknown, keys: readonly string[]): Record<string, string | number | boolean> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const source = value as Record<string, unknown>;
+  const fields: Record<string, string | number | boolean> = {};
+  for (const key of keys) {
+    const field = source[key];
+    if (typeof field === 'string') fields[key] = redactSensitiveText(field);
+    else if (typeof field === 'number' || typeof field === 'boolean') fields[key] = field;
+  }
+  return fields;
+}
+
+function projectMachineForExplorer(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const { config, image_ref: imageRef } = value as Record<string, unknown>;
+  const safe: Record<string, unknown> = {
+    ...safeMachineFields(value, ['id', 'name', 'state', 'region', 'instance_id', 'private_ip', 'created_at', 'updated_at']),
+  };
+  if (imageRef && typeof imageRef === 'object') {
+    safe.image_ref = safeMachineFields(imageRef, ['registry', 'repository', 'tag', 'digest']);
+  }
+  if (config && typeof config === 'object') {
+    safe.config = {
+      ...safeMachineFields(config, ['image', 'auto_destroy', 'standby_for']),
+      guest: safeMachineFields((config as Record<string, unknown>).guest, ['cpu_kind', 'cpus', 'memory_mb', 'gpu_kind', 'gpus']),
+    };
+  }
+  return safe;
+}
+
+type CoreEnv = { Bindings: { clientAddress?: string }; Variables: { user?: AuthUser } };
+
 export interface CoreAppBundle {
-  app: Hono<{ Variables: { user?: AuthUser } }>;
+  app: Hono<CoreEnv>;
   jobs: PersistentJobEngine;
   sync: ResourceSyncEngine;
   billing: BillingService;
@@ -42,14 +76,14 @@ export interface CoreAppBundle {
 }
 
 export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
-  const app = new Hono<{ Variables: { user?: AuthUser } }>();
+  const app = new Hono<CoreEnv>();
   const systemLogs = new SystemLogService(runtime.db);
   const budget = new ResourceBudgetManager(runtime.budget, {
     db: runtime.db,
     cache: runtime.cache,
     runtimeMode: runtime.capabilities.runtime,
   });
-  const auth = new AuthService(runtime.db, runtime.sessionSecret);
+  const auth = new AuthService(runtime.db, runtime.sessionSecret, runtime.bootstrapToken);
   const accounts = new AccountService(runtime, systemLogs);
   const sync = new ResourceSyncEngine(runtime, accounts, budget, systemLogs);
   const billing = new BillingService(runtime, accounts, budget, systemLogs);
@@ -91,6 +125,32 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     if (contentLength > runtime.budget.maxRequestBodyBytes) {
       throw new AppError('BAD_REQUEST', 'Request body exceeds maximum allowed size', 413);
     }
+    if (c.req.raw.body) {
+      const reader = c.req.raw.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.byteLength;
+          if (size > runtime.budget.maxRequestBodyBytes) {
+            void reader.cancel().catch(() => {});
+            throw new AppError('BAD_REQUEST', 'Request body exceeds maximum allowed size', 413);
+          }
+          chunks.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      const body = new Uint8Array(size);
+      let offset = 0;
+      for (const chunk of chunks) {
+        body.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      c.req.raw = new Request(c.req.raw, { body });
+    }
     await next();
     c.header('X-Content-Type-Options', 'nosniff');
     c.header('X-Frame-Options', 'DENY');
@@ -111,7 +171,7 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
   // ==================== PUBLIC AUTH ROUTES ====================
 
   app.get('/api/v1/auth/status', async (c) => {
-    const initialized = await auth.hasAdminUser();
+    const initialized = await auth.isInitialized();
     const cookieToken = getCookie(c, SESSION_COOKIE);
     const user = cookieToken ? await auth.authenticateSession(cookieToken) : null;
     return c.json({
@@ -123,7 +183,7 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
   });
 
   app.post('/api/v1/auth/setup', async (c) => {
-    const body = await c.req.json<{ username: string; password: string; email?: string }>();
+    const body = await c.req.json<Parameters<AuthService['setupAdmin']>[0]>();
     const { user, cookieToken } = await auth.setupAdmin(body);
     setCookie(c, SESSION_COOKIE, cookieToken, {
       httpOnly: true,
@@ -137,9 +197,12 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
   });
 
   app.post('/api/v1/auth/login', async (c) => {
-    const ip = c.req.header('cf-connecting-ip') ?? c.req.header('x-forwarded-for') ?? 'local';
-    auth.checkRateLimit(`login:${ip}`, 15, 60_000);
+    const ip = c.env?.clientAddress;
     const body = await c.req.json<{ username: string; password: string }>();
+    if (typeof body?.username !== 'string' || body.username.length > 64 || typeof body.password !== 'string') {
+      throw new AppError('BAD_REQUEST', 'Invalid login credentials', 400);
+    }
+    await auth.checkLoginRateLimit(body.username, ip);
     const { user, cookieToken } = await auth.login(body.username, body.password, {
       ip,
       userAgent: c.req.header('user-agent'),
@@ -295,6 +358,8 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
   app.post('/api/v1/system/backup/export', async (c) => {
     const user = requireRole(['admin'])(c.get('user'));
     const envelope = await exportEncryptedBackup(runtime.db, runtime.masterEncryptionKey);
+    c.header('X-Backup-Restore-Limit', String(runtime.budget.maxRequestBodyBytes));
+    c.header('X-Backup-Size', String(new TextEncoder().encode(JSON.stringify(envelope)).byteLength));
     await auth.writeAudit({ actor: user, action: 'system.backup_export', resourceType: 'system' });
     return c.json(envelope);
   });
@@ -305,6 +370,24 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     const res = await restoreEncryptedBackup(runtime.db, envelope, runtime.masterEncryptionKey);
     await auth.writeAudit({ actor: user, action: 'system.backup_restore', resourceType: 'system', details: res });
     return c.json(res);
+  });
+
+  const backupUpload = new BackupUpload(runtime.db, runtime.masterEncryptionKey);
+  app.put('/api/v1/system/backup/restore/uploads/:id/parts/:index', async (c) => {
+    const user = requireRole(['admin'])(c.get('user'));
+    const index = c.req.param('index');
+    if (!/^(0|[1-9]\d*)$/.test(index)) throw new AppError('BAD_REQUEST', 'Invalid restore part index', 400);
+    await backupUpload.put(user.id, c.req.param('id'), Number(index), new Uint8Array(await c.req.arrayBuffer()));
+    return c.body(null, 204);
+  });
+
+  app.post('/api/v1/system/backup/restore/uploads/:id/commit', async (c) => {
+    const user = requireRole(['admin'])(c.get('user'));
+    const { replayed, tablesRestored } = await backupUpload.commit(user.id, c.req.param('id'), await c.req.json());
+    if (!replayed) {
+      await auth.writeAudit({ actor: user, action: 'system.backup_restore', resourceType: 'system', details: { tablesRestored } });
+    }
+    return c.json({ tablesRestored });
   });
 
   // ==================== API TOKENS ====================
@@ -610,16 +693,17 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
 
   app.get('/api/v1/apps/:appName', async (c) => {
     const appName = c.req.param('appName');
+    const accountId = c.req.query('accountId') ?? null;
     const appRow = await runtime.db.queryOne<Record<string, unknown>>(
-      'SELECT * FROM apps_snapshot WHERE app_name = ? LIMIT 1',
-      [appName],
+      'SELECT * FROM apps_snapshot WHERE app_name = ? AND (? IS NULL OR account_id = ?) LIMIT 1',
+      [appName, accountId, accountId],
     );
     if (!appRow) throw new AppError('NOT_FOUND', `App "${appName}" not found in local snapshots`, 404);
 
     const [machines, volumes, deployments] = await Promise.all([
       runtime.db.query('SELECT * FROM machines_snapshot WHERE app_name = ? ORDER BY region, machine_id', [appName]),
       runtime.db.query('SELECT * FROM volumes_snapshot WHERE app_name = ? ORDER BY name', [appName]),
-      runtime.db.query('SELECT * FROM deployments WHERE app_name = ? ORDER BY started_at DESC LIMIT 20', [appName]),
+      runtime.db.query('SELECT * FROM deployments WHERE app_name = ? AND account_id = ? ORDER BY started_at DESC LIMIT 20', [appName, appRow.account_id]),
     ]);
 
     return c.json({
@@ -829,19 +913,36 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
 
   app.get('/api/v1/deployments', async (c) => {
     const appName = c.req.query('appName');
-    const rows = appName
-      ? await runtime.db.query('SELECT * FROM deployments WHERE app_name = ? ORDER BY started_at DESC LIMIT 50', [appName])
-      : await runtime.db.query('SELECT * FROM deployments ORDER BY started_at DESC LIMIT 50');
+    type Row = LocalSourceDeployment & { account_id: string; app_name: string; status: string; deploy_type: string };
+    const loadRows = () => appName
+      ? runtime.db.query<Row>('SELECT * FROM deployments WHERE app_name = ? ORDER BY started_at DESC LIMIT 50', [appName])
+      : runtime.db.query<Row>('SELECT * FROM deployments ORDER BY started_at DESC LIMIT 50');
+    let rows = await loadRows();
+    const active = rows.filter((row) =>
+      (row.deploy_type === 'source' || row.deploy_type === 'redeploy') &&
+      (row.status === 'pending' || row.status === 'running') &&
+      // Missing IDs must be matched against every active local row for the app.
+      Boolean(row.remote_deployment_id),
+    );
+    const appGroups = new Map<string, Row[]>();
+    for (const row of active) {
+      const key = JSON.stringify([row.account_id, row.app_name]);
+      const group = appGroups.get(key);
+      if (group) group.push(row);
+      else if (appGroups.size < 2) appGroups.set(key, [row]);
+    }
+    for (const group of appGroups.values()) {
+      const { account_id, app_name } = group[0]!;
+      const pair = await accounts.createFlyClient(account_id).catch(() => null);
+      if (pair) await reconcileSourceDeployments(runtime.db, pair.client, account_id, app_name, undefined, group);
+    }
+    if (appGroups.size) rows = await loadRows();
     return c.json({ items: rows });
   });
 
   app.get('/api/v1/apps/:appName/deployments', async (c) => {
     const appName = c.req.param('appName');
     const accountId = await resolveAppAccountId(appName, c.req.query('accountId'));
-    const localItems = await runtime.db.query<Record<string, unknown>>(
-      'SELECT * FROM deployments WHERE app_name = ? ORDER BY started_at DESC LIMIT 30',
-      [appName],
-    );
 
     let remoteItems: Array<Record<string, unknown>> = [];
     let remoteAvailable = false;
@@ -850,11 +951,16 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
       const { client } = await accounts.createFlyClient(accountId);
       const res = await client.listDeployments(appName, 20);
       remoteItems = Array.isArray(res.data?.data) ? res.data.data : [];
+      await reconcileSourceDeployments(runtime.db, client, accountId, appName, remoteItems);
       remoteAvailable = true;
     } catch (err) {
       remoteNote = err instanceof Error ? err.message : String(err);
     }
 
+    const localItems = await runtime.db.query<Record<string, unknown>>(
+      'SELECT * FROM deployments WHERE account_id = ? AND app_name = ? ORDER BY started_at DESC LIMIT 30',
+      [accountId, appName],
+    );
     return c.json({
       local: localItems,
       remote: remoteItems,
@@ -880,24 +986,6 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
 
     const accountId = await resolveAppAccountId(appName, body.accountId);
 
-    // Single-app deployment mutex check
-    const active = await runtime.db.queryOne<{ id: string }>(
-      `SELECT id FROM deployments WHERE app_name = ? AND status IN ('pending', 'running') LIMIT 1`,
-      [appName],
-    );
-    if (active && !body.replace) {
-      throw new AppError('CONFLICT', `Deployment ${active.id} is already in progress for ${appName}`, 409);
-    }
-
-    const prevApp = await runtime.db.queryOne<{ current_image: string | null; current_digest: string | null }>(
-      'SELECT current_image, current_digest FROM apps_snapshot WHERE app_name = ? LIMIT 1',
-      [appName],
-    );
-
-    const { client } = await accounts.createFlyClient(accountId);
-    const depId = generateId('dep');
-    const now = nowIso();
-
     const isPullLatest =
       body.deployType === 'pull_latest' || (body.deployType === 'image' && !body.image?.trim());
 
@@ -918,12 +1006,21 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
       return c.json(result, result.updated ? 201 : 200);
     }
 
+    const { client } = await accounts.createFlyClient(accountId);
+    await assertNoActiveDeployment(runtime.db, client, accountId, appName, body.replace);
+    const prevApp = await runtime.db.queryOne<{ current_image: string | null; current_digest: string | null }>(
+      'SELECT current_image, current_digest FROM apps_snapshot WHERE account_id = ? AND app_name = ? LIMIT 1',
+      [accountId, appName],
+    );
+    const depId = generateId('dep');
+    const now = nowIso();
+
     if (body.deployType === 'image' || body.deployType === 'rollback') {
       let targetImage = body.image?.trim() || '';
       if (!targetImage && body.deployType === 'rollback') {
         const lastWithPrev = await runtime.db.queryOne<{ previous_image_ref: string | null }>(
-          `SELECT previous_image_ref FROM deployments WHERE app_name = ? AND previous_image_ref IS NOT NULL AND previous_image_ref != '' ORDER BY started_at DESC LIMIT 1`,
-          [appName],
+          `SELECT previous_image_ref FROM deployments WHERE account_id = ? AND app_name = ? AND previous_image_ref IS NOT NULL AND previous_image_ref != '' ORDER BY started_at DESC LIMIT 1`,
+          [accountId, appName],
         );
         targetImage = lastWithPrev?.previous_image_ref?.trim() ?? '';
       }
@@ -1021,8 +1118,8 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
         [`machines:${updatedMachines.join(',')}`, finishedAt, finishedAt, depId],
       );
       await runtime.db.execute(
-        'UPDATE apps_snapshot SET current_image = ?, current_digest = COALESCE(?, current_digest), updated_at = ? WHERE app_name = ?',
-        [targetImage, explicitDigest, finishedAt, appName],
+        'UPDATE apps_snapshot SET current_image = ?, current_digest = COALESCE(?, current_digest), updated_at = ? WHERE account_id = ? AND app_name = ?',
+        [targetImage, explicitDigest, finishedAt, accountId, appName],
       );
       await runtime.cache.delete('overview:summary');
 
@@ -1044,18 +1141,21 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
       config: body.config,
       replace: body.replace,
     });
+    const remoteDeployment = remoteDeploymentFields(remote.data);
+    const observedAt = nowIso();
 
     await runtime.db.execute(
       `INSERT INTO deployments (
          id, account_id, app_name, remote_deployment_id, deploy_type, status, source_ref,
-         image_ref, previous_image_ref, previous_image_digest, triggered_by, idempotency_key, started_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)`,
+         image_ref, previous_image_ref, previous_image_digest, triggered_by, idempotency_key, started_at, updated_at, finished_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         depId,
         accountId,
         appName,
-        String(remote.data.id ?? ''),
+        remoteDeployment.id || null,
         body.deployType,
+        remoteDeployment.status ?? 'running',
         body.ref?.trim() || null,
         null,
         prevApp?.current_image ?? null,
@@ -1063,7 +1163,8 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
         user.username,
         body.idempotencyKey ?? null,
         now,
-        now,
+        observedAt,
+        remoteDeployment.status ? observedAt : null,
       ],
     );
 
@@ -1106,8 +1207,9 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     const { client } = await accounts.createFlyClient(accountId);
     const res = await client.cancelDeployment(appName, deploymentId);
     await runtime.db.execute(
-      `UPDATE deployments SET status = 'canceled', finished_at = ?, updated_at = ? WHERE app_name = ? AND remote_deployment_id = ?`,
-      [nowIso(), nowIso(), appName, deploymentId],
+      `UPDATE deployments SET status = 'cancelled', finished_at = ?, updated_at = ?
+       WHERE account_id = ? AND app_name = ? AND remote_deployment_id = ? AND status IN ('pending', 'running')`,
+      [nowIso(), nowIso(), accountId, appName, deploymentId],
     );
     await auth.writeAudit({
       actor: user,
@@ -1129,6 +1231,7 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     const body = await c.req.json<{ accountId: string; orgSlug: string }>();
     const res = await billing.syncOrganizationBilling(body.accountId, body.orgSlug);
     await budget.flushDbWrites();
+    if (!res.ok) throw new AppError('UPSTREAM_ERROR', res.error ?? 'Billing sync failed', 502);
     return c.json(res);
   });
 
@@ -1569,13 +1672,16 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
       accountId: body.accountId,
     });
 
+    const data = spec.id === 'machines-list'
+      ? (Array.isArray(res.data) ? res.data.map(projectMachineForExplorer) : [])
+      : spec.id === 'machines-get' ? projectMachineForExplorer(res.data) : res.data;
     return c.json({
       endpoint: spec,
       status: res.status,
       latencyMs: res.latencyMs,
       requestId: res.requestId,
       curl: redactedCurl,
-      data: res.data,
+      data,
     });
   });
 

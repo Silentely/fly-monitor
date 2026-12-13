@@ -141,6 +141,7 @@ cp .env.example .env
 # 2. Generate strong secrets (>= 32 chars) and put them into .env
 openssl rand -hex 32   # -> MASTER_ENCRYPTION_KEY
 openssl rand -hex 32   # -> SESSION_SECRET
+openssl rand -hex 32   # -> BOOTSTRAP_TOKEN, for first-time setup
 
 # 3. Build and start
 docker compose up -d --build
@@ -153,7 +154,7 @@ curl http://localhost:8080/healthz
 curl http://localhost:8080/readyz
 ```
 
-Open **`http://localhost:8080`** in your browser to create the initial administrator account.
+Open **`http://localhost:8080`** and enter the bootstrap token to create the initial administrator account. Remove the token after setup.
 
 ---
 
@@ -179,6 +180,7 @@ npx wrangler deploy
 # 5. Configure encrypted runtime secrets (never commit these to Git)
 npx wrangler secret put MASTER_ENCRYPTION_KEY
 npx wrangler secret put SESSION_SECRET
+npx wrangler secret put BOOTSTRAP_TOKEN
 ```
 
 Replace the example hostname below with your Worker URL.
@@ -188,7 +190,7 @@ curl https://your-worker.your-subdomain.workers.dev/healthz
 curl https://your-worker.your-subdomain.workers.dev/readyz
 ```
 
-Open your Worker URL to initialize the admin account and add your first Fly.io API token.
+Open your Worker URL and enter the bootstrap token to initialize the admin account. Remove the bootstrap secret after setup.
 
 ---
 
@@ -198,6 +200,7 @@ Open your Worker URL to initialize the admin account and add your first Fly.io A
 |---|---|---|---|
 | `MASTER_ENCRYPTION_KEY` | **Yes** | Both | Master key (`>= 16` chars, recommend 32-byte hex) for AES-256-GCM token & backup encryption. **Keep the original key to restore backups made with it.** |
 | `SESSION_SECRET` | **Yes** | Both | HMAC-SHA256 signing secret (`>= 16` chars, recommend 32-byte hex) for session cookies. |
+| `BOOTSTRAP_TOKEN` | Initial setup only | Both | Separate one-time administrator setup token, at least 32 characters. |
 | `PORT` | No | Docker | HTTP listen port (default: `8080`). |
 | `DATA_DIR` | No | Docker | Persistent SQLite directory (default: `/data`). |
 | `NODE_OPTIONS` | No | Docker | Memory cap for low-RAM containers (default in the Docker image: `--max-old-space-size=160`). |

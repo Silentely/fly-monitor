@@ -20,6 +20,7 @@ export function AuthPage({
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
   const [email, setEmail] = useState('');
+  const [bootstrapToken, setBootstrapToken] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -31,7 +32,7 @@ export function AuthPage({
       const endpoint = initialized ? '/api/v1/auth/login' : '/api/v1/auth/setup';
       await apiRequest(endpoint, {
         method: 'POST',
-        body: initialized ? { username, password } : { username, password, email: email || undefined },
+        body: initialized ? { username, password } : { username, password, email: email || undefined, bootstrapToken },
       });
       onSuccess();
     } catch (err) {
@@ -90,10 +91,24 @@ export function AuthPage({
             <input className="input" value={username} onChange={(e) => setUsername(e.target.value)} required autoFocus />
           </div>
           {!initialized && (
-            <div className="field">
-              <label>{t(locale, 'emailOptional')}</label>
-              <input className="input" type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder={t(locale, 'emailPlaceholder')} />
-            </div>
+            <>
+              <div className="field">
+                <label>{t(locale, 'emailOptional')}</label>
+                <input className="input" type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder={t(locale, 'emailPlaceholder')} />
+              </div>
+              <div className="field">
+                <label htmlFor="bootstrap-token">{t(locale, 'bootstrapToken')}</label>
+                <input
+                  id="bootstrap-token"
+                  className="input"
+                  type="password"
+                  autoComplete="off"
+                  value={bootstrapToken}
+                  onChange={(e) => setBootstrapToken(e.target.value)}
+                  required
+                />
+              </div>
+            </>
           )}
           <div className="field">
             <label>{t(locale, 'password')}</label>

@@ -3,6 +3,7 @@ import {
   generateId,
   nowIso,
   safeJsonParse,
+  type AccountTransport,
   type ProxyConfig,
   type ProxyProtocol,
   type RuntimeContext,
@@ -302,12 +303,12 @@ export class AccountService {
     return { token, proxy, account };
   }
 
-  async createFlyClient(accountId: string): Promise<{ client: FlyApiClient; account: AccountRow }> {
+  async createFlyClient(accountId: string, transport = this.runtime.transport): Promise<{ client: FlyApiClient; account: AccountRow }> {
     const { token, proxy, account } = await this.getAccountAuthContext(accountId);
 
     const client = new FlyApiClient({
       token,
-      transport: this.runtime.transport,
+      transport,
       proxy,
       maxResponseBytes: this.runtime.budget.maxResponseBytes,
       accountId,
@@ -315,8 +316,8 @@ export class AccountService {
     return { client, account };
   }
 
-  async verifyAccount(accountId: string) {
-    const { client } = await this.createFlyClient(accountId);
+  async verifyAccount(accountId: string, transport?: AccountTransport) {
+    const { client } = await this.createFlyClient(accountId, transport);
     let tokenType = 'unknown';
     let tokenScopes: string[] = [];
     let tokenExpiresAt: string | null = null;

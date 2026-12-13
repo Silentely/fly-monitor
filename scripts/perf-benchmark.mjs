@@ -38,6 +38,7 @@ async function runScenario(sc) {
     budget: DOCKER_DEFAULT_BUDGET,
     masterEncryptionKey: 'benchmark-master-key-32-characters!!',
     sessionSecret: 'benchmark-session-secret-32-chars!!',
+    bootstrapToken: 'test-bootstrap-token-use-only-in-tests',
     getDiagnostics: (j, b) => monitor.collect(db, cache, DOCKER_DEFAULT_BUDGET, j, b),
   };
 
@@ -45,7 +46,7 @@ async function runScenario(sc) {
   const setupRes = await app.request('/api/v1/auth/setup', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: 'admin', password: 'BenchPassword123!' }),
+    body: JSON.stringify({ username: 'admin', password: 'BenchPassword123!', bootstrapToken: runtime.bootstrapToken }),
   });
   const cookie = setupRes.headers.get('set-cookie').split(';')[0];
 

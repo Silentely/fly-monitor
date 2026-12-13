@@ -331,6 +331,7 @@ describe('P1-4 & P2-6: Accounts D1 100-param chunking and pagination metadata', 
         budget: DOCKER_DEFAULT_BUDGET,
         masterEncryptionKey: 'd1-chunk-test-master-key-32chars!!',
         sessionSecret: 'd1-chunk-test-session-key-32chars!',
+        bootstrapToken: 'test-bootstrap-token-use-only-in-tests',
         getDiagnostics: (j, b) => selfMonitor.collect(rawDb, cache, DOCKER_DEFAULT_BUDGET, j, b),
       };
 
@@ -339,7 +340,7 @@ describe('P1-4 & P2-6: Accounts D1 100-param chunking and pagination metadata', 
       const setupRes = await app.request('/api/v1/auth/setup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: 'admin', password: 'StrongPassword123!' }),
+        body: JSON.stringify({ username: 'admin', password: 'StrongPassword123!', bootstrapToken: runtime.bootstrapToken }),
       });
       const cookie = (setupRes.headers.get('set-cookie') ?? '').split(';')[0]!;
 
@@ -550,6 +551,7 @@ describe('P2-10: POST /api/v1/auth/tokens validates body.scopes is an array', ()
         budget: DOCKER_DEFAULT_BUDGET,
         masterEncryptionKey: 'scopes-val-test-master-key-32char!',
         sessionSecret: 'scopes-val-test-session-key-32char',
+        bootstrapToken: 'test-bootstrap-token-use-only-in-tests',
         getDiagnostics: (j, b) => selfMonitor.collect(db, cache, DOCKER_DEFAULT_BUDGET, j, b),
       };
 
@@ -557,7 +559,7 @@ describe('P2-10: POST /api/v1/auth/tokens validates body.scopes is an array', ()
       const setupRes = await app.request('/api/v1/auth/setup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: 'admin', password: 'StrongPassword123!' }),
+        body: JSON.stringify({ username: 'admin', password: 'StrongPassword123!', bootstrapToken: runtime.bootstrapToken }),
       });
       const cookie = (setupRes.headers.get('set-cookie') ?? '').split(';')[0]!;
 

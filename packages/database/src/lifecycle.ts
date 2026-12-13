@@ -1,4 +1,4 @@
-import type { DatabaseProvider } from '@fly-monitor/shared';
+import { AppError, type BatchStatement, type DatabaseProvider } from '@fly-monitor/shared';
 import { encryptSecret, decryptSecret } from '@fly-monitor/security';
 import { LATEST_SCHEMA_VERSION } from './migrations.js';
 
@@ -26,6 +26,8 @@ export async function runRetentionCleanup(
   const now = new Date().toISOString();
 
   const expiredSessions = await db.execute('DELETE FROM sessions WHERE expires_at < ?', [now]);
+  await db.execute('DELETE FROM login_rate_limits WHERE minute < ?', [Math.floor(Date.now() / 60_000) - 1]);
+  await db.execute('DELETE FROM backup_restore_parts WHERE created_at < ?', [cutoff(1)]);
   const oldMetrics = await db.execute('DELETE FROM metrics_aggregates WHERE bucket_start < ?', [cutoff(policy.metricsDays)]);
   const oldJobs = await db.execute(
     "DELETE FROM jobs WHERE status IN ('succeeded', 'failed', 'cancelled', 'expired') AND updated_at < ?",
@@ -89,33 +91,87 @@ export async function restoreEncryptedBackup(
   envelope: EncryptedBackupEnvelope,
   masterKey: string,
 ): Promise<{ tablesRestored: Record<string, number> }> {
-  if (envelope.format !== 'fly-monitor-backup-v1') {
-    throw new Error('Unsupported backup format');
+  const { statements, tablesRestored } = await prepareBackupRestore(db, envelope, masterKey);
+  await applyBackupRestore(db, statements);
+  return { tablesRestored };
+}
+
+export async function prepareBackupRestore(
+  db: DatabaseProvider,
+  envelope: EncryptedBackupEnvelope,
+  masterKey: string,
+): Promise<{ statements: BatchStatement[]; tablesRestored: Record<string, number> }> {
+  if (envelope?.format !== 'fly-monitor-backup-v1') {
+    throw new AppError('BAD_REQUEST', 'Unsupported backup format', 400);
+  }
+  if (!/^\d{4}$/.test(envelope.schemaVersion) || envelope.schemaVersion > LATEST_SCHEMA_VERSION) {
+    throw new AppError('BAD_REQUEST', 'Unsupported backup schema version', 400);
   }
   const plaintext = await decryptSecret(envelope.encryptedPayload, masterKey);
-  const tables = JSON.parse(plaintext) as Record<string, Array<Record<string, unknown>>>;
+  let tables: unknown;
+  try {
+    tables = JSON.parse(plaintext);
+  } catch {
+    throw new AppError('BAD_REQUEST', 'Invalid backup payload', 400);
+  }
+  if (!isRecord(tables)) {
+    throw new AppError('BAD_REQUEST', 'Invalid backup payload', 400);
+  }
   const counts: Record<string, number> = {};
+  const statements: BatchStatement[] = [];
 
   for (const table of EXPORT_TABLES) {
     const rows = tables[table];
-    if (!Array.isArray(rows) || rows.length === 0) {
+    if (rows === undefined || (Array.isArray(rows) && rows.length === 0)) {
       counts[table] = 0;
       continue;
     }
-    let inserted = 0;
-    for (const row of rows) {
-      const cols = Object.keys(row);
-      if (cols.length === 0) continue;
-      const placeholders = cols.map(() => '?').join(', ');
-      const values = cols.map((c) => row[c]);
-      await db.execute(
-        `INSERT OR REPLACE INTO ${table} (${cols.join(', ')}) VALUES (${placeholders})`,
-        values,
-      );
-      inserted++;
+    if (!Array.isArray(rows)) {
+      throw new AppError('BAD_REQUEST', `Invalid backup rows for ${table}`, 400);
     }
-    counts[table] = inserted;
+    const schema = await db.query<{ name: string; pk: number }>(`PRAGMA table_info("${table}")`);
+    const primaryKey = schema.filter((col) => col.pk > 0).sort((a, b) => a.pk - b.pk).map((col) => col.name);
+    const knownColumns = new Set(schema.map((col) => col.name));
+    if (primaryKey.length === 0) {
+      throw new AppError('INTERNAL_ERROR', `Cannot restore without a primary key for ${table}`, 500);
+    }
+    for (const row of rows) {
+      if (!isRecord(row) || primaryKey.some((key) => typeof row[key] !== 'string' || row[key] === '')) {
+        throw new AppError('BAD_REQUEST', `Invalid backup primary key for ${table}`, 400);
+      }
+      const columns = Object.keys(row);
+      const values = Object.values(row);
+      if (columns.some((col) => !knownColumns.has(col)) || values.some((value) =>
+        value !== null && typeof value !== 'string' && !(typeof value === 'number' && Number.isFinite(value)),
+      )) {
+        throw new AppError('BAD_REQUEST', `Invalid backup columns or values for ${table}`, 400);
+      }
+      const updates = columns.filter((col) => !primaryKey.includes(col)).map((col) => `"${col}" = excluded."${col}"`);
+      const conflictAction = updates.length ? `DO UPDATE SET ${updates.join(', ')}` : 'DO NOTHING';
+      statements.push({
+        sql: `INSERT INTO "${table}" (${columns.map((col) => `"${col}"`).join(', ')})
+              VALUES (${columns.map(() => '?').join(', ')})
+              ON CONFLICT (${primaryKey.map((col) => `"${col}"`).join(', ')}) ${conflictAction}`,
+        params: values,
+      });
+    }
+    counts[table] = rows.length;
   }
 
-  return { tablesRestored: counts };
+  return { statements, tablesRestored: counts };
+}
+
+export async function applyBackupRestore(db: DatabaseProvider, statements: BatchStatement[]): Promise<void> {
+  try {
+    await db.batch(statements);
+  } catch (err) {
+    if (err instanceof Error && /UNIQUE constraint failed/i.test(err.message)) {
+      throw new AppError('CONFLICT', 'A unique backup value already belongs to a different record', 409);
+    }
+    throw err;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }

@@ -15,7 +15,10 @@ on:
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    if: vars.ENABLE_CF_ACTIONS_DEPLOY == 'true'
+    if: vars.ENABLE_CF_ACTIONS_DEPLOY == 'true' && github.ref == 'refs/heads/main'
+    concurrency:
+      group: cloudflare-production
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -58,13 +61,16 @@ jobs:
           writeFileSync("wrangler.ci.json", JSON.stringify(config, null, 2) + "\n");
           NODE
       - run: pnpm run build && pnpm run typecheck && pnpm test
+      - run: pnpm exec wrangler deploy --dry-run --config wrangler.ci.json
+      - name: Verify deployment commit
+        run: test "$(git ls-remote --exit-code origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
       - name: Apply D1 Migrations
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: npx --yes wrangler d1 migrations apply fly-monitor --remote --config wrangler.ci.json
+        run: pnpm exec wrangler d1 migrations apply fly-monitor --remote --config wrangler.ci.json
       - name: Deploy Worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: npx --yes wrangler deploy --config wrangler.ci.json
+        run: pnpm exec wrangler deploy --config wrangler.ci.json

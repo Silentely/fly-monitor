@@ -4,6 +4,7 @@ import {
   nowIso,
   safeJsonParse,
   sha256Hex,
+  type BatchStatement,
   type DatabaseProvider,
   type UserRole,
 } from '@fly-monitor/shared';
@@ -11,9 +12,25 @@ import {
   generateScopedApiToken,
   hashPassword,
   signHmacToken,
+  timingSafeEqual,
   verifyHmacToken,
   verifyPassword,
 } from '@fly-monitor/security';
+
+const BOOTSTRAP_COMPLETED = 'auth.bootstrap_completed';
+const PLACEHOLDER_SECRETS = new Set([
+  'dev-insecure-master-key-change-in-production-32bytes',
+  'dev-insecure-session-secret-change-in-production-32bytes',
+  'replace-with-at-least-32-random-characters',
+]);
+const encoder = new TextEncoder();
+
+export function requireRuntimeSecret(name: 'MASTER_ENCRYPTION_KEY' | 'SESSION_SECRET', value: string | undefined): string {
+  if (!value || value.trim().length < 16 || PLACEHOLDER_SECRETS.has(value.trim().toLowerCase())) {
+    throw new AppError('INTERNAL_ERROR', `${name} must be configured with a random secret of at least 16 characters`, 500);
+  }
+  return value;
+}
 
 export interface AuthUser {
   id: string;
@@ -27,43 +44,51 @@ export interface AuthUser {
 export class AuthService {
   private readonly db: DatabaseProvider;
   private readonly sessionSecret: string;
-  private readonly rateLimitHits = new Map<string, { count: number; resetAt: number }>();
+  private readonly bootstrapToken?: string;
 
-  constructor(db: DatabaseProvider, sessionSecret: string) {
+  constructor(db: DatabaseProvider, sessionSecret: string, bootstrapToken?: string) {
     this.db = db;
     this.sessionSecret = sessionSecret;
+    this.bootstrapToken = bootstrapToken;
   }
 
-  checkRateLimit(key: string, maxRequests = 30, windowMs = 60_000): void {
-    const now = Date.now();
-    // Keep rate-limit map strictly bounded (max 1000 keys)
-    if (this.rateLimitHits.size > 1000) {
-      for (const [k, v] of this.rateLimitHits) {
-        if (now > v.resetAt) this.rateLimitHits.delete(k);
-      }
-      if (this.rateLimitHits.size > 1000) this.rateLimitHits.clear();
-    }
-
-    const entry = this.rateLimitHits.get(key);
-    if (!entry || now > entry.resetAt) {
-      this.rateLimitHits.set(key, { count: 1, resetAt: now + windowMs });
-      return;
-    }
-    entry.count++;
-    if (entry.count > maxRequests) {
+  async checkLoginRateLimit(username: string, source: string | undefined): Promise<void> {
+    const minute = Math.floor(Date.now() / 60_000);
+    const keys = [`user:${username.trim().toLowerCase()}`];
+    if (source) keys.unshift(`source:${source}`);
+    for (const key of keys) {
+      const hit = await this.db.queryOne<{ hits: number }>(
+        `INSERT INTO login_rate_limits (key, minute, hits) VALUES (?, ?, 1)
+         ON CONFLICT(key) DO UPDATE SET hits = CASE WHEN minute = excluded.minute THEN hits + 1 ELSE 1 END,
+           minute = excluded.minute RETURNING hits`,
+        [await sha256Hex(key), minute],
+      );
+      if (Number(hit?.hits ?? 0) <= 15) continue;
       throw new AppError('RATE_LIMITED', 'Too many requests, please retry later', 429);
     }
   }
 
-  async hasAdminUser(): Promise<boolean> {
-    const row = await this.db.queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM users');
-    return Number(row?.cnt ?? 0) > 0;
+  async isInitialized(): Promise<boolean> {
+    const row = await this.db.queryOne<{ initialized: number }>(
+      'SELECT EXISTS (SELECT 1 FROM users) OR EXISTS (SELECT 1 FROM system_settings WHERE key = ?) AS initialized',
+      [BOOTSTRAP_COMPLETED],
+    );
+    return Boolean(row?.initialized);
   }
 
-  async setupAdmin(input: { username: string; password: string; email?: string }): Promise<{ user: AuthUser; cookieToken: string }> {
-    const exists = await this.hasAdminUser();
-    if (exists) {
+  async setupAdmin(input: { username: string; password: string; email?: string; bootstrapToken?: string }): Promise<{ user: AuthUser; cookieToken: string }> {
+    if (await this.isInitialized()) {
       throw new AppError('CONFLICT', 'Administrator is already initialized', 409);
+    }
+    if (!this.bootstrapToken || this.bootstrapToken.trim().length < 32 ||
+        PLACEHOLDER_SECRETS.has(this.bootstrapToken.trim().toLowerCase()) ||
+        typeof input?.bootstrapToken !== 'string' ||
+        !timingSafeEqual(encoder.encode(input.bootstrapToken), encoder.encode(this.bootstrapToken))) {
+      throw new AppError('FORBIDDEN', 'Administrator bootstrap requires the configured setup token', 403);
+    }
+    if (typeof input.username !== 'string' || typeof input.password !== 'string' ||
+        (input.email !== undefined && typeof input.email !== 'string')) {
+      throw new AppError('BAD_REQUEST', 'Invalid administrator credentials', 400);
     }
     const username = input.username.trim();
     if (username.length < 3 || username.length > 64) {
@@ -74,17 +99,29 @@ export class AuthService {
     }
 
     const id = generateId('usr');
+    const email = input.email?.trim() || null;
     const passwordHash = await hashPassword(input.password);
+    const { cookieToken, statement } = await this.prepareSession(id);
     const now = nowIso();
-    await this.db.execute(
-      `INSERT INTO users (id, username, email, password_hash, role, is_active, last_login_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 'admin', 1, ?, ?, ?)`,
-      [id, username, input.email?.trim() || null, passwordHash, now, now, now],
-    );
+    await this.db.batch([
+      {
+        sql: `INSERT INTO users (id, username, email, password_hash, role, is_active, last_login_at, created_at, updated_at)
+              SELECT ?, ?, ?, ?, 'admin', 1, ?, ?, ?
+              WHERE NOT EXISTS (SELECT 1 FROM users) AND NOT EXISTS (SELECT 1 FROM system_settings WHERE key = ?)`,
+        params: [id, username, email, passwordHash, now, now, now, BOOTSTRAP_COMPLETED],
+      },
+      statement,
+      {
+        sql: "INSERT INTO system_settings (key, value_json) SELECT ?, 'true' WHERE EXISTS (SELECT 1 FROM users WHERE id = ?)",
+        params: [BOOTSTRAP_COMPLETED, id],
+      },
+    ]);
+    if (!await this.db.queryOne('SELECT id FROM users WHERE id = ?', [id])) {
+      throw new AppError('CONFLICT', 'Administrator is already initialized', 409);
+    }
 
-    const cookieToken = await this.createSession(id);
     return {
-      user: { id, username, email: input.email?.trim() || null, role: 'admin', authType: 'session', scopes: ['*'] },
+      user: { id, username, email, role: 'admin', authType: 'session', scopes: ['*'] },
       cookieToken,
     };
   }
@@ -116,7 +153,8 @@ export class AuthService {
       nowIso(),
       row.id,
     ]);
-    const cookieToken = await this.createSession(row.id, meta);
+    const { cookieToken, statement } = await this.prepareSession(row.id, meta);
+    await this.db.execute(statement.sql, statement.params);
 
     return {
       user: {
@@ -131,18 +169,20 @@ export class AuthService {
     };
   }
 
-  private async createSession(userId: string, meta?: { ip?: string; userAgent?: string }): Promise<string> {
+  private async prepareSession(userId: string, meta?: { ip?: string; userAgent?: string }): Promise<{ cookieToken: string; statement: BatchStatement }> {
     const sessionId = generateId('ses');
     const signed = await signHmacToken(sessionId, this.sessionSecret);
     const tokenHash = await sha256Hex(signed);
     const expiresAt = new Date(Date.now() + 7 * 86_400_000).toISOString();
 
-    await this.db.execute(
-      `INSERT INTO sessions (id, user_id, token_hash, ip_address, user_agent, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [sessionId, userId, tokenHash, meta?.ip ?? null, meta?.userAgent?.slice(0, 256) ?? null, expiresAt],
-    );
-    return signed;
+    return {
+      cookieToken: signed,
+      statement: {
+        sql: `INSERT INTO sessions (id, user_id, token_hash, ip_address, user_agent, expires_at)
+              SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM users WHERE id = ?)`,
+        params: [sessionId, userId, tokenHash, meta?.ip ?? null, meta?.userAgent?.slice(0, 256) ?? null, expiresAt, userId],
+      },
+    };
   }
 
   async logout(cookieToken: string): Promise<void> {

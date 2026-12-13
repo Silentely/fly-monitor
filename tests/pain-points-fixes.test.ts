@@ -98,6 +98,7 @@ describe('P0-1: Scoped API Token authorization', () => {
         budget: DOCKER_DEFAULT_BUDGET,
         masterEncryptionKey: 'scoped-token-test-master-key-32ch!',
         sessionSecret: 'scoped-token-test-session-key-32ch',
+        bootstrapToken: 'test-bootstrap-token-use-only-in-tests',
         getDiagnostics: (j, b) => selfMonitor.collect(db, cache, DOCKER_DEFAULT_BUDGET, j, b),
       };
       const { app } = createCoreApp(runtime);
@@ -106,7 +107,7 @@ describe('P0-1: Scoped API Token authorization', () => {
       const setupRes = await app.request('/api/v1/auth/setup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: 'admin', password: 'StrongPassword123!' }),
+        body: JSON.stringify({ username: 'admin', password: 'StrongPassword123!', bootstrapToken: runtime.bootstrapToken }),
       });
       expect(setupRes.status).toBe(201);
       const cookie = (setupRes.headers.get('set-cookie') ?? '').split(';')[0]!;

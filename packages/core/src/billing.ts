@@ -218,6 +218,11 @@ export class BillingService {
 
         const { client } = await this.accounts.createFlyClient(accountId);
         const now = nowIso();
+        await this.runtime.db.execute(
+          `INSERT INTO system_settings (key, value_json, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+          [`billing_attempt:${org.id}`, JSON.stringify(now), now],
+        );
         const defaultStart = `${now.slice(0, 7)}-01T00:00:00.000Z`;
         const nextMonth = new Date(Date.UTC(Number(now.slice(0, 4)), Number(now.slice(5, 7)), 1)).toISOString();
 
@@ -368,9 +373,7 @@ export class BillingService {
                id, organization_id, account_id, org_slug, period_start, period_end,
                data_source, policy_version, unavailable_fields, synced_at
              ) VALUES (?, ?, ?, ?, ?, ?, 'unavailable', '2026-12', ?, ?)
-             ON CONFLICT(organization_id, period_start) DO UPDATE SET
-               unavailable_fields = excluded.unavailable_fields,
-               synced_at = excluded.synced_at`,
+             ON CONFLICT(organization_id, period_start) DO NOTHING`,
             [
               generateId('bil'),
               org.id,
@@ -526,6 +529,7 @@ export class BillingService {
       breakdown_json: string | null;
       unavailable_fields: string | null;
       synced_at: string | null;
+      last_attempt_at: string | null;
     }>(
       `SELECT
          bs.id AS snapshot_id,
@@ -553,7 +557,8 @@ export class BillingService {
          bs.policy_version,
          bs.breakdown_json,
          bs.unavailable_fields,
-         bs.synced_at
+         bs.synced_at,
+         (SELECT updated_at FROM system_settings WHERE key = 'billing_attempt:' || o.id) AS last_attempt_at
        FROM organizations o
        LEFT JOIN (
          SELECT bs1.*
@@ -641,7 +646,8 @@ export class BillingService {
           ? safeJsonParse<string[]>(r.unavailable_fields ?? '[]', [])
           : ['Billing snapshot not synced yet'],
         forecast,
-        syncedAt: r.synced_at,
+        syncedAt: dataSource === 'unavailable' ? null : r.synced_at,
+        lastAttemptAt: r.last_attempt_at,
         officialDashboardUrl: `https://fly.io/dashboard/${encodeURIComponent(r.org_slug)}/billing`,
       };
     });

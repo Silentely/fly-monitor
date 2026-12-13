@@ -19,6 +19,7 @@ cp .env.example .env
 # 2. Generate strong secrets (>= 32 chars)
 openssl rand -hex 32   # paste into MASTER_ENCRYPTION_KEY
 openssl rand -hex 32   # paste into SESSION_SECRET
+openssl rand -hex 32   # paste into BOOTSTRAP_TOKEN for first-time setup
 
 # 3. Build and launch
 docker compose up -d --build
@@ -34,7 +35,7 @@ curl http://127.0.0.1:8080/readyz
 # -> {"status":"ready","db":true}
 ```
 
-Open `http://<your-host>:8080` to create the administrator account.
+Open the console from localhost or over HTTPS, then enter the separate `BOOTSTRAP_TOKEN` when creating the administrator account. Remove the token from the environment after setup.
 
 ---
 
@@ -44,6 +45,7 @@ Open `http://<your-host>:8080` to create the administrator account.
 |---|---|---|---|
 | `MASTER_ENCRYPTION_KEY` | **Yes** | — | AES-256-GCM master encryption key (`>= 16` chars, recommend 32-byte hex). |
 | `SESSION_SECRET` | **Yes** | — | HMAC-SHA256 session cookie signing key (`>= 16` chars, recommend 32-byte hex). |
+| `BOOTSTRAP_TOKEN` | For initial setup | — | One-time setup credential (at least 32 characters). Existing installations can leave it unset. |
 | `PORT` | No | `8080` | Internal HTTP server port. |
 | `DATA_DIR` | No | `/data` | SQLite database directory inside container. |
 | `NODE_OPTIONS` | No | `--max-old-space-size=160` | V8 heap cap for low-RAM containers. |
@@ -89,3 +91,21 @@ server {
 1. **Before upgrading**, export an encrypted backup from **Diagnostics & Settings -> Export Encrypted Backup** or use a [SQLite file backup](./backup-and-restore.md#sqlite-file-backup).
 2. Pull the pinned image version or rebuild from the target tag.
 3. Restart with `docker compose up -d`. Incremental SQLite migrations run automatically on startup without overwriting accounts, snapshots, or billing history.
+
+### Rotate credentials encrypted with an old master key
+
+Standalone rejects missing keys and the old built-in and example values. Generate independent random values for `MASTER_ENCRYPTION_KEY` and `SESSION_SECRET`. If the SQLite volume contains credentials encrypted with the old master key, rotate them before starting the upgraded service.
+
+1. Stop all Standalone processes using the SQLite volume and make a [file-level backup](./backup-and-restore.md#sqlite-file-backup).
+2. Set the new `MASTER_ENCRYPTION_KEY` and `SESSION_SECRET` in `.env`. Load the actual previous master key into the shell environment as `PREVIOUS_MASTER_ENCRYPTION_KEY` without exposing it in the command line or logs.
+3. Run the rotation command from the upgraded image with the existing volume attached.
+
+   ```bash
+   docker compose build fly-monitor
+   docker compose run --rm --no-deps -e PREVIOUS_MASTER_ENCRYPTION_KEY fly-monitor node apps/standalone/dist/rotate-master-key.js
+   unset PREVIOUS_MASTER_ENCRYPTION_KEY
+   ```
+
+4. After rotation succeeds, use `docker compose up -d`, sign in again, and verify account, proxy, and notification connectivity. Export a new backup. Treat credentials previously protected by a known key as exposed and replace them at their providers.
+
+For a source installation, run `node apps/standalone/dist/rotate-master-key.js` after building, using the same `SQLITE_PATH` or `DATA_DIR` as the stopped service and supplying the two master keys through the environment. Rotation leaves the database unchanged if any credential cannot be decrypted or the transaction fails. Keep the old key securely if you still need an older backup.

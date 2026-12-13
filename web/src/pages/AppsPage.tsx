@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Play,
   Square,
@@ -84,6 +84,8 @@ export function AppsPage({ locale }: { locale: Locale }) {
   const [accounts, setAccounts] = useState<AccountOpt[]>([]);
   const [search, setSearch] = useState('');
   const [selectedApp, setSelectedApp] = useState<string | null>(null);
+  const selection = useRef<{ name: string; accountId: string; controller: AbortController } | null>(null);
+  useEffect(() => () => selection.current?.controller.abort(), []);
   const [detail, setDetail] = useState<{
     app: AppRow & { officialConsoleUrl?: string };
     machines: MachineRow[];
@@ -150,18 +152,24 @@ export function AppsPage({ locale }: { locale: Locale }) {
     return () => controller.abort();
   }, []);
 
-  const openApp = async (appName: string, keepSubTab = false) => {
+  const openApp = async (appName: string, accountId: string, keepSubTab = false) => {
+    if (keepSubTab && (selection.current?.name !== appName || selection.current.accountId !== accountId)) return;
+    selection.current?.controller.abort();
+    const current = { name: appName, accountId, controller: new AbortController() };
+    selection.current = current;
     setSelectedApp(appName);
     if (!keepSubTab) {
+      setDetail(null);
       setSubTab('machines');
       setLogs([]);
       setLogsNextToken(null);
       setRemoteDeployments(null);
     }
     try {
-      const res = await apiRequest<typeof detail>(`/api/v1/apps/${encodeURIComponent(appName)}`);
-      setDetail(res);
+      const res = await apiRequest<typeof detail>(`/api/v1/apps/${encodeURIComponent(appName)}?accountId=${encodeURIComponent(accountId)}`, { signal: current.controller.signal });
+      if (selection.current === current) setDetail(res);
     } catch (err) {
+      if (selection.current !== current || current.controller.signal.aborted) return;
       setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
     }
   };
@@ -189,6 +197,7 @@ export function AppsPage({ locale }: { locale: Locale }) {
 
   const handleDeleteApp = async () => {
     if (!detail || busyAction === 'delete-app') return;
+    const current = selection.current;
     const appName = detail.app.app_name;
     const typed = window.prompt(t(locale, 'appsDeletePrompt', { app: appName }));
     if (typed !== appName) return;
@@ -198,8 +207,12 @@ export function AppsPage({ locale }: { locale: Locale }) {
       await apiRequest(`/api/v1/apps/${encodeURIComponent(appName)}?accountId=${encodeURIComponent(detail.app.account_id)}`, {
         method: 'DELETE',
       });
-      setDetail(null);
-      setSelectedApp(null);
+      if (selection.current === current) {
+        current?.controller.abort();
+        selection.current = null;
+        setDetail(null);
+        setSelectedApp(null);
+      }
       setMsg({ type: 'info', text: t(locale, 'appsDeletedMsg', { app: appName }) });
       await loadApps();
     } catch (err) {
@@ -238,7 +251,7 @@ export function AppsPage({ locale }: { locale: Locale }) {
         body: { accountId: detail.app.account_id, action },
       });
       setMsg({ type: 'info', text: t(locale, 'appsMachineActionSent', { action: actionLabel, id: machineId }) });
-      await openApp(detail.app.app_name, true);
+      await openApp(detail.app.app_name, detail.app.account_id, true);
     } catch (err) {
       setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -258,7 +271,7 @@ export function AppsPage({ locale }: { locale: Locale }) {
         body: { accountId: detail.app.account_id },
       });
       setMsg({ type: 'info', text: t(locale, 'appsMachineCloned', { id: machineId }) });
-      await openApp(detail.app.app_name, true);
+      await openApp(detail.app.app_name, detail.app.account_id, true);
     } catch (err) {
       setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -353,14 +366,16 @@ export function AppsPage({ locale }: { locale: Locale }) {
   };
 
   const loadDeployments = async () => {
-    if (!detail) return;
+    const current = selection.current;
+    if (!detail || !current || detail.app.app_name !== current.name || detail.app.account_id !== current.accountId) return;
     try {
       const res = await apiRequest<{
         local: DeploymentRow[];
         remote: Array<Record<string, unknown>>;
         remoteAvailable: boolean;
         remoteNote: string | null;
-      }>(`/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/deployments?accountId=${encodeURIComponent(detail.app.account_id)}`);
+      }>(`/api/v1/apps/${encodeURIComponent(current.name)}/deployments?accountId=${encodeURIComponent(current.accountId)}`, { signal: current.controller.signal });
+      if (selection.current !== current) return;
       setRemoteDeployments({
         remote: res.remote,
         remoteAvailable: res.remoteAvailable,
@@ -368,6 +383,7 @@ export function AppsPage({ locale }: { locale: Locale }) {
       });
       setDetail((prev) => (prev ? { ...prev, deployments: res.local } : prev));
     } catch (err) {
+      if (selection.current !== current || current.controller.signal.aborted) return;
       setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
     }
   };
@@ -391,7 +407,7 @@ export function AppsPage({ locale }: { locale: Locale }) {
       setMsg({ type: 'info', text: t(locale, 'appsDeploySubmitted') });
       setDeployImage('');
       setDeployRef('');
-      await openApp(detail.app.app_name, true);
+      await openApp(detail.app.app_name, detail.app.account_id, true);
       await loadDeployments();
     } catch (err) {
       setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
@@ -444,7 +460,7 @@ export function AppsPage({ locale }: { locale: Locale }) {
             count: res.updatedMachines?.length ?? 0,
           }),
         });
-        await openApp(detail.app.app_name, true);
+        await openApp(detail.app.app_name, detail.app.account_id, true);
         if (subTab === 'deploy') {
           await loadDeployments();
         }
@@ -472,7 +488,7 @@ export function AppsPage({ locale }: { locale: Locale }) {
         },
       });
       setMsg({ type: 'info', text: t(locale, 'appsDeploySubmitted') });
-      await openApp(detail.app.app_name, true);
+      await openApp(detail.app.app_name, detail.app.account_id, true);
       await loadDeployments();
     } catch (err) {
       setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
@@ -601,7 +617,7 @@ export function AppsPage({ locale }: { locale: Locale }) {
                 <tr
                   key={a.id}
                   style={{ cursor: 'pointer', background: selectedApp === a.app_name ? 'var(--accent-soft)' : undefined }}
-                  onClick={() => openApp(a.app_name)}
+                  onClick={() => openApp(a.app_name, a.account_id)}
                 >
                   <td>
                     <div style={{ fontWeight: 600 }}>{a.app_name}</div>

@@ -11,7 +11,7 @@ import {
   NodeSqliteProvider,
   createNodeCapabilities,
 } from '@fly-monitor/runtime-node';
-import { createCoreApp } from '@fly-monitor/core';
+import { createCoreApp, requireRuntimeSecret } from '@fly-monitor/core';
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -31,6 +31,7 @@ export interface StandaloneServerOptions {
   staticDir?: string;
   masterEncryptionKey?: string;
   sessionSecret?: string;
+  bootstrapToken?: string;
   enableScheduler?: boolean;
 }
 
@@ -41,14 +42,9 @@ export async function startStandaloneServer(opts: StandaloneServerOptions = {}) 
   const dbPath = opts.dbPath ?? process.env.SQLITE_PATH ?? join(dataDir, 'fly-monitor.sqlite');
   const staticDir = opts.staticDir ?? process.env.STATIC_DIR ?? resolve(process.cwd(), 'web/dist');
 
-  const masterEncryptionKey =
-    opts.masterEncryptionKey ??
-    process.env.MASTER_ENCRYPTION_KEY ??
-    'dev-insecure-master-key-change-in-production-32bytes';
-  const sessionSecret =
-    opts.sessionSecret ??
-    process.env.SESSION_SECRET ??
-    'dev-insecure-session-secret-change-in-production-32bytes';
+  const masterEncryptionKey = requireRuntimeSecret('MASTER_ENCRYPTION_KEY', opts.masterEncryptionKey ?? process.env.MASTER_ENCRYPTION_KEY);
+  const sessionSecret = requireRuntimeSecret('SESSION_SECRET', opts.sessionSecret ?? process.env.SESSION_SECRET);
+  const bootstrapToken = opts.bootstrapToken ?? process.env.BOOTSTRAP_TOKEN;
 
   const db = new NodeSqliteProvider(dbPath);
   await runMigrations(db);
@@ -73,6 +69,7 @@ export async function startStandaloneServer(opts: StandaloneServerOptions = {}) 
     flyctlVersion,
   });
 
+  let lastSchedulerSuccessAt: string | null = null;
   const runtime: RuntimeContext = {
     db,
     cache,
@@ -82,8 +79,11 @@ export async function startStandaloneServer(opts: StandaloneServerOptions = {}) 
     budget,
     masterEncryptionKey,
     sessionSecret,
-    getDiagnostics: (jobStats, budgetStats) =>
-      selfMonitor.collect(db, cache, budget, jobStats, budgetStats),
+    bootstrapToken,
+    getDiagnostics: async (jobStats, budgetStats) => ({
+      ...await selfMonitor.collect(db, cache, budget, jobStats, budgetStats),
+      scheduler: { enabled: opts.enableScheduler !== false, lastSuccessAt: lastSchedulerSuccessAt },
+    }),
   };
 
   const { app, jobs, systemLogs } = createCoreApp(runtime);
@@ -117,15 +117,22 @@ export async function startStandaloneServer(opts: StandaloneServerOptions = {}) 
       try {
         await jobs.scheduleDueJobs();
         await jobs.processBatch(3);
+        lastSchedulerSuccessAt = new Date().toISOString();
       } catch (err) {
         // Isolated scheduler tick
-        await systemLogs.error('jobs', `Background scheduler tick failed: ${err instanceof Error ? err.message : String(err)}`);
+        await systemLogs.error('jobs', `Background scheduler tick failed: ${err instanceof Error ? err.message : String(err)}`, {
+          details: { lastSchedulerSuccessAt },
+        });
       }
     }, 60_000);
     schedulerTimer.unref();
   }
 
-  const server = serve({ fetch: app.fetch, port, hostname: host });
+  const server = serve({
+    fetch: (request, env) => app.fetch(request, { clientAddress: env.incoming.socket.remoteAddress }),
+    port,
+    hostname: host,
+  });
 
   const shutdown = async () => {
     if (schedulerTimer) clearInterval(schedulerTimer);

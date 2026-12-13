@@ -1,4 +1,5 @@
 import type { BatchStatement, DatabaseProvider } from '@fly-monitor/shared';
+import { LATEST_SCHEMA_VERSION } from '@fly-monitor/database';
 
 export interface D1PreparedStatementLike {
   bind(...values: unknown[]): D1PreparedStatementLike;
@@ -66,7 +67,10 @@ export class CloudflareD1Provider implements DatabaseProvider {
 
   async healthCheck(): Promise<boolean> {
     try {
-      const row = await this.queryOne<{ ok: number }>('SELECT 1 AS ok');
+      const row = await this.queryOne<{ ok: number }>(
+        'SELECT EXISTS(SELECT 1 FROM d1_migrations WHERE substr(name, 1, 4) = ?) AS ok',
+        [LATEST_SCHEMA_VERSION],
+      );
       return row?.ok === 1;
     } catch {
       return false;

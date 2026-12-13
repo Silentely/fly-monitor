@@ -30,6 +30,7 @@ interface BillingOverview {
       confidence: string;
     };
     syncedAt: string | null;
+    lastAttemptAt: string | null;
     officialDashboardUrl: string;
   }>;
   unlinkedAccounts?: Array<{
@@ -89,6 +90,7 @@ export function BillingPage({ locale }: { locale: Locale }) {
       await load();
     } catch (err) {
       setFeedback({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+      await load();
     } finally {
       setBusyKey((prev) => (prev === key ? null : prev));
     }
@@ -289,6 +291,9 @@ export function BillingPage({ locale }: { locale: Locale }) {
                       {org.syncedAt
                         ? t(locale, 'billingSyncedTime', { time: formatRelativeTime(org.syncedAt, locale) })
                         : t(locale, 'billingNotSyncedYet')}
+                      {org.lastAttemptAt && (!org.syncedAt || org.lastAttemptAt > org.syncedAt) && (
+                        <div>{t(locale, 'billingAttemptTime', { time: formatRelativeTime(org.lastAttemptAt, locale) })}</div>
+                      )}
                     </div>
                   </td>
                   <td>

@@ -290,6 +290,11 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
   let registryUnauthorized: boolean;
   let failMachineUpdate: boolean;
   let machineUpdateCalls: Array<{ machineId: string; image: string }>;
+  let liveMachineImages: Map<string, string>;
+  let failMachineId: string | null;
+  let holdMachineUpdate: (() => Promise<void>) | null;
+  let remoteDeployments: Array<{ id: number; status: string; created_at: string; git: { ref: string } }>;
+  let deploymentLookupUnavailable: boolean;
 
   function createStubTransport(): AccountTransport {
     return {
@@ -373,35 +378,58 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
         if (u.pathname === '/v1/apps') {
           return ok({ apps: [{ id: 'app_1', name: 'relay-api', machine_count: 1, network: 'default' }] });
         }
+        if (u.pathname === '/api/v1/apps/relay-api/deployments') {
+          if (req.method !== 'POST') return ok({ data: remoteDeployments });
+          const { ref } = JSON.parse(String(req.body)) as { ref: string };
+          const deployment = {
+            id: 100 + remoteDeployments.length,
+            status: 'running',
+            created_at: new Date().toISOString(),
+            git: { ref },
+          };
+          remoteDeployments.unshift(deployment);
+          return ok({ data: deployment });
+        }
+        const deployment = u.pathname.match(/^\/api\/v1\/apps\/relay-api\/deployments\/(\d+)$/);
+        if (deployment) {
+          if (deploymentLookupUnavailable) {
+            return { status: 503, statusText: 'Unavailable', headers: {}, bodyText: '', latencyMs: 3 };
+          }
+          return ok({ data: remoteDeployments.find((item) => item.id === Number(deployment[1])) });
+        }
         if (u.pathname === '/v1/apps/relay-api/machines') {
-          return ok([
+          return ok([...liveMachineImages].map(([id, image]) => (
             {
-              id: 'm_001',
-              name: 'relay-sin-1',
+              id,
+              name: id,
               state: 'started',
               region: 'sin',
-              image_ref: { digest: DIGEST_OLD },
+              image_ref: { digest: image.includes('@') ? image.split('@')[1] : DIGEST_OLD },
               config: {
-                image: 'ghcr.io/org/relay:v1',
+                image,
                 guest: { cpus: 1, cpu_kind: 'shared', memory_mb: 256 },
               },
               checks: [{ status: 'passing' }],
-            },
-          ]);
+            }
+          )));
         }
-        if (u.pathname === '/v1/apps/relay-api/machines/m_001/lease') {
+        if (/^\/v1\/apps\/relay-api\/machines\/m_\d+\/lease$/.test(u.pathname)) {
           if (req.method === 'POST') {
             return ok({ status: 'success', data: { nonce: 'lease_1', expires_at: Date.now() + 30000 } });
           }
           return ok({ status: 'success' });
         }
-        if (u.pathname === '/v1/apps/relay-api/machines/m_001' && req.method === 'POST') {
-          if (failMachineUpdate) {
+        const machine = u.pathname.match(/^\/v1\/apps\/relay-api\/machines\/(m_\d+)$/)?.[1];
+        if (machine && req.method === 'POST') {
+          if (failMachineUpdate || machine === failMachineId) {
             return { status: 500, statusText: 'Internal Error', headers: {}, bodyText: 'machine update failed', latencyMs: 3 };
           }
+          await holdMachineUpdate?.();
           const payload = JSON.parse(String(req.body ?? '{}')) as { config?: { image?: string } };
-          machineUpdateCalls.push({ machineId: 'm_001', image: payload.config?.image ?? '' });
-          return ok({ id: 'm_001', state: 'started', region: 'sin' });
+          const image = payload.config?.image ?? '';
+          liveMachineImages.set(machine, image);
+          machineUpdateCalls.push({ machineId: machine, image });
+          return ok({ id: machine, state: 'started', region: 'sin' });
         }
         if (u.pathname === '/v1/apps/relay-api/volumes') {
           return ok([]);
@@ -425,6 +453,11 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
     registryUnauthorized = false;
     failMachineUpdate = false;
     machineUpdateCalls = [];
+    liveMachineImages = new Map([['m_001', 'ghcr.io/org/relay:v1']]);
+    failMachineId = null;
+    holdMachineUpdate = null;
+    remoteDeployments = [];
+    deploymentLookupUnavailable = false;
 
     db = new NodeSqliteProvider(':memory:');
     await runMigrations(db);
@@ -439,6 +472,7 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
       budget: DOCKER_DEFAULT_BUDGET,
       masterEncryptionKey: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
       sessionSecret: 'test-session-secret-0123456789abcdef',
+      bootstrapToken: 'test-bootstrap-token-use-only-in-tests',
       getDiagnostics: (jobStats, budgetStats) => monitor.collect(db, cache, DOCKER_DEFAULT_BUDGET, jobStats, budgetStats),
     };
 
@@ -448,7 +482,7 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
     const boot = await app.request('/api/v1/auth/setup', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: 'admin', password: 'strong-password-123' }),
+      body: JSON.stringify({ username: 'admin', password: 'strong-password-123', bootstrapToken: runtime.bootstrapToken }),
     });
     expect(boot.status).toBe(201);
     cookie = boot.headers.get('set-cookie')?.split(';')[0] ?? '';
@@ -469,6 +503,141 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
   afterEach(async () => {
     monitor.stop();
     await db.close?.();
+  });
+
+  const deploy = (body: Record<string, unknown>) => app.request('/api/v1/apps/relay-api/deployments', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ accountId, ...body }),
+  });
+
+  it.each([
+    ['complete', 'succeeded'],
+    ['failed', 'failed'],
+    ['stopped', 'cancelled'],
+  ])('reconciles an upstream source deployment in %s before allowing another', async (remoteStatus, localStatus) => {
+    const first = await deploy({ deployType: 'source', ref: 'main' });
+    expect(first.status).toBe(201);
+    const { id } = await first.json() as { id: string };
+    expect(await db.queryOne('SELECT remote_deployment_id, status FROM deployments WHERE id = ?', [id]))
+      .toEqual({ remote_deployment_id: '100', status: 'running' });
+
+    expect((await deploy({ deployType: 'source', ref: 'main' })).status).toBe(409);
+    remoteDeployments[0]!.status = remoteStatus;
+    expect((await deploy({ deployType: 'source', ref: 'main' })).status).toBe(201);
+    expect(await db.queryOne('SELECT status, finished_at FROM deployments WHERE id = ?', [id]))
+      .toEqual({ status: localStatus, finished_at: expect.any(String) });
+  });
+
+  it('keeps an unknown or unavailable source state locked, and repairs a legacy missing remote ID', async () => {
+    const first = await deploy({ deployType: 'source', ref: 'refs/heads/main' });
+    expect(first.status).toBe(201);
+    const { id } = await first.json() as { id: string };
+    remoteDeployments[0]!.status = 'unknown_new_status';
+    expect((await deploy({ deployType: 'source', ref: 'main' })).status).toBe(409);
+    remoteDeployments[0]!.status = 'complete';
+    deploymentLookupUnavailable = true;
+    expect((await deploy({ deployType: 'source', ref: 'main' })).status).toBe(409);
+    expect(await db.queryOne('SELECT status FROM deployments WHERE id = ?', [id])).toEqual({ status: 'running' });
+
+    await db.execute("UPDATE deployments SET remote_deployment_id = '' WHERE id = ?", [id]);
+    deploymentLookupUnavailable = false;
+    remoteDeployments.push({ ...remoteDeployments[0]!, id: 999 });
+    expect((await deploy({ deployType: 'source', ref: 'main' })).status).toBe(409);
+    remoteDeployments.pop();
+    const list = await app.request(`/api/v1/apps/relay-api/deployments?accountId=${accountId}`, {
+      headers: { Cookie: cookie },
+    });
+    expect(list.status).toBe(200);
+    expect(await list.json()).toMatchObject({ local: [{ id, remote_deployment_id: '100', status: 'succeeded' }] });
+  });
+
+  it('reconciles the active source rows shown in the general deployment list', async () => {
+    const first = await deploy({ deployType: 'source', ref: 'main' });
+    expect(first.status).toBe(201);
+    const { id } = await first.json() as { id: string };
+    remoteDeployments[0]!.status = 'complete';
+    const list = await app.request('/api/v1/deployments?appName=relay-api', { headers: { Cookie: cookie } });
+    expect(list.status).toBe(200);
+    expect(await list.json()).toMatchObject({ items: [{ id, status: 'succeeded' }] });
+  });
+
+  it('retries a partially failed rollout under the same key and updates only the remaining machine', async () => {
+    liveMachineImages.set('m_002', 'ghcr.io/org/relay:v1');
+    remoteDigest = DIGEST_NEW;
+    failMachineId = 'm_002';
+    const body = { deployType: 'pull_latest', idempotencyKey: 'rollout-retry' };
+    const first = await deploy(body);
+    expect(first.status).toBeGreaterThanOrEqual(500);
+    const failed = await db.queryOne<{ id: string; status: string }>(
+      'SELECT id, status FROM deployments WHERE idempotency_key = ?',
+      [body.idempotencyKey],
+    );
+    expect(failed?.status).toBe('failed');
+    expect(machineUpdateCalls.map((call) => call.machineId)).toEqual(['m_001']);
+
+    failMachineId = null;
+    let started!: () => void;
+    let finish!: () => void;
+    const updateStarted = new Promise<void>((resolve) => { started = resolve; });
+    const updateCanFinish = new Promise<void>((resolve) => { finish = resolve; });
+    holdMachineUpdate = () => { started(); return updateCanFinish; };
+    const retry = deploy(body);
+    try {
+      const earlyResponse = await Promise.race([updateStarted, retry]);
+      expect(earlyResponse).toBeUndefined();
+      expect((await deploy(body)).status).toBe(409);
+    } finally {
+      finish();
+    }
+    const response = await retry;
+    expect(response.status).toBe(201);
+    expect(await response.json()).toMatchObject({ id: failed?.id, updatedMachines: ['m_002'] });
+    expect(machineUpdateCalls.map((call) => call.machineId)).toEqual(['m_001', 'm_002']);
+    expect(await db.queryOne(
+      'SELECT id, status, error_message, previous_image_digest FROM deployments WHERE idempotency_key = ?',
+      [body.idempotencyKey],
+    )).toEqual({ id: failed?.id, status: 'succeeded', error_message: null, previous_image_digest: DIGEST_OLD });
+    const replay = await deploy(body);
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toMatchObject({ id: failed?.id, reason: 'idempotent_replay' });
+    expect(machineUpdateCalls.map((call) => call.machineId)).toEqual(['m_001', 'm_002']);
+  });
+
+  it('resumes a failed image rule against live machines when the available snapshot looks current', async () => {
+    expect((await deploy({ deployType: 'source', ref: 'main' })).status).toBe(201);
+    remoteDeployments[0]!.status = 'complete';
+    liveMachineImages.set('m_002', 'ghcr.io/org/relay:v1');
+    remoteDigest = DIGEST_NEW;
+    failMachineId = 'm_002';
+
+    const rule = await app.request('/api/v1/automation/rules', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        name: 'Relay Image Rule',
+        ruleType: 'auto_image_update',
+        scopeType: 'app',
+        condition: { intervalSec: 3600, appNames: ['relay-api'] },
+        action: { mode: 'auto_update', notifyOnUpdate: false },
+      }),
+    });
+    expect(rule.status).toBe(201);
+    const { id } = await rule.json() as { id: string };
+    const run = () => app.request(`/api/v1/automation/rules/${id}/run`, { method: 'POST', headers: { Cookie: cookie } });
+    const initialRun = await run();
+    expect(initialRun.status).toBe(200);
+    expect(await initialRun.json()).toMatchObject({ failedCount: 1, items: [{ status: 'update_failed' }] });
+    expect(machineUpdateCalls.map((call) => call.machineId)).toEqual(['m_001']);
+    expect(await db.queryOne("SELECT status FROM deployments WHERE deploy_type = 'source'")).toEqual({ status: 'succeeded' });
+    // Only the first machine was part of the prior snapshot.
+    await db.execute("UPDATE machines_snapshot SET image_digest = ? WHERE machine_id = 'm_001'", [DIGEST_NEW]);
+    failMachineId = null;
+
+    const retry = await run();
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toMatchObject({ updatedCount: 1, items: [{ status: 'updated' }] });
+    expect(machineUpdateCalls.map((call) => call.machineId)).toEqual(['m_001', 'm_002']);
   });
 
   it('returns noop (updated: false) when remote digest matches current digest', async () => {

@@ -165,6 +165,8 @@ export class CloudflareAccountTransport implements AccountTransport {
           throw new AppError('UPSTREAM_TIMEOUT', `Cloudflare fetch timed out after ${timeoutMs}ms`, 504);
         }
 
+        // A hostname requires one A lookup, one AAAA lookup, and the outbound fetch.
+        req.reserveSubrequests?.(isIpLiteral(currentParsed.hostname) ? 1 : 3);
         await this.resolveAndAssertSafeHost(currentParsed.hostname, controller.signal);
 
         if (Date.now() >= deadline) {

@@ -6,12 +6,14 @@ Fly Monitor is designed for self-hosted multi-account operations where Fly.io AP
 
 - **Cipher & Key Derivation**: Fly.io API tokens, proxy passwords, and notification channel secrets are encrypted using **AES-256-GCM** with **HKDF-SHA256** key derivation and a versioned ciphertext prefix (`v1:<iv>:<ciphertext>`).
 - **Master Key Handling**: `MASTER_ENCRYPTION_KEY` is supplied exclusively via Cloudflare Worker Secrets or Docker environment variables. It is never written to D1/SQLite or committed to Git.
+- **Standalone key rotation**: If an older deployment used a built-in or example master key, use the [offline SQLite rotation procedure](./deployment-docker.md#rotate-credentials-encrypted-with-an-old-master-key) to migrate stored credentials before restarting.
 
 > [!IMPORTANT]
 > Back up `MASTER_ENCRYPTION_KEY` securely outside the database. Without it, encrypted credentials in the database or backup JSON files cannot be decrypted.
 
 ## Authentication & Authorization
 
+- **First administrator**: Initial setup requires the separately configured `BOOTSTRAP_TOKEN` of at least 32 characters. Setup consumes it for that database in the same transaction that writes the administrator and initial session. Remove the token from configuration after setup.
 - **Password Storage**: User passwords are hashed with **PBKDF2-SHA256** (100,000 iterations, 16-byte random salt, constant-time verification).
 - **Sessions**: Stored in `HttpOnly; SameSite=Lax` cookies (`Secure` when the app receives an HTTPS URL), signed with **HMAC-SHA256**, and backed by database session revocation.
 - **API Tokens**: Scoped personal API tokens (`fm_...`) are stored as SHA-256 hashes only; the plaintext token is displayed once at creation time. Tokens created through the API default to `read` when `scopes` is omitted or empty. `write` also grants read access. Protected mutations require write access and any role required by the route. The API Explorer uses the selected endpoint to decide whether its execution request requires read or write access.
@@ -27,4 +29,5 @@ Fly Monitor is designed for self-hosted multi-account operations where Fly.io AP
 
 - Logs, error payloads, and generated cURL snippets automatically redact `FlyV1`, `fo1_`, `fm1r_`, `fm2_`, `Bearer` tokens, and proxy credentials.
 - Application secrets views display metadata only — never plaintext secret values.
+- Explorer machine details and lists include an allowlisted subset of operational metadata and exclude environment values and inline files.
 - Audit entries for actions such as account changes and API Explorer requests are viewable under **Diagnostics & Settings** and `GET /api/v1/audit`.

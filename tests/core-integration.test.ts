@@ -190,6 +190,7 @@ describe('Core Integration & Runtime Guarantees', () => {
       budget: DOCKER_DEFAULT_BUDGET,
       masterEncryptionKey: 'integration-test-master-key-32-chars!',
       sessionSecret: 'integration-test-session-secret-32-ch!',
+      bootstrapToken: 'test-bootstrap-token-use-only-in-tests',
       getDiagnostics: (j, b) => selfMonitor.collect(db, cache, DOCKER_DEFAULT_BUDGET, j, b),
     };
   });
@@ -215,7 +216,7 @@ describe('Core Integration & Runtime Guarantees', () => {
     const setupRes = await app.request('/api/v1/auth/setup', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: 'admin', password: 'StrongPassword123!' }),
+      body: JSON.stringify({ username: 'admin', password: 'StrongPassword123!', bootstrapToken: runtime.bootstrapToken }),
     });
     expect(setupRes.status).toBe(201);
     const cookie = setupRes.headers.get('set-cookie')!.split(';')[0]!;
@@ -439,7 +440,7 @@ describe('Core Integration & Runtime Guarantees', () => {
     const setupRes = await app.request('/api/v1/auth/setup', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: 'admin', password: 'StrongPassword123!' }),
+      body: JSON.stringify({ username: 'admin', password: 'StrongPassword123!', bootstrapToken: runtime.bootstrapToken }),
     });
     const cookie = setupRes.headers.get('set-cookie')!.split(';')[0]!;
 

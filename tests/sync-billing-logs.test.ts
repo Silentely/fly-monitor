@@ -18,6 +18,7 @@ function createTestRuntime(db: NodeSqliteProvider, transport: AccountTransport):
     budget: DOCKER_DEFAULT_BUDGET,
     masterEncryptionKey: 'test-sync-billing-logs-master-key-32!',
     sessionSecret: 'test-sync-billing-logs-session-key-32!',
+    bootstrapToken: 'test-bootstrap-token-use-only-in-tests',
     async getDiagnostics() {
       throw new Error('Diagnostics not used in test');
     },
@@ -28,7 +29,7 @@ async function setupAdminAndCookie(app: ReturnType<typeof createCoreApp>['app'])
   const res = await app.request('/api/v1/auth/setup', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: 'admin', password: 'StrongPassword123!' }),
+    body: JSON.stringify({ username: 'admin', password: 'StrongPassword123!', bootstrapToken: 'test-bootstrap-token-use-only-in-tests' }),
   });
   expect(res.status).toBe(201);
   const setCookie = res.headers.get('set-cookie') ?? '';

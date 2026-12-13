@@ -8,6 +8,7 @@ import {
 import { redactSensitiveText } from '@fly-monitor/security';
 import type { AccountService } from './accounts.js';
 import type { AuthService } from './auth.js';
+import { assertNoActiveDeployment } from './deployment-state.js';
 import type { NotificationService } from './jobs.js';
 import {
   buildPinnedImageRef,
@@ -364,48 +365,55 @@ export class ImageUpdateService {
    */
   async pullLatestForApp(params: PullLatestParams): Promise<PullLatestResult> {
     const { appName, accountId } = params;
-
-    // Idempotency key guard
-    if (params.idempotencyKey) {
-      const existingDep = await this.runtime.db.queryOne<{
-        id: string;
-        status: string;
-        image_ref: string | null;
-        image_digest: string | null;
-        previous_image_digest: string | null;
-      }>(
-        'SELECT id, status, image_ref, image_digest, previous_image_digest FROM deployments WHERE idempotency_key = ? LIMIT 1',
-        [params.idempotencyKey],
-      );
-      if (existingDep) {
+    const db = this.runtime.db;
+    const deployType = params.deployType ?? 'pull_latest';
+    const existing = params.idempotencyKey
+      ? await db.queryOne<{
+          id: string;
+          account_id: string;
+          app_name: string;
+          deploy_type: string;
+          status: string;
+          image_ref: string | null;
+          image_digest: string | null;
+          previous_image_ref: string | null;
+          previous_image_digest: string | null;
+          remote_deployment_id: string | null;
+          updated_at: string;
+        }>(
+          `SELECT id, account_id, app_name, deploy_type, status, image_ref, image_digest,
+                  previous_image_ref, previous_image_digest, remote_deployment_id, updated_at
+           FROM deployments WHERE idempotency_key = ?`,
+          [params.idempotencyKey],
+        )
+      : null;
+    if (existing) {
+      if (existing.account_id !== accountId || existing.app_name !== appName || existing.deploy_type !== deployType) {
+        throw new AppError('CONFLICT', 'The idempotency key belongs to a different deployment', 409);
+      }
+      if (existing.status === 'succeeded') {
         return {
-          id: existingDep.id,
+          id: existing.id,
           updated: false,
           reason: 'idempotent_replay',
-          image: existingDep.image_ref ?? '',
-          previousDigest: existingDep.previous_image_digest,
-          digest: existingDep.image_digest ?? '',
+          image: existing.image_ref ?? '',
+          previousDigest: existing.previous_image_digest,
+          digest: existing.image_digest ?? '',
           isMultiArch: false,
           updatedMachines: [],
         };
       }
+      if (existing.status !== 'failed') {
+        throw new AppError('CONFLICT', `Deployment ${existing.id} cannot be retried in its current state`, 409);
+      }
     }
-
-    // Single-app deployment mutex check
-    const active = await this.runtime.db.queryOne<{ id: string }>(
-      `SELECT id FROM deployments WHERE app_name = ? AND status IN ('pending', 'running') LIMIT 1`,
-      [appName],
-    );
-    if (active && !params.replace) {
-      throw new AppError('CONFLICT', `Deployment ${active.id} is already in progress for ${appName}`, 409);
-    }
-
-    const prevApp = await this.runtime.db.queryOne<{ current_image: string | null; current_digest: string | null }>(
-      'SELECT current_image, current_digest FROM apps_snapshot WHERE app_name = ? LIMIT 1',
-      [appName],
-    );
-
     const { client } = await this.accounts.createFlyClient(accountId);
+    await assertNoActiveDeployment(db, client, accountId, appName, params.replace);
+    const prevApp = await db.queryOne<{ current_image: string | null; current_digest: string | null }>(
+      'SELECT current_image, current_digest FROM apps_snapshot WHERE account_id = ? AND app_name = ? LIMIT 1',
+      [accountId, appName],
+    );
+
     const machines = (await client.listMachines(appName)).data ?? [];
     if (machines.length === 0) {
       throw new AppError('BAD_REQUEST', `App "${appName}" has no existing machines to update.`, 400);
@@ -415,7 +423,7 @@ export class ImageUpdateService {
       config?: { image?: string };
       image_ref?: { digest?: string };
     };
-    const currentImage = prevApp?.current_image?.trim() || firstMachine?.config?.image?.trim() || '';
+    const currentImage = existing?.previous_image_ref ?? (prevApp?.current_image?.trim() || firstMachine?.config?.image?.trim() || '');
     if (!currentImage) {
       throw new AppError(
         'BAD_REQUEST',
@@ -426,7 +434,7 @@ export class ImageUpdateService {
 
     const parsed = parseImageReference(currentImage);
 
-    // Collect current digest per machine (explicit @digest in config.image -> machine.image_ref.digest -> apps_snapshot.current_digest)
+    // Only the upstream Machine can confirm that its previous update took effect.
     const machineDigests: Array<string | null> = machines.map((m) => {
       const cfg = (m.config ?? {}) as { image?: string };
       const imgRef = (m.image_ref ?? {}) as { digest?: string };
@@ -438,7 +446,7 @@ export class ImageUpdateService {
           fromConfig = null;
         }
       }
-      return fromConfig ?? imgRef.digest ?? prevApp?.current_digest ?? null;
+      return fromConfig ?? imgRef.digest ?? null;
     });
     const knownDigests = machineDigests.filter((d): d is string => Boolean(d));
 
@@ -461,11 +469,13 @@ export class ImageUpdateService {
         });
       })());
 
-    const allUpToDate =
-      machineDigests.length > 0 &&
-      machineDigests.every((d) => isDigestUpToDate(d, resolved));
+    if (existing && (!existing.image_ref || existing.image_digest !== resolved.digest)) {
+      throw new AppError('CONFLICT', 'The idempotency key targets a different image digest', 409);
+    }
+    const pendingMachines = machines.filter((_, index) => !isDigestUpToDate(machineDigests[index], resolved));
+    const allUpToDate = pendingMachines.length === 0;
 
-    if (allUpToDate) {
+    if (allUpToDate && !existing) {
       await this.writeAuditSafe({
         actor: params.actor ?? { username: params.triggeredBy },
         action: 'deployment.pull_latest_noop',
@@ -491,7 +501,7 @@ export class ImageUpdateService {
     }
 
     // Respect user-stopped / auto-stop state during automated background updates
-    if (params.respectStoppedState) {
+    if (params.respectStoppedState && !allUpToDate) {
       const hasRunningMachine = machines.some((m) => {
         const st = String(m.state ?? '').toLowerCase();
         return st === 'started' || st === 'starting';
@@ -521,35 +531,42 @@ export class ImageUpdateService {
       }
     }
 
-    const depId = generateId('dep');
+    const depId = existing?.id ?? generateId('dep');
     const now = nowIso();
-    const targetImage = buildPinnedImageRef(parsed, resolved.digest);
-    const previousDigest = prevApp?.current_digest ?? knownDigests[0] ?? null;
-
-    await this.runtime.db.execute(
-      `INSERT INTO deployments (
-         id, account_id, app_name, remote_deployment_id, deploy_type, status, source_ref,
-         image_ref, image_digest, previous_image_ref, previous_image_digest, triggered_by, idempotency_key, started_at, updated_at
-       ) VALUES (?, ?, ?, NULL, ?, 'running', NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        depId,
-        accountId,
-        appName,
-        params.deployType ?? 'pull_latest',
-        targetImage,
-        resolved.digest,
-        prevApp?.current_image ?? currentImage,
-        previousDigest,
-        params.triggeredBy,
-        params.idempotencyKey ?? null,
-        now,
-        now,
-      ],
-    );
+    const targetImage = existing?.image_ref ?? buildPinnedImageRef(parsed, resolved.digest);
+    const previousDigest = existing ? existing.previous_image_digest : prevApp?.current_digest ?? knownDigests[0] ?? null;
+    const claimGuard = `(? = 1 OR NOT EXISTS (
+      SELECT 1 FROM deployments WHERE account_id = ? AND app_name = ? AND status IN ('pending', 'running')
+    ))`;
+    const claimParams = [params.replace ? 1 : 0, accountId, appName];
+    const claim = existing
+      ? await db.execute(
+          `UPDATE deployments SET status = 'running', error_message = NULL, finished_at = NULL, updated_at = ?
+           WHERE id = ? AND status = 'failed' AND updated_at = ? AND ${claimGuard}`,
+          [now, existing.id, existing.updated_at, ...claimParams],
+        )
+      : await db.execute(
+          `INSERT INTO deployments (
+             id, account_id, app_name, remote_deployment_id, deploy_type, status, source_ref,
+             image_ref, image_digest, previous_image_ref, previous_image_digest, triggered_by, idempotency_key, started_at, updated_at
+           ) SELECT ?, ?, ?, NULL, ?, 'running', NULL, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${claimGuard}
+           ON CONFLICT(idempotency_key) DO NOTHING`,
+          [
+            depId, accountId, appName, deployType, targetImage, resolved.digest, prevApp?.current_image ?? currentImage,
+            previousDigest, params.triggeredBy, params.idempotencyKey ?? null, now, now, ...claimParams,
+          ],
+        );
+    if (!claim.changes) {
+      throw new AppError('CONFLICT', `Another deployment is already in progress for ${appName}`, 409);
+    }
 
     const updatedMachines: string[] = [];
+    const previousMachineIds = existing?.remote_deployment_id?.startsWith('machines:')
+      ? existing.remote_deployment_id.slice('machines:'.length).split(',').filter(Boolean)
+      : [];
+    const completedMachines = () => [...new Set([...previousMachineIds, ...updatedMachines])];
     try {
-      for (const m of machines) {
+      for (const m of pendingMachines) {
         const mId = String(m.id ?? '');
         const cfg = (m.config ?? {}) as Record<string, unknown>;
         if (!mId) continue;
@@ -578,12 +595,30 @@ export class ImageUpdateService {
           }
         }
       }
+
+      const finishedAt = nowIso();
+      await db.batch([
+        {
+          sql: `UPDATE deployments SET status = 'succeeded', remote_deployment_id = ?, error_message = NULL,
+                  finished_at = ?, updated_at = ? WHERE id = ?`,
+          params: [`machines:${completedMachines().join(',')}`, finishedAt, finishedAt, depId],
+        },
+        {
+          sql: 'UPDATE apps_snapshot SET current_image = ?, current_digest = ?, updated_at = ? WHERE account_id = ? AND app_name = ?',
+          params: [targetImage, resolved.digest, finishedAt, accountId, appName],
+        },
+        ...completedMachines().map((id) => ({
+          sql: `UPDATE machines_snapshot SET image_ref = ?, image_digest = ?, updated_at = ?
+                WHERE account_id = ? AND app_name = ? AND machine_id = ?`,
+          params: [targetImage, resolved.digest, finishedAt, accountId, appName, id],
+        })),
+      ]);
     } catch (err) {
       const errMsg = redactSensitiveText(err instanceof Error ? err.message : String(err));
       const failedAt = nowIso();
-      await this.runtime.db.execute(
+      await db.execute(
         `UPDATE deployments SET status = 'failed', remote_deployment_id = ?, error_message = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
-        [updatedMachines.length > 0 ? `machines:${updatedMachines.join(',')}` : null, errMsg, failedAt, failedAt, depId],
+        [completedMachines().length > 0 ? `machines:${completedMachines().join(',')}` : null, errMsg, failedAt, failedAt, depId],
       );
       await this.writeAuditSafe({
         actor: params.actor ?? { username: params.triggeredBy },
@@ -597,21 +632,6 @@ export class ImageUpdateService {
       throw err;
     }
 
-    const finishedAt = nowIso();
-    await this.runtime.db.execute(
-      `UPDATE deployments SET status = 'succeeded', remote_deployment_id = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
-      [`machines:${updatedMachines.join(',')}`, finishedAt, finishedAt, depId],
-    );
-    await this.runtime.db.execute(
-      'UPDATE apps_snapshot SET current_image = ?, current_digest = ?, updated_at = ? WHERE app_name = ?',
-      [targetImage, resolved.digest, finishedAt, appName],
-    );
-    for (const mId of updatedMachines) {
-      await this.runtime.db.execute(
-        'UPDATE machines_snapshot SET image_ref = ?, image_digest = ?, updated_at = ? WHERE app_name = ? AND machine_id = ?',
-        [targetImage, resolved.digest, finishedAt, appName, mId],
-      );
-    }
     await this.runtime.cache.delete('overview:summary');
 
     await this.writeAuditSafe({
@@ -632,33 +652,15 @@ export class ImageUpdateService {
 
     return {
       id: depId,
-      updated: true,
+      updated: updatedMachines.length > 0,
       mode: 'machines_rolling_image',
+      ...(allUpToDate ? { reason: 'already latest' } : {}),
       image: targetImage,
       previousDigest,
       digest: resolved.digest,
       isMultiArch: resolved.isMultiArch,
       updatedMachines,
     };
-  }
-
-  /**
-   * Resolve notification channel IDs for an image_check rule.
-   * When explicit channelIds are configured on the rule, use them.
-   * Otherwise prioritize enabled Telegram channels (if any exist), falling back
-   * to default NotificationService routing (other channels or in-app).
-   */
-  private async resolveEffectiveChannelIds(configuredIds: string[]): Promise<string[] | undefined> {
-    if (configuredIds.length > 0) {
-      return configuredIds;
-    }
-    const telegramChannels = await this.runtime.db.query<{ id: string }>(
-      `SELECT id FROM notification_channels WHERE enabled = 1 AND channel_type = 'telegram'`,
-    );
-    if (telegramChannels.length > 0) {
-      return telegramChannels.map((c) => c.id);
-    }
-    return undefined;
   }
 
   /**
@@ -689,25 +691,29 @@ export class ImageUpdateService {
     const effectiveMode: ImageCheckMode = canAutoUpdate ? 'auto_update' : 'notify_only';
 
     const maxApps = Math.max(1, Math.min(this.runtime.budget.maxRecordsPerBatch, 50));
+    const allowedAppsSet = rule.scopeType === 'app' ? new Set(rule.appNames) : null;
+    const scope = allowedAppsSet ? JSON.stringify([...allowedAppsSet].sort()) : null;
+    const previous = safeJsonParse<{ scanScope?: string | null; nextAppId?: string } | null>(row.last_result, null);
+    const cursor = previous?.scanScope === scope ? previous?.nextAppId ?? '' : '';
     const apps = await this.runtime.db.query<{
+      id: string;
       account_id: string;
       app_name: string;
       current_image: string | null;
       current_digest: string | null;
       running_machine_count: number;
     }>(
-      `SELECT s.account_id, s.app_name, s.current_image, s.current_digest, s.running_machine_count
+      `SELECT s.id, s.account_id, s.app_name, s.current_image, s.current_digest, s.running_machine_count
        FROM apps_snapshot s
        JOIN accounts a ON a.id = s.account_id
-       WHERE a.enabled = 1
-       ORDER BY s.updated_at DESC
+       WHERE a.enabled = 1 AND s.id > ?
+         AND (? IS NULL OR s.app_name IN (SELECT value FROM json_each(?)))
+       ORDER BY s.id
        LIMIT ?`,
-      [maxApps],
+      [cursor, scope, scope, maxApps + 1],
     );
 
-    const allowedAppsSet = rule.scopeType === 'app' ? new Set(rule.appNames) : null;
-    const targetApps = allowedAppsSet ? apps.filter((a) => allowedAppsSet.has(a.app_name)) : apps;
-    const effectiveChannelIds = await this.resolveEffectiveChannelIds(rule.channelIds);
+    const targetApps = apps.slice(0, maxApps);
 
     const items: ImageCheckAppOutcome[] = [];
     let updatesFound = 0;
@@ -741,8 +747,8 @@ export class ImageUpdateService {
 
       // Collect known digests from apps_snapshot + machines_snapshot (local read-only, zero upstream calls)
       const machineRows = await this.runtime.db.query<{ image_digest: string | null; image_ref: string | null }>(
-        'SELECT image_digest, image_ref FROM machines_snapshot WHERE app_name = ?',
-        [app.app_name],
+        'SELECT image_digest, image_ref FROM machines_snapshot WHERE account_id = ? AND app_name = ?',
+        [app.account_id, app.app_name],
       );
       const localDigests: string[] = [];
       for (const m of machineRows) {
@@ -781,8 +787,16 @@ export class ImageUpdateService {
 
         const upToDate =
           localDigests.length > 0 && localDigests.every((d) => isDigestUpToDate(d, resolved));
+        const idempotencyKey = effectiveMode === 'auto_update' && allowedAppsSet?.has(app.app_name)
+          ? `auto_img:${rule.id}:${app.app_name}:${resolved.digest}`
+          : null;
+        // A partial rollout can have changed the only Machine present in the local snapshot.
+        const failedRollout = upToDate && idempotencyKey && await this.runtime.db.queryOne(
+          `SELECT id FROM deployments WHERE account_id = ? AND app_name = ? AND idempotency_key = ? AND status = 'failed'`,
+          [app.account_id, app.app_name, idempotencyKey],
+        );
 
-        if (upToDate) {
+        if (upToDate && !failedRollout) {
           items.push({
             appName: app.app_name,
             accountId: app.account_id,
@@ -803,7 +817,7 @@ export class ImageUpdateService {
         const telegramCurrentDigest = currentDigestDisplay ? currentDigestText : '未知';
         const dedupKey = `image_update:${app.app_name}:${resolved.digest}`;
 
-        if (effectiveMode === 'auto_update' && allowedAppsSet?.has(app.app_name)) {
+        if (idempotencyKey) {
           try {
             const deployRes = await this.pullLatestForApp({
               appName: app.app_name,
@@ -811,7 +825,7 @@ export class ImageUpdateService {
               deployType: 'pull_latest',
               triggeredBy: `automation:${rule.id}`,
               actor: { id: rule.id, username: `automation:${rule.name}` },
-              idempotencyKey: `auto_img:${rule.id}:${app.app_name}:${resolved.digest}`,
+              idempotencyKey,
               useCache: true,
               respectStoppedState: true,
               preResolved: resolved,
@@ -830,7 +844,8 @@ export class ImageUpdateService {
                 },
                 dedupKey: `${dedupKey}:stopped`,
                 accountId: app.account_id,
-                channelIds: effectiveChannelIds,
+                channelIds: rule.channelIds,
+                preferTelegram: true,
                 cooldownOverrideSec: rule.cooldownSec,
               });
               if (ntf.failed > 0) notificationFailedCount += ntf.failed;
@@ -871,7 +886,8 @@ export class ImageUpdateService {
                 },
                 dedupKey: `${dedupKey}:updated`,
                 accountId: app.account_id,
-                channelIds: effectiveChannelIds,
+                channelIds: rule.channelIds,
+                preferTelegram: true,
                 cooldownOverrideSec: rule.cooldownSec,
               });
               if (ntf.sent > 0) notifiedCount++;
@@ -928,7 +944,8 @@ export class ImageUpdateService {
               },
               dedupKey: `${dedupKey}:failed`,
               accountId: app.account_id,
-              channelIds: effectiveChannelIds,
+              channelIds: rule.channelIds,
+              preferTelegram: true,
               cooldownOverrideSec: rule.cooldownSec,
             });
             if (ntf.failed > 0) notificationFailedCount += ntf.failed;
@@ -964,7 +981,8 @@ export class ImageUpdateService {
             },
             dedupKey,
             accountId: app.account_id,
-            channelIds: effectiveChannelIds,
+            channelIds: rule.channelIds,
+            preferTelegram: true,
             cooldownOverrideSec: rule.cooldownSec,
           });
 
@@ -1066,7 +1084,11 @@ export class ImageUpdateService {
       `UPDATE automation_rules
        SET last_run_at = ?, last_status = ?, last_result = ?, updated_at = ?
        WHERE id = ?`,
-      [checkedAt, status, JSON.stringify(summary), checkedAt, rule.id],
+      [checkedAt, status, JSON.stringify({
+        ...summary,
+        scanScope: scope,
+        nextAppId: apps.length > maxApps ? targetApps.at(-1)?.id : undefined,
+      }), checkedAt, rule.id],
     );
 
     await this.writeAuditSafe({
