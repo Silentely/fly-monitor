@@ -1,99 +1,46 @@
-import React, { useEffect, useRef, useState } from 'react';
-import {
-  Play,
-  Square,
-  RotateCw,
-  Pause,
-  Terminal,
-  Rocket,
-  Search,
-  ExternalLink,
-  Plus,
-  Trash2,
-  Copy,
-  ShieldOff,
-  ShieldCheck,
-  Globe,
-  RotateCcw,
-  RefreshCw,
-} from 'lucide-react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { Plus, Search } from 'lucide-react';
 import { apiRequest, formatRelativeTime, getCachedResponse } from '../lib/api';
-import { t, translateAutoStop, translateStatus, type Locale } from '../lib/i18n';
+import { t, translateStatus, type Locale } from '../lib/i18n';
+import { getSearchParam, isTestHarnessPath, updateSearchParams } from '../lib/router';
+import { Modal, StatusBadge, TableSkeletonRows, useConfirm, useToast } from '../components/ui';
+import { AppDetailDrawer } from '../components/apps/AppDetailDrawer';
+import {
+  getAppStatusTone,
+  type AccountOpt,
+  type AppDetailData,
+  type AppRow,
+  type AppSubTab,
+  type LogEntry,
+  type MachineRow,
+} from '../components/apps/types';
 
-interface AppRow {
-  id: string;
-  account_id: string;
-  org_slug: string;
-  app_name: string;
-  status: string;
-  hostname: string;
-  machine_count: number;
-  running_machine_count: number;
-  current_image: string | null;
-  regions: string[];
-  last_synced_at: string;
-}
-
-interface MachineRow {
-  machine_id: string;
-  name: string;
-  state: string;
-  region: string;
-  cpus: number | null;
-  memory_mb: number | null;
-  auto_stop: string;
-  health_status: string;
-  image_ref: string | null;
-}
-
-interface AccountOpt {
-  id: string;
-  name: string;
-  organizations: Array<{ fly_org_slug: string; name: string }>;
-}
-
-interface DeploymentRow {
-  id: string;
-  remote_deployment_id?: string | null;
-  deploy_type: string;
-  status: string;
-  image_ref: string | null;
-  previous_image_ref?: string | null;
-  source_ref: string | null;
-  started_at: string;
-}
-
-function getAppBadgeClass(status: string): string {
-  if (status === 'running') return 'badge-ok';
-  if (status === 'unhealthy' || status === 'failed') return 'badge-err';
-  if (status === 'deploying' || status === 'suspended') return 'badge-info';
-  return 'badge-neutral';
-}
-
-function getMachineBadgeClass(m: MachineRow): string {
-  if (m.state === 'failed') return 'badge-err';
-  if (m.state === 'started') return m.health_status === 'critical' ? 'badge-err' : 'badge-ok';
-  if (['starting', 'replacing', 'created'].includes(m.state)) return 'badge-info';
-  if (m.state === 'suspended') return 'badge-info';
-  if (m.state === 'stopped' && m.auto_stop && m.auto_stop !== 'off') return 'badge-neutral';
-  return 'badge-warn';
+function isAbortError(err: unknown): boolean {
+  return (err instanceof DOMException || err instanceof Error) && err.name === 'AbortError';
 }
 
 export function AppsPage({ locale }: { locale: Locale }) {
-  const [apps, setApps] = useState<AppRow[]>(() => getCachedResponse<{ items: AppRow[] }>('/api/v1/apps?q=')?.items ?? []);
-  const [accounts, setAccounts] = useState<AccountOpt[]>(() => getCachedResponse<{ items: AccountOpt[] }>('/api/v1/accounts')?.items ?? []);
-  const [search, setSearch] = useState('');
+  const [apps, setApps] = useState<AppRow[]>(
+    () => getCachedResponse<{ items: AppRow[] }>('/api/v1/apps?q=')?.items ?? [],
+  );
+  const [accounts, setAccounts] = useState<AccountOpt[]>(
+    () => getCachedResponse<{ items: AccountOpt[] }>('/api/v1/accounts')?.items ?? [],
+  );
+  const [initialLoading, setInitialLoading] = useState(
+    () => !getCachedResponse<{ items: AppRow[] }>('/api/v1/apps?q='),
+  );
+  const [searchInput, setSearchInput] = useState(() => getSearchParam('q') ?? '');
+  const [debouncedSearch, setDebouncedSearch] = useState(() => getSearchParam('q') ?? '');
+  const [accountFilter, setAccountFilter] = useState(() => getSearchParam('account') ?? 'all');
+  const [statusFilter, setStatusFilter] = useState(() => getSearchParam('status') ?? 'all');
+
   const [selectedApp, setSelectedApp] = useState<string | null>(null);
   const selection = useRef<{ name: string; accountId: string; controller: AbortController } | null>(null);
   useEffect(() => () => selection.current?.controller.abort(), []);
-  const [detail, setDetail] = useState<{
-    app: AppRow & { officialConsoleUrl?: string };
-    machines: MachineRow[];
-    volumes: Array<{ volume_id: string; name: string; size_gb: number; region: string; state: string }>;
-    deployments: DeploymentRow[];
-  } | null>(null);
-  const [subTab, setSubTab] = useState<'machines' | 'volumes' | 'networking' | 'logs' | 'deploy' | 'secrets'>('machines');
-  const [logs, setLogs] = useState<Array<{ id: string; timestamp: string; level: string; region: string; message: string }>>([]);
+
+  const [detail, setDetail] = useState<AppDetailData | null>(null);
+  const [subTab, setSubTab] = useState<AppSubTab>('machines');
+  const [logs, setLogs] = useState<LogEntry[]>([]);
   const [logsNextToken, setLogsNextToken] = useState<string | null>(null);
   const [secrets, setSecrets] = useState<Array<{ name: string; digest?: string; created_at?: string }>>([]);
   const [secretKey, setSecretKey] = useState('');
@@ -111,27 +58,54 @@ export function AppsPage({ locale }: { locale: Locale }) {
   const [deployRef, setDeployRef] = useState('');
   const [pullingLatest, setPullingLatest] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+
+  // Create App modal state
   const [showCreate, setShowCreate] = useState(false);
   const [newAppAccountId, setNewAppAccountId] = useState('');
   const [newAppOrgSlug, setNewAppOrgSlug] = useState('');
   const [newAppName, setNewAppName] = useState('');
-  const [msg, setMsg] = useState<{ type: 'info' | 'err'; text: string } | null>(null);
 
-  const loadApps = async (signal?: AbortSignal) => {
-    try {
-      const res = await apiRequest<{ items: AppRow[] }>(`/api/v1/apps?q=${encodeURIComponent(search)}`, { signal });
-      setApps(res.items);
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') return;
-      setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
-    }
-  };
+  const createFormId = useId();
+  const orgListId = useId();
+  const toast = useToast();
+  const confirm = useConfirm();
+
+  // Debounce search input
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(searchInput);
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [searchInput]);
+
+  const loadApps = useCallback(
+    async (signal?: AbortSignal) => {
+      try {
+        const res = await apiRequest<{ items: AppRow[] }>(
+          `/api/v1/apps?q=${encodeURIComponent(debouncedSearch)}`,
+          { signal },
+        );
+        setApps(res.items);
+      } catch (err) {
+        if (isAbortError(err)) return;
+        toast.error(err instanceof Error ? err.message : String(err));
+      } finally {
+        setInitialLoading(false);
+      }
+    },
+    [debouncedSearch, toast],
+  );
 
   useEffect(() => {
     const controller = new AbortController();
     void loadApps(controller.signal);
-    return () => controller.abort();
-  }, [search]);
+    const onRefresh = () => void loadApps();
+    window.addEventListener('flymonitor:refresh', onRefresh);
+    return () => {
+      window.removeEventListener('flymonitor:refresh', onRefresh);
+      controller.abort();
+    };
+  }, [loadApps]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -139,57 +113,92 @@ export function AppsPage({ locale }: { locale: Locale }) {
       .then((res) => {
         setAccounts(res.items);
         if (res.items[0]) {
-          setNewAppAccountId(res.items[0].id);
+          setNewAppAccountId((prev) => prev || res.items[0]!.id);
           if (res.items[0].organizations[0]) {
-            setNewAppOrgSlug(res.items[0].organizations[0].fly_org_slug);
+            setNewAppOrgSlug((prev) => prev || res.items[0]!.organizations[0]!.fly_org_slug);
           }
         }
       })
       .catch((err) => {
-        if ((err instanceof DOMException || err instanceof Error) && err.name === 'AbortError') return;
-        setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+        if (isAbortError(err)) return;
+        toast.error(err instanceof Error ? err.message : String(err));
       });
     return () => controller.abort();
-  }, []);
+  }, [toast]);
 
-  const openApp = async (appName: string, accountId: string, keepSubTab = false) => {
-    if (keepSubTab && (selection.current?.name !== appName || selection.current.accountId !== accountId)) return;
+  const openApp = useCallback(
+    async (appName: string, accountId: string, keepSubTab = false) => {
+      if (keepSubTab && (selection.current?.name !== appName || selection.current.accountId !== accountId)) return;
+      selection.current?.controller.abort();
+      const current = { name: appName, accountId, controller: new AbortController() };
+      selection.current = current;
+      setSelectedApp(appName);
+      if (!keepSubTab) {
+        setDetail(null);
+        setSubTab('machines');
+        setLogs([]);
+        setLogsNextToken(null);
+        setRemoteDeployments(null);
+        if (!isTestHarnessPath()) {
+          updateSearchParams({ app: appName, accountId }, true);
+        }
+      }
+      try {
+        const res = await apiRequest<AppDetailData>(
+          `/api/v1/apps/${encodeURIComponent(appName)}?accountId=${encodeURIComponent(accountId)}`,
+          { signal: current.controller.signal },
+        );
+        if (selection.current === current) setDetail(res);
+      } catch (err) {
+        if (selection.current !== current || current.controller.signal.aborted) return;
+        toast.error(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [toast],
+  );
+
+  // Sync deep-link ?app=... on mount when not running under test harness
+  const initialDeepLinkHandled = useRef(false);
+  useEffect(() => {
+    if (initialDeepLinkHandled.current || isTestHarnessPath()) return;
+    const urlApp = getSearchParam('app');
+    if (!urlApp) {
+      initialDeepLinkHandled.current = true;
+      return;
+    }
+    const urlAcc = getSearchParam('accountId') ?? apps.find((a) => a.app_name === urlApp)?.account_id;
+    if (urlAcc) {
+      initialDeepLinkHandled.current = true;
+      void openApp(urlApp, urlAcc);
+    }
+  }, [apps, openApp]);
+
+  const closeDrawer = useCallback(() => {
     selection.current?.controller.abort();
-    const current = { name: appName, accountId, controller: new AbortController() };
-    selection.current = current;
-    setSelectedApp(appName);
-    if (!keepSubTab) {
-      setDetail(null);
-      setSubTab('machines');
-      setLogs([]);
-      setLogsNextToken(null);
-      setRemoteDeployments(null);
+    selection.current = null;
+    setSelectedApp(null);
+    setDetail(null);
+    if (!isTestHarnessPath()) {
+      updateSearchParams({ app: null, accountId: null }, true);
     }
-    try {
-      const res = await apiRequest<typeof detail>(`/api/v1/apps/${encodeURIComponent(appName)}?accountId=${encodeURIComponent(accountId)}`, { signal: current.controller.signal });
-      if (selection.current === current) setDetail(res);
-    } catch (err) {
-      if (selection.current !== current || current.controller.signal.aborted) return;
-      setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
-    }
-  };
+  }, []);
 
   const handleCreateApp = async (e: React.FormEvent) => {
     e.preventDefault();
     if (busyAction === 'create-app') return;
-    setMsg(null);
     setBusyAction('create-app');
     try {
+      const createdName = newAppName.trim();
       await apiRequest('/api/v1/apps', {
         method: 'POST',
-        body: { accountId: newAppAccountId, orgSlug: newAppOrgSlug, appName: newAppName.trim() },
+        body: { accountId: newAppAccountId, orgSlug: newAppOrgSlug, appName: createdName },
       });
-      setMsg({ type: 'info', text: t(locale, 'appsCreatedMsg', { app: newAppName.trim() }) });
+      toast.success(t(locale, 'appsCreatedMsg', { app: createdName }));
       setNewAppName('');
       setShowCreate(false);
       await loadApps();
     } catch (err) {
-      setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyAction((prev) => (prev === 'create-app' ? null : prev));
     }
@@ -199,34 +208,50 @@ export function AppsPage({ locale }: { locale: Locale }) {
     if (!detail || busyAction === 'delete-app') return;
     const current = selection.current;
     const appName = detail.app.app_name;
-    const typed = window.prompt(t(locale, 'appsDeletePrompt', { app: appName }));
-    if (typed !== appName) return;
-    setMsg(null);
-    setBusyAction('delete-app');
-    try {
-      await apiRequest(`/api/v1/apps/${encodeURIComponent(appName)}?accountId=${encodeURIComponent(detail.app.account_id)}`, {
-        method: 'DELETE',
-      });
-      if (selection.current === current) {
-        current?.controller.abort();
-        selection.current = null;
-        setDetail(null);
-        setSelectedApp(null);
-      }
-      setMsg({ type: 'info', text: t(locale, 'appsDeletedMsg', { app: appName }) });
-      await loadApps();
-    } catch (err) {
-      setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
-    } finally {
-      setBusyAction((prev) => (prev === 'delete-app' ? null : prev));
-    }
+    await confirm({
+      tone: 'danger',
+      title: t(locale, 'appsDeleteConfirmTitle', { app: appName }),
+      description: t(locale, 'appsDeletePrompt', { app: appName }),
+      warningNote: t(locale, 'appsDeleteWarning'),
+      details: [
+        { label: t(locale, 'appsColOrg'), value: detail.app.org_slug, mono: true },
+        { label: t(locale, 'appsDetailMachinesLabel'), value: String(detail.machines.length), mono: true },
+        { label: t(locale, 'appsDetailVolumesLabel'), value: String(detail.volumes.length), mono: true },
+      ],
+      requireTypedText: appName,
+      typeToConfirmLabel: t(locale, 'typeToConfirmLabel', { text: appName }),
+      confirmText: t(locale, 'appsDeleteBtn'),
+      cancelText: t(locale, 'cancel'),
+      onConfirm: async () => {
+        setBusyAction('delete-app');
+        try {
+          await apiRequest(
+            `/api/v1/apps/${encodeURIComponent(appName)}?accountId=${encodeURIComponent(detail.app.account_id)}`,
+            { method: 'DELETE' },
+          );
+          if (selection.current === current) {
+            current?.controller.abort();
+            selection.current = null;
+            setDetail(null);
+            setSelectedApp(null);
+            if (!isTestHarnessPath()) {
+              updateSearchParams({ app: null, accountId: null }, true);
+            }
+          }
+          toast.success(t(locale, 'appsDeletedMsg', { app: appName }));
+          await loadApps();
+        } finally {
+          setBusyAction((prev) => (prev === 'delete-app' ? null : prev));
+        }
+      },
+    });
   };
 
   const machineAction = async (
-    machineId: string,
+    machine: MachineRow,
     action: 'start' | 'stop' | 'restart' | 'suspend' | 'cordon' | 'uncordon',
   ) => {
-    const key = `machine:${machineId}`;
+    const key = `machine:${machine.machine_id}`;
     if (!detail || busyAction === key) return;
     const actionLabelMap = {
       start: t(locale, 'appsActionStart'),
@@ -237,96 +262,130 @@ export function AppsPage({ locale }: { locale: Locale }) {
       uncordon: t(locale, 'appsActionUncordon'),
     };
     const actionLabel = actionLabelMap[action];
-    if (
-      (action === 'stop' || action === 'restart' || action === 'cordon') &&
-      !window.confirm(t(locale, 'appsConfirmMachineAction', { action: actionLabel, id: machineId }))
-    ) {
+    const needsConfirm = action === 'stop' || action === 'restart' || action === 'cordon';
+
+    const run = async () => {
+      setBusyAction(key);
+      try {
+        await apiRequest(
+          `/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/machines/${machine.machine_id}/action`,
+          {
+            method: 'POST',
+            body: { accountId: detail.app.account_id, action },
+          },
+        );
+        toast.success(t(locale, 'appsMachineActionSent', { action: actionLabel, id: machine.machine_id }));
+        await openApp(detail.app.app_name, detail.app.account_id, true);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusyAction((prev) => (prev === key ? null : prev));
+      }
+    };
+
+    if (!needsConfirm) {
+      await run();
       return;
     }
-    setMsg(null);
-    setBusyAction(key);
-    try {
-      await apiRequest(`/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/machines/${machineId}/action`, {
-        method: 'POST',
-        body: { accountId: detail.app.account_id, action },
-      });
-      setMsg({ type: 'info', text: t(locale, 'appsMachineActionSent', { action: actionLabel, id: machineId }) });
-      await openApp(detail.app.app_name, detail.app.account_id, true);
-    } catch (err) {
-      setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
-    } finally {
-      setBusyAction((prev) => (prev === key ? null : prev));
-    }
+
+    await confirm({
+      tone: action === 'stop' ? 'danger' : 'warn',
+      title: `${actionLabel} Machine`,
+      description: t(locale, 'appsConfirmMachineAction', { action: actionLabel, id: machine.machine_id }),
+      details: [
+        { label: t(locale, 'appsColApp'), value: detail.app.app_name, mono: true },
+        { label: t(locale, 'appsColMachineId'), value: machine.machine_id, mono: true },
+        { label: t(locale, 'appsColRegion'), value: machine.region, mono: true },
+        { label: t(locale, 'status'), value: translateStatus(locale, machine.state) },
+      ],
+      confirmText: actionLabel,
+      cancelText: t(locale, 'cancel'),
+      onConfirm: run,
+    });
   };
 
-  const cloneMachine = async (machineId: string) => {
-    const key = `machine:${machineId}`;
+  const cloneMachine = async (machine: MachineRow) => {
+    const key = `machine:${machine.machine_id}`;
     if (!detail || busyAction === key) return;
-    if (!window.confirm(t(locale, 'appsConfirmClone', { id: machineId, app: detail.app.app_name }))) return;
-    setMsg(null);
-    setBusyAction(key);
-    try {
-      await apiRequest(`/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/machines/${machineId}/clone`, {
-        method: 'POST',
-        body: { accountId: detail.app.account_id },
-      });
-      setMsg({ type: 'info', text: t(locale, 'appsMachineCloned', { id: machineId }) });
-      await openApp(detail.app.app_name, detail.app.account_id, true);
-    } catch (err) {
-      setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
-    } finally {
-      setBusyAction((prev) => (prev === key ? null : prev));
-    }
+    await confirm({
+      tone: 'default',
+      title: t(locale, 'appsActionClone'),
+      description: t(locale, 'appsConfirmClone', { id: machine.machine_id, app: detail.app.app_name }),
+      details: [
+        { label: t(locale, 'appsColApp'), value: detail.app.app_name, mono: true },
+        { label: t(locale, 'appsColMachineId'), value: machine.machine_id, mono: true },
+        { label: t(locale, 'appsColRegion'), value: machine.region, mono: true },
+      ],
+      confirmText: t(locale, 'appsActionClone'),
+      cancelText: t(locale, 'cancel'),
+      onConfirm: async () => {
+        setBusyAction(key);
+        try {
+          await apiRequest(
+            `/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/machines/${machine.machine_id}/clone`,
+            {
+              method: 'POST',
+              body: { accountId: detail.app.account_id },
+            },
+          );
+          toast.success(t(locale, 'appsMachineCloned', { id: machine.machine_id }));
+          await openApp(detail.app.app_name, detail.app.account_id, true);
+        } finally {
+          setBusyAction((prev) => (prev === key ? null : prev));
+        }
+      },
+    });
   };
 
-  const loadLogs = async (append = false) => {
-    if (!detail || busyAction === 'logs') return;
-    setMsg(null);
-    setBusyAction('logs');
-    try {
-      const qs = new URLSearchParams({ accountId: detail.app.account_id });
-      if (append && logsNextToken) qs.set('nextToken', logsNextToken);
-      const res = await apiRequest<{ entries: typeof logs; nextToken: string | null }>(
-        `/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/logs?${qs.toString()}`,
-      );
-      setLogs((prev) => (append ? [...prev, ...res.entries].slice(-200) : res.entries));
-      setLogsNextToken(res.nextToken ?? null);
-    } catch (err) {
-      setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
-    } finally {
-      setBusyAction((prev) => (prev === 'logs' ? null : prev));
-    }
-  };
+  const loadLogs = useCallback(
+    async (append = false) => {
+      if (!detail || busyAction === 'logs') return;
+      setBusyAction('logs');
+      try {
+        const qs = new URLSearchParams({ accountId: detail.app.account_id });
+        if (append && logsNextToken) qs.set('nextToken', logsNextToken);
+        const res = await apiRequest<{ entries: LogEntry[]; nextToken: string | null }>(
+          `/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/logs?${qs.toString()}`,
+        );
+        setLogs((prev) => (append ? [...prev, ...res.entries].slice(-200) : res.entries));
+        setLogsNextToken(res.nextToken ?? null);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusyAction((prev) => (prev === 'logs' ? null : prev));
+      }
+    },
+    [detail, busyAction, logsNextToken, toast],
+  );
 
   const loadSecrets = async () => {
     if (!detail) return;
-    setMsg(null);
     try {
       const res = await apiRequest<{ secrets: typeof secrets }>(
         `/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/secrets?accountId=${encodeURIComponent(detail.app.account_id)}`,
       );
       setSecrets(res.secrets);
     } catch (err) {
-      setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
     }
   };
 
   const handleSetSecret = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!detail || !secretKey.trim() || busyAction === 'secret:set') return;
-    setMsg(null);
     setBusyAction('secret:set');
     try {
+      const trimmedKey = secretKey.trim();
       await apiRequest(`/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/secrets`, {
         method: 'POST',
-        body: { accountId: detail.app.account_id, values: { [secretKey.trim()]: secretVal } },
+        body: { accountId: detail.app.account_id, values: { [trimmedKey]: secretVal } },
       });
-      setMsg({ type: 'info', text: t(locale, 'appsSecretSaved', { key: secretKey.trim() }) });
+      toast.success(t(locale, 'appsSecretSaved', { key: trimmedKey }));
       setSecretKey('');
       setSecretVal('');
       await loadSecrets();
     } catch (err) {
-      setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyAction((prev) => (prev === 'secret:set' ? null : prev));
     }
@@ -335,33 +394,41 @@ export function AppsPage({ locale }: { locale: Locale }) {
   const handleDeleteSecret = async (key: string) => {
     const actionKey = `secret:delete:${key}`;
     if (!detail || busyAction === actionKey) return;
-    if (!window.confirm(t(locale, 'appsSecretDeleteConfirm', { key, app: detail.app.app_name }))) return;
-    setMsg(null);
-    setBusyAction(actionKey);
-    try {
-      await apiRequest(
-        `/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/secrets/${encodeURIComponent(key)}?accountId=${encodeURIComponent(detail.app.account_id)}`,
-        { method: 'DELETE' },
-      );
-      setMsg({ type: 'info', text: t(locale, 'appsSecretDeleted', { key }) });
-      await loadSecrets();
-    } catch (err) {
-      setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
-    } finally {
-      setBusyAction((prev) => (prev === actionKey ? null : prev));
-    }
+    await confirm({
+      tone: 'danger',
+      title: t(locale, 'delete'),
+      description: t(locale, 'appsSecretDeleteConfirm', { key, app: detail.app.app_name }),
+      details: [
+        { label: t(locale, 'appsColApp'), value: detail.app.app_name, mono: true },
+        { label: t(locale, 'appsColSecretName'), value: key, mono: true },
+      ],
+      confirmText: t(locale, 'delete'),
+      cancelText: t(locale, 'cancel'),
+      onConfirm: async () => {
+        setBusyAction(actionKey);
+        try {
+          await apiRequest(
+            `/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/secrets/${encodeURIComponent(key)}?accountId=${encodeURIComponent(detail.app.account_id)}`,
+            { method: 'DELETE' },
+          );
+          toast.success(t(locale, 'appsSecretDeleted', { key }));
+          await loadSecrets();
+        } finally {
+          setBusyAction((prev) => (prev === actionKey ? null : prev));
+        }
+      },
+    });
   };
 
   const loadNetworking = async () => {
     if (!detail) return;
-    setMsg(null);
     try {
       const res = await apiRequest<typeof networking>(
         `/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/networking?accountId=${encodeURIComponent(detail.app.account_id)}`,
       );
       setNetworking(res);
     } catch (err) {
-      setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -370,11 +437,14 @@ export function AppsPage({ locale }: { locale: Locale }) {
     if (!detail || !current || detail.app.app_name !== current.name || detail.app.account_id !== current.accountId) return;
     try {
       const res = await apiRequest<{
-        local: DeploymentRow[];
+        local: AppDetailData['deployments'];
         remote: Array<Record<string, unknown>>;
         remoteAvailable: boolean;
         remoteNote: string | null;
-      }>(`/api/v1/apps/${encodeURIComponent(current.name)}/deployments?accountId=${encodeURIComponent(current.accountId)}`, { signal: current.controller.signal });
+      }>(
+        `/api/v1/apps/${encodeURIComponent(current.name)}/deployments?accountId=${encodeURIComponent(current.accountId)}`,
+        { signal: current.controller.signal },
+      );
       if (selection.current !== current) return;
       setRemoteDeployments({
         remote: res.remote,
@@ -384,140 +454,196 @@ export function AppsPage({ locale }: { locale: Locale }) {
       setDetail((prev) => (prev ? { ...prev, deployments: res.local } : prev));
     } catch (err) {
       if (selection.current !== current || current.controller.signal.aborted) return;
-      setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
     }
   };
 
   const triggerDeploy = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!detail || busyAction === 'deploy') return;
-    if (!window.confirm(t(locale, 'appsDeployConfirm', { app: detail.app.app_name }))) return;
-    setMsg(null);
-    setBusyAction('deploy');
-    try {
-      await apiRequest(`/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/deployments`, {
-        method: 'POST',
-        body: {
-          accountId: detail.app.account_id,
-          deployType: deployImage.trim() ? 'image' : 'source',
-          image: deployImage.trim() || undefined,
-          ref: deployRef.trim() || undefined,
+    const isImage = Boolean(deployImage.trim());
+    await confirm({
+      tone: 'warn',
+      title: t(locale, 'appsDeployTriggerBtn'),
+      description: t(locale, 'appsDeployConfirm', { app: detail.app.app_name }),
+      details: [
+        { label: t(locale, 'appsColApp'), value: detail.app.app_name, mono: true },
+        {
+          label: isImage ? 'Image' : 'Ref',
+          value: (isImage ? deployImage.trim() : deployRef.trim()) || 'default',
+          mono: true,
         },
-      });
-      setMsg({ type: 'info', text: t(locale, 'appsDeploySubmitted') });
-      setDeployImage('');
-      setDeployRef('');
-      await openApp(detail.app.app_name, detail.app.account_id, true);
-      await loadDeployments();
-    } catch (err) {
-      setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
-    } finally {
-      setBusyAction((prev) => (prev === 'deploy' ? null : prev));
-    }
+      ],
+      confirmText: t(locale, 'appsDeployTriggerBtn'),
+      cancelText: t(locale, 'cancel'),
+      onConfirm: async () => {
+        setBusyAction('deploy');
+        try {
+          await apiRequest(`/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/deployments`, {
+            method: 'POST',
+            body: {
+              accountId: detail.app.account_id,
+              deployType: isImage ? 'image' : 'source',
+              image: deployImage.trim() || undefined,
+              ref: deployRef.trim() || undefined,
+            },
+          });
+          toast.success(t(locale, 'appsDeploySubmitted'));
+          setDeployImage('');
+          setDeployRef('');
+          await openApp(detail.app.app_name, detail.app.account_id, true);
+          await loadDeployments();
+        } finally {
+          setBusyAction((prev) => (prev === 'deploy' ? null : prev));
+        }
+      },
+    });
   };
 
   const triggerPullLatest = async () => {
     if (!detail || pullingLatest) return;
     const currentImage = detail.app.current_image?.trim();
     if (!currentImage || detail.machines.length === 0) return;
-    if (
-      !window.confirm(
-        t(locale, 'appsPullLatestConfirm', { app: detail.app.app_name, image: currentImage }),
-      )
-    ) {
-      return;
-    }
-    setMsg(null);
-    setPullingLatest(true);
-    try {
-      const res = await apiRequest<{
-        updated: boolean;
-        reason?: string;
-        digest?: string;
-        updatedMachines?: string[];
-      }>(`/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/deployments`, {
-        method: 'POST',
-        body: {
-          accountId: detail.app.account_id,
-          deployType: 'pull_latest',
-        },
-      });
-      const shortDigest = res.digest ? res.digest.slice(0, 19) : '—';
-      if (!res.updated) {
-        setMsg({
-          type: 'info',
-          text: t(locale, 'appsPullLatestAlreadyLatest', {
-            app: detail.app.app_name,
-            digest: shortDigest,
-          }),
-        });
-      } else {
-        setMsg({
-          type: 'info',
-          text: t(locale, 'appsPullLatestUpdated', {
-            app: detail.app.app_name,
-            digest: shortDigest,
-            count: res.updatedMachines?.length ?? 0,
-          }),
-        });
-        await openApp(detail.app.app_name, detail.app.account_id, true);
-        if (subTab === 'deploy') {
-          await loadDeployments();
+    await confirm({
+      tone: 'warn',
+      title: t(locale, 'appsPullLatestBtn'),
+      description: t(locale, 'appsPullLatestConfirm', { app: detail.app.app_name, image: currentImage }),
+      details: [
+        { label: t(locale, 'appsColApp'), value: detail.app.app_name, mono: true },
+        { label: 'Image', value: currentImage, mono: true },
+      ],
+      confirmText: t(locale, 'appsPullLatestBtn'),
+      cancelText: t(locale, 'cancel'),
+      onConfirm: async () => {
+        setPullingLatest(true);
+        try {
+          const res = await apiRequest<{
+            updated: boolean;
+            reason?: string;
+            digest?: string;
+            updatedMachines?: string[];
+          }>(`/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/deployments`, {
+            method: 'POST',
+            body: {
+              accountId: detail.app.account_id,
+              deployType: 'pull_latest',
+            },
+          });
+          const shortDigest = res.digest ? res.digest.slice(0, 19) : '—';
+          if (!res.updated) {
+            toast.info(
+              t(locale, 'appsPullLatestAlreadyLatest', {
+                app: detail.app.app_name,
+                digest: shortDigest,
+              }),
+            );
+          } else {
+            toast.success(
+              t(locale, 'appsPullLatestUpdated', {
+                app: detail.app.app_name,
+                digest: shortDigest,
+                count: res.updatedMachines?.length ?? 0,
+              }),
+            );
+            await openApp(detail.app.app_name, detail.app.account_id, true);
+            if (subTab === 'deploy') {
+              await loadDeployments();
+            }
+          }
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err);
+          toast.error(t(locale, 'appsPullLatestFailed', { reason }));
+        } finally {
+          setPullingLatest(false);
         }
-      }
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
-      setMsg({ type: 'err', text: t(locale, 'appsPullLatestFailed', { reason }) });
-    } finally {
-      setPullingLatest(false);
-    }
+      },
+    });
   };
 
   const triggerRollback = async (targetImage: string) => {
     if (!detail || busyAction === 'rollback') return;
-    if (!window.confirm(t(locale, 'appsDeployRollbackConfirm', { app: detail.app.app_name, image: targetImage }))) return;
-    setMsg(null);
-    setBusyAction('rollback');
-    try {
-      await apiRequest(`/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/deployments`, {
-        method: 'POST',
-        body: {
-          accountId: detail.app.account_id,
-          deployType: 'rollback',
-          image: targetImage,
-        },
-      });
-      setMsg({ type: 'info', text: t(locale, 'appsDeploySubmitted') });
-      await openApp(detail.app.app_name, detail.app.account_id, true);
-      await loadDeployments();
-    } catch (err) {
-      setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
-    } finally {
-      setBusyAction((prev) => (prev === 'rollback' ? null : prev));
-    }
+    await confirm({
+      tone: 'warn',
+      title: t(locale, 'appsDeployRollbackBtn'),
+      description: t(locale, 'appsDeployRollbackConfirm', { app: detail.app.app_name, image: targetImage }),
+      details: [
+        { label: t(locale, 'appsColApp'), value: detail.app.app_name, mono: true },
+        { label: 'Current', value: detail.app.current_image ?? '—', mono: true },
+        { label: 'Target', value: targetImage, mono: true },
+      ],
+      confirmText: t(locale, 'appsDeployRollbackBtn'),
+      cancelText: t(locale, 'cancel'),
+      onConfirm: async () => {
+        setBusyAction('rollback');
+        try {
+          await apiRequest(`/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/deployments`, {
+            method: 'POST',
+            body: {
+              accountId: detail.app.account_id,
+              deployType: 'rollback',
+              image: targetImage,
+            },
+          });
+          toast.success(t(locale, 'appsDeploySubmitted'));
+          await openApp(detail.app.app_name, detail.app.account_id, true);
+          await loadDeployments();
+        } finally {
+          setBusyAction((prev) => (prev === 'rollback' ? null : prev));
+        }
+      },
+    });
   };
 
   const remoteDeployAction = async (deploymentId: string, action: 'retry' | 'cancel') => {
     const key = `remote-deploy:${deploymentId}`;
     if (!detail || busyAction === key) return;
-    setMsg(null);
     setBusyAction(key);
     try {
-      await apiRequest(`/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/deployments/${encodeURIComponent(deploymentId)}/${action}`, {
-        method: 'POST',
-        body: { accountId: detail.app.account_id },
-      });
-      setMsg({ type: 'info', text: t(locale, 'appsDeployActionDone', { action, id: deploymentId }) });
+      await apiRequest(
+        `/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/deployments/${encodeURIComponent(deploymentId)}/${action}`,
+        {
+          method: 'POST',
+          body: { accountId: detail.app.account_id },
+        },
+      );
+      toast.success(t(locale, 'appsDeployActionDone', { action, id: deploymentId }));
       await loadDeployments();
     } catch (err) {
-      setMsg({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyAction((prev) => (prev === key ? null : prev));
     }
   };
 
+  const handleSubTabChange = (nextTab: AppSubTab) => {
+    setSubTab(nextTab);
+    if (nextTab === 'networking') void loadNetworking();
+    if (nextTab === 'secrets') void loadSecrets();
+    if (nextTab === 'logs') void loadLogs(false);
+    if (nextTab === 'deploy') void loadDeployments();
+  };
+
+  const filteredApps = useMemo(() => {
+    return apps.filter((a) => {
+      if (accountFilter !== 'all' && a.account_id !== accountFilter) return false;
+      if (statusFilter !== 'all' && a.status.toLowerCase() !== statusFilter) return false;
+      return true;
+    });
+  }, [apps, accountFilter, statusFilter]);
+
+  const distinctStatuses = useMemo(
+    () => Array.from(new Set(apps.map((a) => a.status.toLowerCase()))),
+    [apps],
+  );
+
+  const selectedAccountOrgs = useMemo(
+    () => accounts.find((a) => a.id === newAppAccountId)?.organizations ?? [],
+    [accounts, newAppAccountId],
+  );
+
   const previousRollbackImage =
-    detail?.deployments.find((d) => d.previous_image_ref && d.previous_image_ref !== detail.app.current_image)?.previous_image_ref ?? null;
+    detail?.deployments.find((d) => d.previous_image_ref && d.previous_image_ref !== detail.app.current_image)
+      ?.previous_image_ref ?? null;
 
   return (
     <div>
@@ -526,74 +652,61 @@ export function AppsPage({ locale }: { locale: Locale }) {
           <h1 className="page-title">{t(locale, 'appsTitle')}</h1>
           <p className="page-subtitle">{t(locale, 'appsSubtitle')}</p>
         </div>
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-          <div style={{ position: 'relative', width: 240 }}>
+        <div className="page-actions">
+          <div style={{ position: 'relative', width: 220 }}>
             <Search size={14} style={{ position: 'absolute', left: 10, top: 10, color: 'var(--text-muted)' }} />
             <input
               className="input"
               style={{ paddingLeft: 32 }}
               placeholder={t(locale, 'appsFilterPlaceholder')}
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
             />
           </div>
-          <button className="btn btn-primary" onClick={() => setShowCreate((v) => !v)} disabled={accounts.length === 0}>
+          {accounts.length > 1 && (
+            <select
+              className="select"
+              style={{ width: 'auto', minWidth: 140 }}
+              value={accountFilter}
+              onChange={(e) => setAccountFilter(e.target.value)}
+              aria-label={t(locale, 'appsFilterAllAccounts')}
+            >
+              <option value="all">{t(locale, 'appsFilterAllAccounts')}</option>
+              {accounts.map((acc) => (
+                <option key={acc.id} value={acc.id}>
+                  {acc.name}
+                </option>
+              ))}
+            </select>
+          )}
+          {distinctStatuses.length > 1 && (
+            <select
+              className="select"
+              style={{ width: 'auto', minWidth: 130 }}
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              aria-label={t(locale, 'appsFilterAllStatuses')}
+            >
+              <option value="all">{t(locale, 'appsFilterAllStatuses')}</option>
+              {distinctStatuses.map((s) => (
+                <option key={s} value={s}>
+                  {translateStatus(locale, s)}
+                </option>
+              ))}
+            </select>
+          )}
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => setShowCreate(true)}
+            disabled={accounts.length === 0}
+          >
             <Plus size={14} /> {t(locale, 'appsCreateBtn')}
           </button>
         </div>
       </div>
 
-      {msg && <div className={`alert-banner ${msg.type === 'err' ? 'alert-err' : 'alert-info'}`}>{msg.text}</div>}
-
-      {showCreate && (
-        <form className="card" style={{ marginBottom: 18 }} onSubmit={handleCreateApp}>
-          <h2 className="card-title" style={{ marginBottom: 12 }}>{t(locale, 'appsCreateTitle')}</h2>
-          <div className="form-grid">
-            <div className="field">
-              <label>{t(locale, 'appsCreateAccountLabel')}</label>
-              <select
-                className="select"
-                value={newAppAccountId}
-                onChange={(e) => {
-                  const id = e.target.value;
-                  setNewAppAccountId(id);
-                  const acc = accounts.find((a) => a.id === id);
-                  if (acc?.organizations[0]) setNewAppOrgSlug(acc.organizations[0].fly_org_slug);
-                }}
-                required
-              >
-                {accounts.map((a) => (
-                  <option key={a.id} value={a.id}>{a.name}</option>
-                ))}
-              </select>
-            </div>
-            <div className="field">
-              <label>{t(locale, 'appsCreateOrgLabel')}</label>
-              <input className="input mono" value={newAppOrgSlug} onChange={(e) => setNewAppOrgSlug(e.target.value)} required />
-            </div>
-            <div className="field">
-              <label>{t(locale, 'appsCreateNameLabel')}</label>
-              <input
-                className="input mono"
-                value={newAppName}
-                onChange={(e) => setNewAppName(e.target.value)}
-                placeholder={t(locale, 'appsCreateNamePlaceholder')}
-                required
-              />
-            </div>
-          </div>
-          <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
-            <button className="btn btn-primary" type="submit" disabled={busyAction === 'create-app'}>
-              {t(locale, 'appsCreateSubmitBtn')}
-            </button>
-            <button className="btn" type="button" onClick={() => setShowCreate(false)} disabled={busyAction === 'create-app'}>
-              {t(locale, 'cancel')}
-            </button>
-          </div>
-        </form>
-      )}
-
-      <div className="table-wrap" style={{ marginBottom: 20 }}>
+      <div className="table-wrap">
         <table>
           <thead>
             <tr>
@@ -606,22 +719,36 @@ export function AppsPage({ locale }: { locale: Locale }) {
             </tr>
           </thead>
           <tbody>
-            {apps.length === 0 ? (
+            {initialLoading && filteredApps.length === 0 ? (
+              <TableSkeletonRows cols={6} rows={5} />
+            ) : filteredApps.length === 0 ? (
               <tr>
                 <td colSpan={6} className="empty-state">
                   {t(locale, 'appsEmpty')}
                 </td>
               </tr>
             ) : (
-              apps.map((a) => (
+              filteredApps.map((a) => (
                 <tr
                   key={a.id}
-                  style={{ cursor: 'pointer', background: selectedApp === a.app_name ? 'var(--accent-soft)' : undefined }}
-                  onClick={() => openApp(a.app_name, a.account_id)}
+                  tabIndex={0}
+                  style={{
+                    cursor: 'pointer',
+                    background: selectedApp === a.app_name ? 'var(--accent-soft)' : undefined,
+                  }}
+                  onClick={() => void openApp(a.app_name, a.account_id)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      void openApp(a.app_name, a.account_id);
+                    }
+                  }}
                 >
                   <td>
                     <div style={{ fontWeight: 600 }}>{a.app_name}</div>
-                    <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>{a.hostname}</div>
+                    <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      {a.hostname}
+                    </div>
                   </td>
                   <td className="mono">{a.org_slug}</td>
                   <td className="num">
@@ -630,14 +757,19 @@ export function AppsPage({ locale }: { locale: Locale }) {
                   <td>
                     <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                       {a.regions.map((r) => (
-                        <span key={r} className="badge badge-neutral mono">{r}</span>
+                        <span key={r} className="badge badge-neutral mono">
+                          {r}
+                        </span>
                       ))}
                     </div>
                   </td>
                   <td>
-                    <span className={`badge ${getAppBadgeClass(a.status)}`}>
+                    <StatusBadge
+                      tone={getAppStatusTone(a)}
+                      pulse={a.status === 'deploying'}
+                    >
                       {translateStatus(locale, a.status)}
-                    </span>
+                    </StatusBadge>
                   </td>
                   <td style={{ color: 'var(--text-secondary)' }}>{formatRelativeTime(a.last_synced_at, locale)}</td>
                 </tr>
@@ -647,371 +779,126 @@ export function AppsPage({ locale }: { locale: Locale }) {
         </table>
       </div>
 
-      {detail && (
-        <div className="card">
-          <div className="card-header">
-            <div>
-              <h2 className="card-title" style={{ fontSize: 16 }}>{detail.app.app_name}</h2>
-              <div className="mono" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                {detail.app.org_slug} · {detail.app.current_image || t(locale, 'appsNoImage')}
-              </div>
-            </div>
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-              <button
-                className="btn btn-sm btn-primary"
-                onClick={triggerPullLatest}
-                disabled={pullingLatest || !detail.app.current_image || detail.machines.length === 0}
-                title={
-                  !detail.app.current_image || detail.machines.length === 0
-                    ? t(locale, 'appsPullLatestDisabledHint')
-                    : t(locale, 'appsPullLatestBtn')
-                }
-              >
-                <RefreshCw size={12} /> {pullingLatest ? t(locale, 'appsPullLatestChecking') : t(locale, 'appsPullLatestBtn')}
-              </button>
-              {detail.app.officialConsoleUrl && (
-                <a className="btn btn-sm" href={detail.app.officialConsoleUrl} target="_blank" rel="noreferrer">
-                  {t(locale, 'appsFlyDashboard')} <ExternalLink size={12} />
-                </a>
-              )}
-              <button className="btn btn-sm btn-danger" onClick={handleDeleteApp} disabled={busyAction === 'delete-app'}>
-                <Trash2 size={12} /> {t(locale, 'appsDeleteBtn')}
-              </button>
-            </div>
+      {/* Create App Modal */}
+      <Modal
+        open={showCreate}
+        onClose={() => setShowCreate(false)}
+        title={t(locale, 'appsCreateTitle')}
+        size="md"
+        busy={busyAction === 'create-app'}
+        dirty={Boolean(newAppName.trim())}
+        dirtyHint={t(locale, 'discardChangesHint')}
+        discardLabel={t(locale, 'discardBtn')}
+        keepEditingLabel={t(locale, 'keepEditingBtn')}
+        closeLabel={t(locale, 'close')}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setShowCreate(false)}
+              disabled={busyAction === 'create-app'}
+            >
+              {t(locale, 'cancel')}
+            </button>
+            <button
+              className="btn btn-primary"
+              type="submit"
+              form={createFormId}
+              disabled={busyAction === 'create-app'}
+            >
+              {busyAction === 'create-app' ? t(locale, 'submitting') : t(locale, 'appsCreateSubmitBtn')}
+            </button>
+          </>
+        }
+      >
+        <form id={createFormId} onSubmit={handleCreateApp} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div className="field">
+            <label>{t(locale, 'appsCreateAccountLabel')}</label>
+            <select
+              className="select"
+              value={newAppAccountId}
+              onChange={(e) => {
+                const id = e.target.value;
+                setNewAppAccountId(id);
+                const acc = accounts.find((a) => a.id === id);
+                if (acc?.organizations[0]) setNewAppOrgSlug(acc.organizations[0].fly_org_slug);
+              }}
+              required
+            >
+              {accounts.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name}
+                </option>
+              ))}
+            </select>
           </div>
-
-          <div className="tabs">
-            <button className={`tab-btn ${subTab === 'machines' ? 'active' : ''}`} onClick={() => setSubTab('machines')}>
-              {t(locale, 'appsTabMachines', { count: detail.machines.length })}
-            </button>
-            <button className={`tab-btn ${subTab === 'volumes' ? 'active' : ''}`} onClick={() => setSubTab('volumes')}>
-              {t(locale, 'appsTabVolumes', { count: detail.volumes.length })}
-            </button>
-            <button className={`tab-btn ${subTab === 'networking' ? 'active' : ''}`} onClick={() => { setSubTab('networking'); void loadNetworking(); }}>
-              <Globe size={12} style={{ marginRight: 4 }} /> {t(locale, 'appsTabNetworking')}
-            </button>
-            <button className={`tab-btn ${subTab === 'secrets' ? 'active' : ''}`} onClick={() => { setSubTab('secrets'); void loadSecrets(); }}>
-              {t(locale, 'appsTabSecrets')}
-            </button>
-            <button className={`tab-btn ${subTab === 'logs' ? 'active' : ''}`} onClick={() => { setSubTab('logs'); void loadLogs(false); }}>
-              <Terminal size={12} style={{ marginRight: 4 }} /> {t(locale, 'appsTabLogs')}
-            </button>
-            <button className={`tab-btn ${subTab === 'deploy' ? 'active' : ''}`} onClick={() => { setSubTab('deploy'); void loadDeployments(); }}>
-              <Rocket size={12} style={{ marginRight: 4 }} /> {t(locale, 'appsTabDeployments', { count: detail.deployments.length })}
-            </button>
+          <div className="field">
+            <label>{t(locale, 'appsCreateOrgLabel')}</label>
+            <input
+              className="input mono"
+              list={orgListId}
+              value={newAppOrgSlug}
+              onChange={(e) => setNewAppOrgSlug(e.target.value)}
+              required
+            />
+            <datalist id={orgListId}>
+              {selectedAccountOrgs.map((org) => (
+                <option key={org.fly_org_slug} value={org.fly_org_slug}>
+                  {org.name}
+                </option>
+              ))}
+            </datalist>
           </div>
+          <div className="field">
+            <label>{t(locale, 'appsCreateNameLabel')}</label>
+            <input
+              className="input mono"
+              value={newAppName}
+              onChange={(e) => setNewAppName(e.target.value)}
+              placeholder={t(locale, 'appsCreateNamePlaceholder')}
+              required
+            />
+          </div>
+        </form>
+      </Modal>
 
-          {subTab === 'machines' && (
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>{t(locale, 'appsColMachineId')}</th>
-                    <th>{t(locale, 'appsColRegion')}</th>
-                    <th>{t(locale, 'appsColStateAutoStop')}</th>
-                    <th>{t(locale, 'appsColResources')}</th>
-                    <th style={{ textAlign: 'right' }}>{t(locale, 'appsColControls')}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {detail.machines.length === 0 ? (
-                    <tr><td colSpan={5} className="empty-state">{t(locale, 'appsEmpty')}</td></tr>
-                  ) : detail.machines.map((m) => (
-                    <tr key={m.machine_id}>
-                      <td>
-                        <div className="mono" style={{ fontWeight: 600 }}>{m.machine_id}</div>
-                        <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{m.name}</div>
-                      </td>
-                      <td className="mono">{m.region}</td>
-                      <td>
-                        <span className={`badge ${getMachineBadgeClass(m)}`}>
-                          {translateStatus(locale, m.state)}
-                        </span>{' '}
-                        {m.state === 'started' && m.health_status && m.health_status !== 'unknown' && (
-                          <span className={`badge ${m.health_status === 'passing' ? 'badge-ok' : m.health_status === 'critical' ? 'badge-err' : 'badge-warn'}`}>
-                            {translateStatus(locale, m.health_status)}
-                          </span>
-                        )}{' '}
-                        <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                          {t(locale, 'appsAutoStopPrefix', { value: translateAutoStop(locale, m.auto_stop) })}
-                        </span>
-                      </td>
-                      <td className="mono">{m.cpus ?? '?'} vCPU · {m.memory_mb ?? '?'} MB</td>
-                      <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                        <div style={{ display: 'inline-flex', gap: 4 }}>
-                          <button className="btn btn-sm" onClick={() => machineAction(m.machine_id, 'start')} disabled={busyAction === `machine:${m.machine_id}`} title={t(locale, 'appsActionStart')} aria-label={t(locale, 'appsActionStart')}><Play size={12} /></button>
-                          <button className="btn btn-sm" onClick={() => machineAction(m.machine_id, 'restart')} disabled={busyAction === `machine:${m.machine_id}`} title={t(locale, 'appsActionRestart')} aria-label={t(locale, 'appsActionRestart')}><RotateCw size={12} /></button>
-                          <button className="btn btn-sm" onClick={() => machineAction(m.machine_id, 'suspend')} disabled={busyAction === `machine:${m.machine_id}`} title={t(locale, 'appsActionSuspend')} aria-label={t(locale, 'appsActionSuspend')}><Pause size={12} /></button>
-                          <button className="btn btn-sm" onClick={() => machineAction(m.machine_id, 'cordon')} disabled={busyAction === `machine:${m.machine_id}`} title={t(locale, 'appsActionCordon')} aria-label={t(locale, 'appsActionCordon')}><ShieldOff size={12} /></button>
-                          <button className="btn btn-sm" onClick={() => machineAction(m.machine_id, 'uncordon')} disabled={busyAction === `machine:${m.machine_id}`} title={t(locale, 'appsActionUncordon')} aria-label={t(locale, 'appsActionUncordon')}><ShieldCheck size={12} /></button>
-                          <button className="btn btn-sm" onClick={() => cloneMachine(m.machine_id)} disabled={busyAction === `machine:${m.machine_id}`} title={t(locale, 'appsActionClone')} aria-label={t(locale, 'appsActionClone')}><Copy size={12} /></button>
-                          <button className="btn btn-sm btn-danger" onClick={() => machineAction(m.machine_id, 'stop')} disabled={busyAction === `machine:${m.machine_id}`} title={t(locale, 'appsActionStop')} aria-label={t(locale, 'appsActionStop')}><Square size={12} /></button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-
-          {subTab === 'volumes' && (
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr><th>{t(locale, 'appsColVolume')}</th><th>{t(locale, 'appsColRegion')}</th><th>{t(locale, 'appsColSize')}</th><th>{t(locale, 'appsColState')}</th></tr>
-                </thead>
-                <tbody>
-                  {detail.volumes.length === 0 ? (
-                    <tr><td colSpan={4} className="empty-state">{t(locale, 'appsVolumesEmpty')}</td></tr>
-                  ) : detail.volumes.map((v) => (
-                    <tr key={v.volume_id}>
-                      <td className="mono">{v.name} ({v.volume_id})</td>
-                      <td className="mono">{v.region}</td>
-                      <td className="num">{v.size_gb} GB</td>
-                      <td><span className="badge badge-neutral">{translateStatus(locale, v.state)}</span></td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-
-          {subTab === 'networking' && (
-            <div className="grid-2">
-              <div>
-                <h3 style={{ fontSize: 13, marginTop: 0 }}>{t(locale, 'appsNetIpsTitle')}</h3>
-                <div className="table-wrap">
-                  <table>
-                    <thead><tr><th>IP</th><th>{t(locale, 'type')}</th><th>{t(locale, 'appsColRegion')}</th></tr></thead>
-                    <tbody>
-                      {networking.ips.length === 0 ? (
-                        <tr><td colSpan={3} className="empty-state">{t(locale, 'appsNetIpsEmpty')}</td></tr>
-                      ) : networking.ips.map((ip, idx) => (
-                        <tr key={String(ip.ip ?? ip.address ?? idx)}>
-                          <td className="mono">{String(ip.ip ?? ip.address ?? '—')}</td>
-                          <td className="mono">{String(ip.type ?? '—')}</td>
-                          <td className="mono">{String(ip.region ?? 'global')}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-              <div>
-                <h3 style={{ fontSize: 13, marginTop: 0 }}>{t(locale, 'appsNetCertsTitle')}</h3>
-                <div className="table-wrap">
-                  <table>
-                    <thead><tr><th>Hostname</th><th>{t(locale, 'status')}</th></tr></thead>
-                    <tbody>
-                      {networking.certificates.length === 0 ? (
-                        <tr><td colSpan={2} className="empty-state">{t(locale, 'appsNetCertsEmpty')}</td></tr>
-                      ) : networking.certificates.map((cert, idx) => (
-                        <tr key={String(cert.hostname ?? idx)}>
-                          <td className="mono">{String(cert.hostname ?? '—')}</td>
-                          <td><span className="badge badge-neutral">{String(cert.client_status ?? cert.status ?? 'configured')}</span></td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {subTab === 'secrets' && (
-            <div>
-              <p style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 0 }}>
-                {t(locale, 'appsSecretsHint')}
-              </p>
-              <form onSubmit={handleSetSecret} style={{ display: 'flex', gap: 8, marginBottom: 14, flexWrap: 'wrap' }}>
-                <input
-                  className="input mono"
-                  style={{ flex: '1 1 180px' }}
-                  value={secretKey}
-                  onChange={(e) => setSecretKey(e.target.value)}
-                  placeholder={t(locale, 'appsSecretKeyLabel')}
-                  required
-                />
-                <input
-                  className="input mono"
-                  type="password"
-                  style={{ flex: '2 1 240px' }}
-                  value={secretVal}
-                  onChange={(e) => setSecretVal(e.target.value)}
-                  placeholder={t(locale, 'appsSecretValueLabel')}
-                  required
-                />
-                <button className="btn btn-primary" type="submit" disabled={busyAction === 'secret:set'}>
-                  {t(locale, 'appsSecretSetBtn')}
-                </button>
-              </form>
-              <div className="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>{t(locale, 'appsColSecretName')}</th>
-                      <th>{t(locale, 'appsColSecretDigest')}</th>
-                      <th>{t(locale, 'appsColSecretCreated')}</th>
-                      <th style={{ textAlign: 'right' }}>{t(locale, 'actions')}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {secrets.length === 0 ? (
-                      <tr><td colSpan={4} className="empty-state">{t(locale, 'appsSecretsEmpty')}</td></tr>
-                    ) : secrets.map((s) => (
-                      <tr key={s.name}>
-                        <td className="mono">{s.name}</td>
-                        <td className="mono" style={{ fontSize: 11 }}>{s.digest ?? '—'}</td>
-                        <td>{formatRelativeTime(s.created_at, locale)}</td>
-                        <td style={{ textAlign: 'right' }}>
-                          <button className="btn btn-sm btn-danger" onClick={() => handleDeleteSecret(s.name)} disabled={busyAction === `secret:delete:${s.name}`} title={t(locale, 'delete')} aria-label={t(locale, 'delete')}>
-                            <Trash2 size={12} />
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
-
-          {subTab === 'logs' && (
-            <div>
-              <div style={{ marginBottom: 10, display: 'flex', gap: 8 }}>
-                <button className="btn btn-sm" onClick={() => loadLogs(false)} disabled={busyAction === 'logs'}>{t(locale, 'appsPollLogsBtn')}</button>
-                {logsNextToken && (
-                  <button className="btn btn-sm" onClick={() => loadLogs(true)} disabled={busyAction === 'logs'}>{t(locale, 'appsLogsLoadMoreBtn')}</button>
-                )}
-              </div>
-              <pre className="code-block mono">
-                {logs.length === 0
-                  ? t(locale, 'appsLogsEmpty')
-                  : logs.map((l) => `${l.timestamp} [${l.region}] [${l.level}] ${l.message}`).join('\n')}
-              </pre>
-            </div>
-          )}
-
-          {subTab === 'deploy' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-              <p style={{ fontSize: 12, color: 'var(--text-secondary)', margin: 0 }}>{t(locale, 'appsDeployModeHint')}</p>
-              <form onSubmit={triggerDeploy} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <div className="form-grid">
-                  <div className="field">
-                    <label>{t(locale, 'appsDeployImageLabel')}</label>
-                    <input className="input mono" value={deployImage} onChange={(e) => setDeployImage(e.target.value)} placeholder={t(locale, 'appsDeployImagePlaceholder')} />
-                  </div>
-                  <div className="field">
-                    <label>{t(locale, 'appsDeployRefLabel')}</label>
-                    <input className="input mono" value={deployRef} onChange={(e) => setDeployRef(e.target.value)} placeholder={t(locale, 'appsDeployRefPlaceholder')} />
-                  </div>
-                </div>
-                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                  <button className="btn btn-primary" type="submit" disabled={busyAction === 'deploy'}>
-                    {t(locale, 'appsDeployTriggerBtn')}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={triggerPullLatest}
-                    disabled={pullingLatest || !detail.app.current_image || detail.machines.length === 0}
-                    title={
-                      !detail.app.current_image || detail.machines.length === 0
-                        ? t(locale, 'appsPullLatestDisabledHint')
-                        : t(locale, 'appsPullLatestBtn')
-                    }
-                  >
-                    <RefreshCw size={13} /> {pullingLatest ? t(locale, 'appsPullLatestChecking') : t(locale, 'appsPullLatestBtn')}
-                  </button>
-                  {previousRollbackImage && (
-                    <button type="button" className="btn" onClick={() => triggerRollback(previousRollbackImage)} disabled={busyAction === 'rollback'}>
-                      <RotateCcw size={13} /> {t(locale, 'appsDeployRollbackBtn')} ({previousRollbackImage})
-                    </button>
-                  )}
-                </div>
-              </form>
-
-              <div>
-                <h3 style={{ fontSize: 13, margin: '0 0 8px' }}>{t(locale, 'appsDeployHistoryTitle')}</h3>
-                <div className="table-wrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>ID</th>
-                        <th>{t(locale, 'type')}</th>
-                        <th>Ref / Image</th>
-                        <th>{t(locale, 'status')}</th>
-                        <th>{t(locale, 'diagColTime')}</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {detail.deployments.length === 0 ? (
-                        <tr><td colSpan={5} className="empty-state">{t(locale, 'appsDeployHistoryEmpty')}</td></tr>
-                      ) : detail.deployments.map((d) => (
-                        <tr key={d.id}>
-                          <td className="mono">{d.id}</td>
-                          <td className="mono">{d.deploy_type}</td>
-                          <td className="mono" style={{ fontSize: 11 }}>{d.image_ref ?? d.source_ref ?? '—'}</td>
-                          <td><span className={`badge ${d.status === 'succeeded' ? 'badge-ok' : d.status === 'failed' ? 'badge-err' : 'badge-info'}`}>{translateStatus(locale, d.status)}</span></td>
-                          <td>{formatRelativeTime(d.started_at, locale)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-
-              {remoteDeployments && (
-                <div>
-                  <h3 style={{ fontSize: 13, margin: '0 0 8px' }}>{t(locale, 'appsDeployRemoteTitle')}</h3>
-                  {!remoteDeployments.remoteAvailable ? (
-                    <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                      {t(locale, 'appsDeployRemoteUnavailable', { note: remoteDeployments.remoteNote ?? '—' })}
-                    </div>
-                  ) : (
-                    <div className="table-wrap">
-                      <table>
-                        <thead>
-                          <tr>
-                            <th>ID</th>
-                            <th>Ref</th>
-                            <th>{t(locale, 'status')}</th>
-                            <th style={{ textAlign: 'right' }}>{t(locale, 'actions')}</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {remoteDeployments.remote.length === 0 ? (
-                            <tr><td colSpan={4} className="empty-state">{t(locale, 'appsDeployHistoryEmpty')}</td></tr>
-                          ) : remoteDeployments.remote.map((rd, idx) => {
-                            const rId = String(rd.id ?? idx);
-                            const rStatus = String(rd.status ?? 'unknown');
-                            return (
-                              <tr key={rId}>
-                                <td className="mono">{rId}</td>
-                                <td className="mono">{String(rd.ref ?? rd.git_sha ?? '—')}</td>
-                                <td><span className="badge badge-neutral">{translateStatus(locale, rStatus)}</span></td>
-                                <td style={{ textAlign: 'right' }}>
-                                  <div style={{ display: 'inline-flex', gap: 6 }}>
-                                    <button className="btn btn-sm" onClick={() => remoteDeployAction(rId, 'retry')} disabled={busyAction === `remote-deploy:${rId}`}>{t(locale, 'appsDeployRetryBtn')}</button>
-                                    {['running', 'pending', 'queued'].includes(rStatus.toLowerCase()) && (
-                                      <button className="btn btn-sm btn-danger" onClick={() => remoteDeployAction(rId, 'cancel')} disabled={busyAction === `remote-deploy:${rId}`}>{t(locale, 'appsDeployCancelBtn')}</button>
-                                    )}
-                                  </div>
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      )}
+      {/* App Detail Slide-over Drawer */}
+      <AppDetailDrawer
+        open={Boolean(selectedApp)}
+        locale={locale}
+        selectedApp={selectedApp}
+        detail={detail}
+        subTab={subTab}
+        onChangeSubTab={handleSubTabChange}
+        onClose={closeDrawer}
+        busyAction={busyAction}
+        pullingLatest={pullingLatest}
+        onPullLatest={() => void triggerPullLatest()}
+        onDeleteApp={() => void handleDeleteApp()}
+        onMachineAction={(m, act) => void machineAction(m, act)}
+        onCloneMachine={(m) => void cloneMachine(m)}
+        networking={networking}
+        secrets={secrets}
+        secretKey={secretKey}
+        secretVal={secretVal}
+        onChangeSecretKey={setSecretKey}
+        onChangeSecretVal={setSecretVal}
+        onSetSecret={(e) => void handleSetSecret(e)}
+        onDeleteSecret={(k) => void handleDeleteSecret(k)}
+        logs={logs}
+        logsNextToken={logsNextToken}
+        onLoadLogs={(append) => void loadLogs(append)}
+        deployImage={deployImage}
+        deployRef={deployRef}
+        onChangeDeployImage={setDeployImage}
+        onChangeDeployRef={setDeployRef}
+        remoteDeployments={remoteDeployments}
+        previousRollbackImage={previousRollbackImage}
+        onTriggerDeploy={(e) => void triggerDeploy(e)}
+        onTriggerRollback={(img) => void triggerRollback(img)}
+        onRemoteDeployAction={(id, act) => void remoteDeployAction(id, act)}
+      />
     </div>
   );
 }

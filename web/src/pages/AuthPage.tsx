@@ -1,31 +1,44 @@
-import React, { useState } from 'react';
-import { Github, Languages, ShieldCheck } from 'lucide-react';
+import React, { useId, useState } from 'react';
+import { Eye, EyeOff, Github, Languages, Loader2, Moon, ShieldCheck, Sun } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { GITHUB_REPO_URL } from '../lib/constants';
 import { t, type Locale } from '../lib/i18n';
+import type { Theme } from '../lib/theme';
 
 export function AuthPage({
   initialized,
   runtime,
   locale,
+  theme = 'dark',
   onToggleLocale,
+  onToggleTheme,
   onSuccess,
 }: {
   initialized: boolean;
   runtime: string;
   locale: Locale;
+  theme?: Theme;
   onToggleLocale: () => void;
+  onToggleTheme?: () => void;
   onSuccess: () => void;
 }) {
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [email, setEmail] = useState('');
   const [bootstrapToken, setBootstrapToken] = useState('');
+  const [showBootstrap, setShowBootstrap] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  const userId = useId();
+  const emailId = useId();
+  const bootstrapId = useId();
+  const passwordId = useId();
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setError(null);
     setSubmitting(true);
     try {
@@ -47,13 +60,13 @@ export function AuthPage({
       <div className="auth-card">
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 18 }}>
           <img className="brand-mark" src="/fly-monitor.png" alt="" width="28" height="28" />
-          <div style={{ flex: 1 }}>
-            <div style={{ fontWeight: 600, fontSize: 16 }}>Fly Monitor</div>
-            <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{ fontWeight: 600, fontSize: 16, whiteSpace: 'nowrap' }}>Fly Monitor</div>
+            <div style={{ fontSize: 12, color: 'var(--text-muted)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
               {runtime === 'cloudflare' ? t(locale, 'runtimeCf') : t(locale, 'runtimeDocker')}
             </div>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
             <a
               className="btn btn-sm"
               href={GITHUB_REPO_URL}
@@ -73,6 +86,17 @@ export function AuthPage({
             >
               <Languages size={14} /> {locale === 'zh' ? 'EN' : '中文'}
             </button>
+            {onToggleTheme && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={onToggleTheme}
+                title={theme === 'dark' ? t(locale, 'switchToLight') : t(locale, 'switchToDark')}
+                aria-label={t(locale, 'toggleTheme')}
+              >
+                {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
+              </button>
+            )}
           </div>
         </div>
 
@@ -83,47 +107,87 @@ export function AuthPage({
           {initialized ? t(locale, 'loginDesc') : t(locale, 'setupDesc')}
         </p>
 
-        {error && <div className="alert-banner alert-err">{error}</div>}
+        {error && <div className="alert-banner alert-err" role="alert">{error}</div>}
 
         <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div className="field">
-            <label>{t(locale, 'username')}</label>
-            <input className="input" value={username} onChange={(e) => setUsername(e.target.value)} required autoFocus />
+            <label htmlFor={userId}>{t(locale, 'username')}</label>
+            <input
+              id={userId}
+              className="input"
+              autoComplete="username"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              required
+              autoFocus
+            />
           </div>
           {!initialized && (
             <>
               <div className="field">
-                <label>{t(locale, 'emailOptional')}</label>
-                <input className="input" type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder={t(locale, 'emailPlaceholder')} />
+                <label htmlFor={emailId}>{t(locale, 'emailOptional')}</label>
+                <input
+                  id={emailId}
+                  className="input"
+                  type="email"
+                  autoComplete="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder={t(locale, 'emailPlaceholder')}
+                />
               </div>
               <div className="field">
-                <label htmlFor="bootstrap-token">{t(locale, 'bootstrapToken')}</label>
-                <input
-                  id="bootstrap-token"
-                  className="input"
-                  type="password"
-                  autoComplete="off"
-                  value={bootstrapToken}
-                  onChange={(e) => setBootstrapToken(e.target.value)}
-                  required
-                />
+                <label htmlFor={bootstrapId}>{t(locale, 'bootstrapToken')}</label>
+                <div className="input-with-addon">
+                  <input
+                    id={bootstrapId}
+                    className="input mono"
+                    type={showBootstrap ? 'text' : 'password'}
+                    autoComplete="off"
+                    value={bootstrapToken}
+                    onChange={(e) => setBootstrapToken(e.target.value)}
+                    required
+                  />
+                  <button
+                    type="button"
+                    className="input-addon-btn"
+                    onClick={() => setShowBootstrap((v) => !v)}
+                    aria-label={showBootstrap ? t(locale, 'hidePassword') : t(locale, 'showPassword')}
+                    title={showBootstrap ? t(locale, 'hidePassword') : t(locale, 'showPassword')}
+                  >
+                    {showBootstrap ? <EyeOff size={14} /> : <Eye size={14} />}
+                  </button>
+                </div>
               </div>
             </>
           )}
           <div className="field">
-            <label>{t(locale, 'password')}</label>
-            <input
-              className="input"
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              minLength={8}
-              required
-            />
+            <label htmlFor={passwordId}>{t(locale, 'password')}</label>
+            <div className="input-with-addon">
+              <input
+                id={passwordId}
+                className="input"
+                type={showPassword ? 'text' : 'password'}
+                autoComplete={initialized ? 'current-password' : 'new-password'}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                minLength={8}
+                required
+              />
+              <button
+                type="button"
+                className="input-addon-btn"
+                onClick={() => setShowPassword((v) => !v)}
+                aria-label={showPassword ? t(locale, 'hidePassword') : t(locale, 'showPassword')}
+                title={showPassword ? t(locale, 'hidePassword') : t(locale, 'showPassword')}
+              >
+                {showPassword ? <EyeOff size={14} /> : <Eye size={14} />}
+              </button>
+            </div>
           </div>
           <button className="btn btn-primary" type="submit" disabled={submitting} style={{ marginTop: 6 }}>
-            <ShieldCheck size={15} />
-            {submitting ? '...' : initialized ? t(locale, 'loginBtn') : t(locale, 'setupBtn')}
+            {submitting ? <Loader2 size={15} className="icon-spin" /> : <ShieldCheck size={15} />}
+            {submitting ? t(locale, 'submitting') : initialized ? t(locale, 'loginBtn') : t(locale, 'setupBtn')}
           </button>
         </form>
       </div>

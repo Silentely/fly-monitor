@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   LayoutDashboard,
   Users,
@@ -17,35 +17,48 @@ import {
   LogOut,
   Menu,
   X,
+  Search,
 } from 'lucide-react';
-import { apiRequest, clearApiCache } from './lib/api';
+import {
+  apiRequest,
+  clearApiCache,
+  getCachedResponse,
+  setUnauthorizedHandler,
+} from './lib/api';
 import { formatBuildTime, resolveDisplayBuildInfo } from './lib/buildInfo';
 import { GITHUB_REPO_URL } from './lib/constants';
 import { getInitialLocale, persistLocale, t, type Locale } from './lib/i18n';
+import { navigateTo, useRouteState, type TabKey } from './lib/router';
 import { applyTheme, getInitialTheme, persistTheme, type Theme } from './lib/theme';
+import {
+  CommandPalette,
+  ErrorBoundary,
+  KpiSkeleton,
+  StatusBadge,
+  useToast,
+  type CommandNavItem,
+} from './components/ui';
+import { acquireBodyScrollLock } from './components/ui/overlayUtils';
 import { AuthPage } from './pages/AuthPage';
-import { OverviewPage } from './pages/OverviewPage';
-import { AccountsPage } from './pages/AccountsPage';
-import { AppsPage } from './pages/AppsPage';
-import { BillingPage } from './pages/BillingPage';
-import { MonitoringPage } from './pages/MonitoringPage';
-import { OperationsPage } from './pages/OperationsPage';
-import { ProxiesPage } from './pages/ProxiesPage';
-import { ExplorerPage } from './pages/ExplorerPage';
-import { SystemLogsPage } from './pages/SystemLogsPage';
-import { DiagnosticsPage } from './pages/DiagnosticsPage';
 
-type TabKey =
-  | 'overview'
-  | 'accounts'
-  | 'apps'
-  | 'billing'
-  | 'monitoring'
-  | 'operations'
-  | 'proxies'
-  | 'explorer'
-  | 'system_logs'
-  | 'diagnostics';
+const OverviewPage = lazy(() => import('./pages/OverviewPage').then((m) => ({ default: m.OverviewPage })));
+const AccountsPage = lazy(() => import('./pages/AccountsPage').then((m) => ({ default: m.AccountsPage })));
+const AppsPage = lazy(() => import('./pages/AppsPage').then((m) => ({ default: m.AppsPage })));
+const BillingPage = lazy(() => import('./pages/BillingPage').then((m) => ({ default: m.BillingPage })));
+const MonitoringPage = lazy(() => import('./pages/MonitoringPage').then((m) => ({ default: m.MonitoringPage })));
+const OperationsPage = lazy(() => import('./pages/OperationsPage').then((m) => ({ default: m.OperationsPage })));
+const ProxiesPage = lazy(() => import('./pages/ProxiesPage').then((m) => ({ default: m.ProxiesPage })));
+const ExplorerPage = lazy(() => import('./pages/ExplorerPage').then((m) => ({ default: m.ExplorerPage })));
+const SystemLogsPage = lazy(() => import('./pages/SystemLogsPage').then((m) => ({ default: m.SystemLogsPage })));
+const DiagnosticsPage = lazy(() => import('./pages/DiagnosticsPage').then((m) => ({ default: m.DiagnosticsPage })));
+
+function PageSuspenseFallback() {
+  return (
+    <div style={{ paddingTop: 6 }}>
+      <KpiSkeleton count={4} />
+    </div>
+  );
+}
 
 export function App() {
   const [authState, setAuthState] = useState<{
@@ -56,28 +69,31 @@ export function App() {
     username?: string;
   }>({ loading: true, initialized: true, authenticated: false, runtime: 'docker' });
   const [capabilities, setCapabilities] = useState<Record<string, unknown> | null>(null);
-  const [tab, setTab] = useState<TabKey>('overview');
+  const { tab } = useRouteState();
   const [theme, setTheme] = useState<Theme>(() => getInitialTheme());
   const [locale, setLocale] = useState<Locale>(() => getInitialLocale());
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [cmdkOpen, setCmdkOpen] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const toast = useToast();
 
-  const toggleTheme = () => {
+  const toggleTheme = useCallback(() => {
     setTheme((th) => {
       const next: Theme = th === 'dark' ? 'light' : 'dark';
       persistTheme(next);
       return next;
     });
-  };
+  }, []);
 
-  const toggleLocale = () => {
+  const toggleLocale = useCallback(() => {
     setLocale((l) => {
       const next: Locale = l === 'zh' ? 'en' : 'zh';
       persistLocale(next);
       return next;
     });
-  };
+  }, []);
 
-  const checkAuth = async () => {
+  const checkAuth = useCallback(async () => {
     try {
       const res = await apiRequest<{
         initialized: boolean;
@@ -104,11 +120,22 @@ export function App() {
     } catch {
       setAuthState((s) => ({ ...s, loading: false }));
     }
-  };
+  }, []);
 
   useEffect(() => {
     void checkAuth();
-  }, []);
+  }, [checkAuth]);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setAuthState((s) => {
+        if (!s.authenticated) return s;
+        toast.warn(t(locale, 'sessionExpired'));
+        return { ...s, authenticated: false, username: undefined };
+      });
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [locale, toast]);
 
   useEffect(() => {
     applyTheme(theme);
@@ -119,14 +146,97 @@ export function App() {
     document.title = t(locale, 'appTitle');
   }, [locale]);
 
+  useEffect(() => {
+    if (!authState.authenticated) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdkOpen((open) => !open);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [authState.authenticated]);
+
+  useEffect(() => {
+    if (!mobileOpen) return;
+    const unlock = acquireBodyScrollLock();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      unlock();
+    };
+  }, [mobileOpen]);
+
   const logout = async () => {
-    clearApiCache();
-    await apiRequest('/api/v1/auth/logout', { method: 'POST' });
-    await checkAuth();
+    if (loggingOut) return;
+    setLoggingOut(true);
+    try {
+      clearApiCache();
+      await apiRequest('/api/v1/auth/logout', { method: 'POST' });
+      await checkAuth();
+    } finally {
+      setLoggingOut(false);
+    }
   };
 
+  const navigate = useCallback((next: string, params?: Record<string, string>) => {
+    navigateTo(next as TabKey, params);
+    setMobileOpen(false);
+  }, []);
+
+  const runSyncBatchFromPalette = useCallback(async () => {
+    try {
+      const res = await apiRequest<{ processed?: number; enqueued?: number; recovered?: number }>('/api/v1/jobs/run', { method: 'POST' });
+      toast.success(
+        t(locale, 'overviewSyncDone', {
+          processed: res.processed ?? 0,
+          enqueued: res.enqueued ?? 0,
+          recovered: res.recovered ?? 0,
+        }),
+      );
+      window.dispatchEvent(new CustomEvent('flymonitor:refresh'));
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    }
+  }, [locale, toast]);
+
+  const infraNav: Array<{ key: TabKey; label: string; icon: React.ReactNode }> = useMemo(
+    () => [
+      { key: 'overview', label: t(locale, 'overview'), icon: <LayoutDashboard size={15} /> },
+      { key: 'accounts', label: t(locale, 'accounts'), icon: <Users size={15} /> },
+      { key: 'apps', label: t(locale, 'apps'), icon: <Server size={15} /> },
+      { key: 'billing', label: t(locale, 'billing'), icon: <CreditCard size={15} /> },
+      { key: 'monitoring', label: t(locale, 'monitoring'), icon: <Activity size={15} /> },
+    ],
+    [locale],
+  );
+
+  const opsNav: Array<{ key: TabKey; label: string; icon: React.ReactNode }> = useMemo(
+    () => [
+      { key: 'operations', label: t(locale, 'operations'), icon: <Workflow size={15} /> },
+      { key: 'proxies', label: t(locale, 'proxies'), icon: <Globe size={15} /> },
+      { key: 'explorer', label: t(locale, 'explorer'), icon: <Compass size={15} /> },
+      { key: 'system_logs', label: t(locale, 'systemLogs'), icon: <ScrollText size={15} /> },
+      { key: 'diagnostics', label: t(locale, 'diagnostics'), icon: <Settings size={15} /> },
+    ],
+    [locale],
+  );
+
+  const allNavItems: CommandNavItem[] = useMemo(() => [...infraNav, ...opsNav], [infraNav, opsNav]);
+  const activeNavLabel = allNavItems.find((n) => n.key === tab)?.label ?? t(locale, 'overview');
+
   if (authState.loading) {
-    return <div className="auth-screen"><div className="mono" style={{ color: 'var(--text-muted)' }}>{t(locale, 'loadingApp')}</div></div>;
+    return (
+      <div className="auth-screen">
+        <div className="mono" style={{ color: 'var(--text-muted)' }}>
+          {t(locale, 'loadingApp')}
+        </div>
+      </div>
+    );
   }
 
   if (!authState.authenticated) {
@@ -135,74 +245,87 @@ export function App() {
         initialized={authState.initialized}
         runtime={authState.runtime}
         locale={locale}
+        theme={theme}
         onToggleLocale={toggleLocale}
+        onToggleTheme={toggleTheme}
         onSuccess={checkAuth}
       />
     );
   }
 
-  const infraNav: Array<{ key: TabKey; label: string; icon: React.ReactNode }> = [
-    { key: 'overview', label: t(locale, 'overview'), icon: <LayoutDashboard size={15} /> },
-    { key: 'accounts', label: t(locale, 'accounts'), icon: <Users size={15} /> },
-    { key: 'apps', label: t(locale, 'apps'), icon: <Server size={15} /> },
-    { key: 'billing', label: t(locale, 'billing'), icon: <CreditCard size={15} /> },
-    { key: 'monitoring', label: t(locale, 'monitoring'), icon: <Activity size={15} /> },
-  ];
-
-  const opsNav: Array<{ key: TabKey; label: string; icon: React.ReactNode }> = [
-    { key: 'operations', label: t(locale, 'operations'), icon: <Workflow size={15} /> },
-    { key: 'proxies', label: t(locale, 'proxies'), icon: <Globe size={15} /> },
-    { key: 'explorer', label: t(locale, 'explorer'), icon: <Compass size={15} /> },
-    { key: 'system_logs', label: t(locale, 'systemLogs'), icon: <ScrollText size={15} /> },
-    { key: 'diagnostics', label: t(locale, 'diagnostics'), icon: <Settings size={15} /> },
-  ];
-
-  const navigate = (next: string) => {
-    setTab(next as TabKey);
-    setMobileOpen(false);
-  };
-
   const buildInfo = resolveDisplayBuildInfo(capabilities);
+  const cachedOverview = getCachedResponse<{ jobs?: { running?: number } }>('/api/v1/overview');
+  const runningJobsCount = cachedOverview?.jobs?.running ?? 0;
 
   return (
     <div className="app-shell">
-      <aside className={`sidebar ${mobileOpen ? 'open' : ''}`}>
+      {mobileOpen && (
+        <div
+          className="sidebar-backdrop"
+          aria-hidden="true"
+          onClick={() => setMobileOpen(false)}
+        />
+      )}
+
+      <aside id="main-sidebar" className={`sidebar ${mobileOpen ? 'open' : ''}`}>
         <div className="brand">
           <img className="brand-mark" src="/fly-monitor.png" alt="" width="28" height="28" />
-          <div style={{ flex: 1 }}>
+          <div style={{ flex: 1, minWidth: 0 }}>
             <div className="brand-title">Fly Monitor</div>
             <div className="brand-sub">{t(locale, 'brandSub')}</div>
           </div>
-          <button className="btn btn-sm mobile-menu-btn" onClick={() => setMobileOpen(false)} aria-label={t(locale, 'closeMenu')}>
+          <button
+            type="button"
+            className="btn btn-sm mobile-menu-btn"
+            onClick={() => setMobileOpen(false)}
+            aria-label={t(locale, 'closeMenu')}
+          >
             <X size={14} />
           </button>
         </div>
 
-        <div className="nav-section">{t(locale, 'navInfra')}</div>
-        {infraNav.map((item) => (
-          <button
-            key={item.key}
-            className={`nav-btn ${tab === item.key ? 'active' : ''}`}
-            onClick={() => navigate(item.key)}
-          >
-            {item.icon}
-            <span>{item.label}</span>
-          </button>
-        ))}
+        <nav aria-label={t(locale, 'navInfra')}>
+          <div className="nav-section">{t(locale, 'navInfra')}</div>
+          {infraNav.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              className={`nav-btn ${tab === item.key ? 'active' : ''}`}
+              aria-current={tab === item.key ? 'page' : undefined}
+              onClick={() => navigate(item.key)}
+            >
+              {item.icon}
+              <span>{item.label}</span>
+            </button>
+          ))}
 
-        <div className="nav-section">{t(locale, 'navOps')}</div>
-        {opsNav.map((item) => (
-          <button
-            key={item.key}
-            className={`nav-btn ${tab === item.key ? 'active' : ''}`}
-            onClick={() => navigate(item.key)}
-          >
-            {item.icon}
-            <span>{item.label}</span>
-          </button>
-        ))}
+          <div className="nav-section">{t(locale, 'navOps')}</div>
+          {opsNav.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              className={`nav-btn ${tab === item.key ? 'active' : ''}`}
+              aria-current={tab === item.key ? 'page' : undefined}
+              onClick={() => navigate(item.key)}
+            >
+              {item.icon}
+              <span>{item.label}</span>
+            </button>
+          ))}
+        </nav>
 
-        <div style={{ marginTop: 'auto', paddingTop: 14, borderTop: '1px solid var(--border-subtle)', fontSize: 11, color: 'var(--text-muted)', display: 'flex', flexDirection: 'column', gap: 2 }}>
+        <div
+          style={{
+            marginTop: 'auto',
+            paddingTop: 14,
+            borderTop: '1px solid var(--border-subtle)',
+            fontSize: 11,
+            color: 'var(--text-muted)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 2,
+          }}
+        >
           <div className="mono">
             v{buildInfo.version}
             {buildInfo.gitCommit && buildInfo.gitCommit !== 'local' ? ` (${buildInfo.gitCommit.slice(0, 7)})` : ''}
@@ -219,16 +342,47 @@ export function App() {
       <div className="main-area">
         <header className="topbar">
           <div className="topbar-left">
-            <button className="btn btn-sm mobile-menu-btn" onClick={() => setMobileOpen(true)} aria-label={t(locale, 'openMenu')}>
+            <button
+              type="button"
+              className="btn btn-sm mobile-menu-btn"
+              onClick={() => setMobileOpen(true)}
+              aria-label={t(locale, 'openMenu')}
+              aria-expanded={mobileOpen}
+              aria-controls="main-sidebar"
+            >
               <Menu size={15} />
             </button>
-            <span className={`badge ${authState.runtime === 'cloudflare' ? 'badge-info' : 'badge-ok'}`}>
+            <StatusBadge tone={authState.runtime === 'cloudflare' ? 'info' : 'ok'}>
               {authState.runtime === 'cloudflare' ? t(locale, 'runtimeCf') : t(locale, 'runtimeDocker')}
-            </span>
+            </StatusBadge>
+            <span className="topbar-breadcrumb">/ {activeNavLabel}</span>
           </div>
+
           <div className="topbar-right">
+            {runningJobsCount > 0 && (
+              <button
+                type="button"
+                className="btn btn-sm topbar-jobs-pill"
+                style={{ borderColor: 'rgba(56, 189, 248, 0.35)' }}
+                onClick={() => navigate('operations', { tab: 'jobs' })}
+              >
+                <span className="status-dot status-dot-pulse" style={{ color: 'var(--status-info)' }} />
+                <span>{t(locale, 'topbarRunningJobs', { count: runningJobsCount })}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="cmdk-trigger"
+              onClick={() => setCmdkOpen(true)}
+              title={t(locale, 'cmdkTriggerLabel')}
+              aria-label={t(locale, 'cmdkTriggerLabel')}
+            >
+              <Search size={13} />
+              <span className="cmdk-label">{t(locale, 'cmdkTitle')}</span>
+              <kbd className="cmdk-kbd">⌘K</kbd>
+            </button>
             <a
-              className="btn btn-sm"
+              className="btn btn-sm topbar-github"
               href={GITHUB_REPO_URL}
               target="_blank"
               rel="noopener noreferrer"
@@ -238,6 +392,7 @@ export function App() {
               <Github size={14} />
             </a>
             <button
+              type="button"
               className="btn btn-sm"
               onClick={toggleLocale}
               title={t(locale, 'toggleLanguage')}
@@ -246,6 +401,7 @@ export function App() {
               <Languages size={14} /> {locale === 'zh' ? 'EN' : '中文'}
             </button>
             <button
+              type="button"
               className="btn btn-sm"
               onClick={toggleTheme}
               title={theme === 'dark' ? t(locale, 'switchToLight') : t(locale, 'switchToDark')}
@@ -253,26 +409,49 @@ export function App() {
             >
               {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
             </button>
-            <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{authState.username}</span>
-            <button className="btn btn-sm" onClick={logout} title={t(locale, 'logout')} aria-label={t(locale, 'logout')}>
+            <span className="topbar-username" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{authState.username}</span>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={logout}
+              disabled={loggingOut}
+              title={t(locale, 'logout')}
+              aria-label={t(locale, 'logout')}
+            >
               <LogOut size={14} />
             </button>
           </div>
         </header>
 
         <main className="content">
-          {tab === 'overview' && <OverviewPage locale={locale} onNavigate={navigate} />}
-          {tab === 'accounts' && <AccountsPage locale={locale} />}
-          {tab === 'apps' && <AppsPage locale={locale} />}
-          {tab === 'billing' && <BillingPage locale={locale} />}
-          {tab === 'monitoring' && <MonitoringPage locale={locale} />}
-          {tab === 'operations' && <OperationsPage locale={locale} />}
-          {tab === 'proxies' && <ProxiesPage locale={locale} runtime={authState.runtime} />}
-          {tab === 'explorer' && <ExplorerPage locale={locale} />}
-          {tab === 'system_logs' && <SystemLogsPage locale={locale} />}
-          {tab === 'diagnostics' && <DiagnosticsPage locale={locale} capabilities={capabilities} />}
+          <ErrorBoundary key={tab} locale={locale} onBackHome={() => navigate('overview')}>
+            <Suspense fallback={<PageSuspenseFallback />}>
+              {tab === 'overview' && <OverviewPage locale={locale} onNavigate={navigate} />}
+              {tab === 'accounts' && <AccountsPage locale={locale} />}
+              {tab === 'apps' && <AppsPage locale={locale} />}
+              {tab === 'billing' && <BillingPage locale={locale} />}
+              {tab === 'monitoring' && <MonitoringPage locale={locale} />}
+              {tab === 'operations' && <OperationsPage locale={locale} />}
+              {tab === 'proxies' && <ProxiesPage locale={locale} runtime={authState.runtime} />}
+              {tab === 'explorer' && <ExplorerPage locale={locale} />}
+              {tab === 'system_logs' && <SystemLogsPage locale={locale} />}
+              {tab === 'diagnostics' && <DiagnosticsPage locale={locale} capabilities={capabilities} />}
+            </Suspense>
+          </ErrorBoundary>
         </main>
       </div>
+
+      <CommandPalette
+        open={cmdkOpen}
+        onClose={() => setCmdkOpen(false)}
+        locale={locale}
+        theme={theme}
+        navItems={allNavItems}
+        onNavigate={navigate}
+        onToggleTheme={toggleTheme}
+        onToggleLocale={toggleLocale}
+        onRunSyncBatch={() => void runSyncBatchFromPalette()}
+      />
     </div>
   );
 }

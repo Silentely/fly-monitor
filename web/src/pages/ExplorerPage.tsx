@@ -1,7 +1,9 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Send } from 'lucide-react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { Loader2, Search, Send } from 'lucide-react';
 import { apiRequest, getCachedResponse } from '../lib/api';
+import { buildPathParamsRecord, extractPathParamNames } from '../lib/explorerParams';
 import { t, translateStatus, type Locale } from '../lib/i18n';
+import { CopyButton, StatusBadge, useConfirm, useToast } from '../components/ui';
 
 interface CatalogItem {
   id: string;
@@ -19,49 +21,123 @@ function isAbortError(err: unknown): boolean {
   return (err instanceof DOMException || err instanceof Error) && err.name === 'AbortError';
 }
 
+function httpStatusTone(status: number): 'ok' | 'info' | 'warn' | 'err' {
+  if (status >= 500) return 'err';
+  if (status >= 400) return 'warn';
+  if (status >= 300) return 'info';
+  return 'ok';
+}
+
 export function ExplorerPage({ locale }: { locale: Locale }) {
   const cachedAccounts = getCachedResponse<{ items: Array<{ id: string; name: string }> }>('/api/v1/accounts')?.items ?? [];
+  const cachedApps = getCachedResponse<{ items: Array<{ app_name: string; org_slug: string }> }>('/api/v1/apps?q=')?.items ?? [];
   const [catalog, setCatalog] = useState<CatalogItem[]>(
     () => getCachedResponse<{ items: CatalogItem[] }>('/api/v1/explorer/catalog')?.items ?? [],
   );
   const [accounts, setAccounts] = useState<Array<{ id: string; name: string }>>(() => cachedAccounts);
+  const [apps, setApps] = useState<Array<{ app_name: string; org_slug: string }>>(() => cachedApps);
+  const [endpointFilter, setEndpointFilter] = useState('');
   const [selectedId, setSelectedId] = useState('tokens-current');
   const [accountId, setAccountId] = useState(() => cachedAccounts[0]?.id ?? '');
+  const [paramValues, setParamValues] = useState<Record<string, string>>({});
   const [paramsJson, setParamsJson] = useState('{}');
   const [queryJson, setQueryJson] = useState('{}');
   const [bodyJson, setBodyJson] = useState('');
   const [executing, setExecuting] = useState(false);
   const [result, setResult] = useState<{ status: number; latencyMs: number; curl: string; data: unknown } | null>(null);
   const [error, setError] = useState<string | null>(null);
+
   const executeAbortRef = useRef<AbortController | null>(null);
+  const appSuggestId = useId();
+  const orgSuggestId = useId();
+  const toast = useToast();
+  const confirm = useConfirm();
 
   useEffect(() => {
     const controller = new AbortController();
     void Promise.all([
       apiRequest<{ items: CatalogItem[] }>('/api/v1/explorer/catalog', { signal: controller.signal }),
       apiRequest<{ items: Array<{ id: string; name: string }> }>('/api/v1/accounts', { signal: controller.signal }),
+      apiRequest<{ items: Array<{ app_name: string; org_slug: string }> }>('/api/v1/apps?q=', { signal: controller.signal }).catch(() => ({ items: [] })),
     ])
-      .then(([cat, acc]) => {
+      .then(([cat, acc, appRes]) => {
         setCatalog(cat.items);
         setAccounts(acc.items);
+        setApps(appRes.items ?? []);
         if (acc.items[0]) setAccountId((prev) => prev || acc.items[0]!.id);
       })
       .catch((err) => {
-        if (!isAbortError(err)) setError(err instanceof Error ? err.message : String(err));
+        if (!isAbortError(err)) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setError(msg);
+          toast.error(msg);
+        }
       });
     return () => {
       controller.abort();
       executeAbortRef.current?.abort();
     };
-  }, []);
+  }, [toast]);
 
-  const spec = catalog.find((c) => c.id === selectedId);
+  const filteredCatalog = useMemo(() => {
+    const q = endpointFilter.trim().toLowerCase();
+    if (!q) return catalog;
+    return catalog.filter(
+      (c) =>
+        c.path.toLowerCase().includes(q) ||
+        c.method.toLowerCase().includes(q) ||
+        c.category.toLowerCase().includes(q) ||
+        c.summary.toLowerCase().includes(q),
+    );
+  }, [catalog, endpointFilter]);
+
+  const groupedCatalog = useMemo(() => {
+    const groups = new Map<string, CatalogItem[]>();
+    for (const item of filteredCatalog) {
+      const list = groups.get(item.category) ?? [];
+      list.push(item);
+      groups.set(item.category, list);
+    }
+    return Array.from(groups.entries());
+  }, [filteredCatalog]);
+
+  const spec = catalog.find((c) => c.id === selectedId) ?? filteredCatalog[0];
+  const pathParamNames = useMemo(() => (spec ? extractPathParamNames(spec.path) : []), [spec]);
+  const uniqueOrgs = useMemo(() => Array.from(new Set(apps.map((a) => a.org_slug))), [apps]);
 
   const execute = async () => {
     if (!accountId || !spec || executing) return;
-    if (!spec.readOnly && !window.confirm(t(locale, 'explorerWriteConfirm', { method: spec.method, path: spec.path }))) {
+
+    let pathParams: Record<string, string>;
+    let query: Record<string, string>;
+    let body: unknown;
+    try {
+      pathParams = buildPathParamsRecord(pathParamNames, paramValues, paramsJson);
+      query = JSON.parse(queryJson || '{}') as Record<string, string>;
+      body = !spec.readOnly && bodyJson.trim() ? (JSON.parse(bodyJson) as unknown) : undefined;
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      setError(t(locale, 'explorerInvalidJson', { reason }));
+      toast.error(t(locale, 'explorerInvalidJson', { reason }));
       return;
     }
+
+    if (!spec.readOnly) {
+      const confirmed = await confirm({
+        tone: 'warn',
+        title: t(locale, 'explorerExecuteBtn'),
+        description: t(locale, 'explorerWriteConfirm', { method: spec.method, path: spec.path }),
+        details: [
+          { label: t(locale, 'explorerAccountLabel'), value: accounts.find((a) => a.id === accountId)?.name ?? accountId },
+          { label: 'Endpoint', value: `[${spec.method}] ${spec.path}`, mono: true },
+          ...(body !== undefined ? [{ label: 'Body', value: JSON.stringify(body).slice(0, 120), mono: true }] : []),
+        ],
+        confirmText: t(locale, 'explorerExecuteBtn'),
+        cancelText: t(locale, 'cancel'),
+      });
+      if (!confirmed) return;
+    }
+
     executeAbortRef.current?.abort();
     const controller = new AbortController();
     executeAbortRef.current = controller;
@@ -69,9 +145,6 @@ export function ExplorerPage({ locale }: { locale: Locale }) {
     setResult(null);
     setExecuting(true);
     try {
-      const pathParams = JSON.parse(paramsJson) as Record<string, string>;
-      const query = JSON.parse(queryJson) as Record<string, string>;
-      const body = !spec.readOnly && bodyJson.trim() ? (JSON.parse(bodyJson) as unknown) : undefined;
       const res = await apiRequest<typeof result>('/api/v1/explorer/execute', {
         method: 'POST',
         body: { accountId, endpointId: spec.id, pathParams, query, body, allowWrite: !spec.readOnly },
@@ -79,7 +152,11 @@ export function ExplorerPage({ locale }: { locale: Locale }) {
       });
       setResult(res);
     } catch (err) {
-      if (!isAbortError(err)) setError(err instanceof Error ? err.message : String(err));
+      if (!isAbortError(err)) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setError(msg);
+        toast.error(msg);
+      }
     } finally {
       if (executeAbortRef.current === controller) {
         executeAbortRef.current = null;
@@ -87,6 +164,8 @@ export function ExplorerPage({ locale }: { locale: Locale }) {
       setExecuting(false);
     }
   };
+
+  const formattedResponseJson = useMemo(() => (result ? JSON.stringify(result.data, null, 2) : ''), [result]);
 
   return (
     <div>
@@ -97,51 +176,120 @@ export function ExplorerPage({ locale }: { locale: Locale }) {
         </div>
       </div>
 
+      <datalist id={appSuggestId}>
+        {apps.map((a) => (
+          <option key={a.app_name} value={a.app_name}>
+            {a.org_slug}
+          </option>
+        ))}
+      </datalist>
+      <datalist id={orgSuggestId}>
+        {uniqueOrgs.map((org) => (
+          <option key={org} value={org} />
+        ))}
+      </datalist>
+
       <div className="grid-2">
         <div className="card">
-          <h2 className="card-title" style={{ marginBottom: 12 }}>{t(locale, 'explorerBuilderTitle')}</h2>
+          <h2 className="card-title" style={{ marginBottom: 12 }}>
+            {t(locale, 'explorerBuilderTitle')}
+          </h2>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div className="field">
               <label>{t(locale, 'explorerAccountLabel')}</label>
               <select className="select" value={accountId} onChange={(e) => setAccountId(e.target.value)}>
                 {accounts.length === 0 && <option value="">{t(locale, 'explorerAddAccountFirst')}</option>}
                 {accounts.map((a) => (
-                  <option key={a.id} value={a.id}>{a.name}</option>
-                ))}
-              </select>
-            </div>
-            <div className="field">
-              <label>{t(locale, 'explorerEndpointLabel', { count: catalog.length })}</label>
-              <select className="select mono" value={selectedId} onChange={(e) => setSelectedId(e.target.value)}>
-                {catalog.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    [{c.method}] {c.path} — {c.category}
+                  <option key={a.id} value={a.id}>
+                    {a.name}
                   </option>
                 ))}
               </select>
             </div>
+
+            <div className="field">
+              <label>{t(locale, 'explorerEndpointLabel', { count: catalog.length })}</label>
+              <div style={{ position: 'relative', marginBottom: 6 }}>
+                <Search size={13} style={{ position: 'absolute', left: 9, top: 10, color: 'var(--text-muted)' }} />
+                <input
+                  className="input"
+                  style={{ paddingLeft: 28, fontSize: 12 }}
+                  value={endpointFilter}
+                  onChange={(e) => setEndpointFilter(e.target.value)}
+                  placeholder={t(locale, 'explorerFilterPlaceholder')}
+                />
+              </div>
+              <select
+                className="select mono"
+                value={spec?.id ?? selectedId}
+                onChange={(e) => setSelectedId(e.target.value)}
+              >
+                {groupedCatalog.map(([category, list]) => (
+                  <optgroup key={category} label={category}>
+                    {list.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        [{c.method}] {c.path} — {c.summary}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
+            </div>
+
             {spec && (
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                <span className="badge badge-info">{translateStatus(locale, spec.stability)}</span>
-                <span className="badge badge-ok">{translateStatus(locale, spec.verification)}</span>
-                <span className={`badge ${spec.readOnly ? 'badge-neutral' : 'badge-warn'}`}>
-                  {spec.readOnly ? t(locale, 'explorerReadOnly') : t(locale, 'explorerWriteConfirmed')}
-                </span>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{spec.summary}</div>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <StatusBadge tone="info" dot={false}>
+                    {translateStatus(locale, spec.stability)}
+                  </StatusBadge>
+                  <StatusBadge tone="ok" dot={false}>
+                    {translateStatus(locale, spec.verification)}
+                  </StatusBadge>
+                  <StatusBadge tone={spec.readOnly ? 'neutral' : 'warn'}>
+                    {spec.readOnly ? t(locale, 'explorerReadOnly') : t(locale, 'explorerWriteConfirmed')}
+                  </StatusBadge>
+                </div>
               </div>
             )}
-            <div className="field">
-              <label>{t(locale, 'explorerPathParamsLabel')}</label>
-              <input className="input mono" value={paramsJson} onChange={(e) => setParamsJson(e.target.value)} />
-            </div>
+
+            {pathParamNames.length > 0 && (
+              <div className="form-grid">
+                {pathParamNames.map((param) => (
+                  <div key={param} className="field">
+                    <label>{t(locale, 'explorerParamLabel', { name: param })}</label>
+                    <input
+                      className="input mono"
+                      list={param.includes('app') ? appSuggestId : param.includes('org') ? orgSuggestId : undefined}
+                      value={paramValues[param] ?? ''}
+                      onChange={(e) => setParamValues((prev) => ({ ...prev, [param]: e.target.value }))}
+                      placeholder={param}
+                    />
+                  </div>
+                ))}
+              </div>
+            )}
+
             <div className="field">
               <label>{t(locale, 'explorerQueryParamsLabel')}</label>
               <input className="input mono" value={queryJson} onChange={(e) => setQueryJson(e.target.value)} />
             </div>
+
+            <details>
+              <summary style={{ fontSize: 12, color: 'var(--text-secondary)', cursor: 'pointer' }}>
+                {t(locale, 'explorerAdvancedJson')}
+              </summary>
+              <div className="field" style={{ marginTop: 8 }}>
+                <label>{t(locale, 'explorerPathParamsLabel')}</label>
+                <input className="input mono" value={paramsJson} onChange={(e) => setParamsJson(e.target.value)} />
+              </div>
+            </details>
+
             {spec && !spec.readOnly && (
               <div className="field">
                 <label>{t(locale, 'explorerBodyParamsLabel')}</label>
                 <textarea
-                  className="input mono"
+                  className="textarea mono"
                   rows={3}
                   value={bodyJson}
                   onChange={(e) => setBodyJson(e.target.value)}
@@ -149,8 +297,15 @@ export function ExplorerPage({ locale }: { locale: Locale }) {
                 />
               </div>
             )}
-            <button className="btn btn-primary" onClick={execute} disabled={!accountId || !spec || executing}>
-              <Send size={14} /> {t(locale, 'explorerExecuteBtn')}
+
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void execute()}
+              disabled={!accountId || !spec || executing}
+            >
+              {executing ? <Loader2 size={14} className="icon-spin" /> : <Send size={14} />}
+              {executing ? t(locale, 'submitting') : t(locale, 'explorerExecuteBtn')}
             </button>
           </div>
         </div>
@@ -159,16 +314,44 @@ export function ExplorerPage({ locale }: { locale: Locale }) {
           <div className="card-header">
             <h2 className="card-title">{t(locale, 'explorerResponseTitle')}</h2>
             {result && (
-              <span className="badge badge-ok mono">
+              <StatusBadge tone={httpStatusTone(result.status)} mono>
                 HTTP {result.status} · {result.latencyMs}ms
-              </span>
+              </StatusBadge>
             )}
           </div>
-          {error && <div className="alert-banner alert-err">{error}</div>}
+          {error && (
+            <div className="alert-banner alert-err" role="alert">
+              <span>{error}</span>
+            </div>
+          )}
           {result ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <pre className="code-block mono" style={{ maxHeight: 72 }}>{result.curl}</pre>
-              <pre className="code-block mono">{JSON.stringify(result.data, null, 2)}</pre>
+              <div className="code-wrap">
+                <div className="code-copy-float">
+                  <CopyButton
+                    value={result.curl}
+                    label={t(locale, 'explorerCopyCurl')}
+                    copiedLabel={t(locale, 'copied')}
+                    toastMessage={t(locale, 'copyDone')}
+                  />
+                </div>
+                <pre className="code-block mono" style={{ maxHeight: 112 }}>
+                  {result.curl}
+                </pre>
+              </div>
+              <div className="code-wrap">
+                <div className="code-copy-float">
+                  <CopyButton
+                    value={formattedResponseJson}
+                    label={t(locale, 'explorerCopyResponse')}
+                    copiedLabel={t(locale, 'copied')}
+                    toastMessage={t(locale, 'copyDone')}
+                  />
+                </div>
+                <pre className="code-block mono">
+                  {formattedResponseJson}
+                </pre>
+              </div>
             </div>
           ) : (
             <div className="empty-state">{t(locale, 'explorerEmpty')}</div>

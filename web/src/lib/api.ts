@@ -5,6 +5,34 @@ const DEFAULT_CACHE_MAX_AGE_MS = 120_000;
 const responseCache = new Map<string, { data: unknown; storedAt: number }>();
 const inFlightGets = new Map<string, Promise<unknown>>();
 
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+let unauthorizedHandler: (() => void) | null = null;
+let lastUnauthorizedAt = 0;
+
+export function setUnauthorizedHandler(fn: (() => void) | null): void {
+  unauthorizedHandler = fn;
+}
+
+function notifyUnauthorized(path: string): void {
+  if (path.startsWith('/api/v1/auth/')) return;
+  clearApiCache();
+  const now = Date.now();
+  if (now - lastUnauthorizedAt < 600) return;
+  lastUnauthorizedAt = now;
+  unauthorizedHandler?.();
+}
+
 export function getCachedResponse<T>(path: string, maxAgeMs = DEFAULT_CACHE_MAX_AGE_MS): T | null {
   const entry = responseCache.get(path);
   if (!entry) return null;
@@ -63,8 +91,11 @@ export async function apiRequest<T = unknown>(
     }
 
     if (!res.ok) {
+      if (res.status === 401) {
+        notifyUnauthorized(path);
+      }
       const errObj = json.error as { message?: string; code?: string } | undefined;
-      throw new Error(errObj?.message ?? `Request failed (${res.status})`);
+      throw new ApiError(errObj?.message ?? `Request failed (${res.status})`, res.status, errObj?.code);
     }
 
     if (isGet && !options?.skipCache) {
@@ -85,6 +116,37 @@ export async function apiRequest<T = unknown>(
   }
 
   return exec;
+}
+
+export async function apiUploadPart(
+  path: string,
+  chunk: Uint8Array,
+  signal?: AbortSignal,
+): Promise<void> {
+  const res = await fetch(path, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: new Blob([chunk.slice()]),
+    credentials: 'include',
+    signal,
+  });
+
+  if (!res.ok) {
+    if (res.status === 401) {
+      notifyUnauthorized(path);
+    }
+    const text = await res.text();
+    let message = `Upload failed (${res.status})`;
+    let code: string | undefined;
+    try {
+      const json = text ? (JSON.parse(text) as { error?: { message?: string; code?: string } }) : {};
+      if (json.error?.message) message = json.error.message;
+      code = json.error?.code;
+    } catch {
+      // Ignore parse error
+    }
+    throw new ApiError(message, res.status, code);
+  }
 }
 
 export function formatUsd(cents: number | null | undefined): string {

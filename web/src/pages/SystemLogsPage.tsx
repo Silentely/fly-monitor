@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Download, RefreshCw, Trash2, Search, ChevronDown, ChevronRight } from 'lucide-react';
 import { apiRequest, formatRelativeTime, getCachedResponse } from '../lib/api';
 import { t, type Locale } from '../lib/i18n';
+import { getSearchParam, updateSearchParams } from '../lib/router';
+import { CopyButton, StatusBadge, TableSkeletonRows, useConfirm, useToast } from '../components/ui';
 
 interface SystemLogItem {
   id: string;
@@ -23,11 +25,15 @@ interface SystemLogsResponse {
   countsByLevel: { debug: number; info: number; warn: number; error: number };
 }
 
-function levelBadgeClass(level: string): string {
-  if (level === 'error') return 'badge-err';
-  if (level === 'warn') return 'badge-warn';
-  if (level === 'info') return 'badge-info';
-  return 'badge-neutral';
+function isAbortError(err: unknown): boolean {
+  return (err instanceof DOMException || err instanceof Error) && err.name === 'AbortError';
+}
+
+function levelTone(level: string): 'err' | 'warn' | 'info' | 'neutral' {
+  if (level === 'error') return 'err';
+  if (level === 'warn') return 'warn';
+  if (level === 'info') return 'info';
+  return 'neutral';
 }
 
 export function SystemLogsPage({ locale }: { locale: Locale }) {
@@ -35,40 +41,51 @@ export function SystemLogsPage({ locale }: { locale: Locale }) {
   const [items, setItems] = useState<SystemLogItem[]>(() => initialCached?.items ?? []);
   const [total, setTotal] = useState(() => initialCached?.total ?? 0);
   const [counts, setCounts] = useState(() => initialCached?.countsByLevel ?? { debug: 0, info: 0, warn: 0, error: 0 });
-  const [level, setLevel] = useState('all');
-  const [category, setCategory] = useState('all');
-  const [searchInput, setSearchInput] = useState('');
-  const [query, setQuery] = useState('');
+  const [level, setLevel] = useState(() => getSearchParam('level') ?? 'all');
+  const [category, setCategory] = useState(() => getSearchParam('category') ?? 'all');
+  const [searchInput, setSearchInput] = useState(() => getSearchParam('q') ?? '');
+  const [query, setQuery] = useState(() => getSearchParam('q') ?? '');
   const [limit, setLimit] = useState(100);
   const [autoRefresh, setAutoRefresh] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [feedback, setFeedback] = useState<{ type: 'info' | 'err'; text: string } | null>(null);
+  const [loading, setLoading] = useState(() => !initialCached);
+  const [clearing, setClearing] = useState(false);
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
 
-  const load = useCallback(async (signal?: AbortSignal) => {
-    setLoading(true);
-    try {
-      const params = new URLSearchParams();
-      params.set('limit', String(limit));
-      if (level !== 'all') params.set('level', level);
-      if (category !== 'all') params.set('category', category);
-      if (query.trim()) params.set('q', query.trim());
-      const res = await apiRequest<SystemLogsResponse>(`/api/v1/system/logs?${params.toString()}`, { signal });
-      setItems(res.items);
-      setTotal(res.total);
-      setCounts(res.countsByLevel);
-    } catch (err) {
-      if ((err instanceof DOMException || err instanceof Error) && err.name === 'AbortError') return;
-      setFeedback({ type: 'err', text: err instanceof Error ? err.message : String(err) });
-    } finally {
-      setLoading(false);
-    }
-  }, [level, category, query, limit]);
+  const toast = useToast();
+  const confirm = useConfirm();
+
+  const load = useCallback(
+    async (signal?: AbortSignal) => {
+      setLoading(true);
+      try {
+        const params = new URLSearchParams();
+        params.set('limit', String(limit));
+        if (level !== 'all') params.set('level', level);
+        if (category !== 'all') params.set('category', category);
+        if (query.trim()) params.set('q', query.trim());
+        const res = await apiRequest<SystemLogsResponse>(`/api/v1/system/logs?${params.toString()}`, { signal });
+        setItems(res.items);
+        setTotal(res.total);
+        setCounts(res.countsByLevel);
+      } catch (err) {
+        if (isAbortError(err)) return;
+        toast.error(err instanceof Error ? err.message : String(err));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [level, category, query, limit, toast],
+  );
 
   useEffect(() => {
     const controller = new AbortController();
     void load(controller.signal);
-    return () => controller.abort();
+    const onRefresh = () => void load();
+    window.addEventListener('flymonitor:refresh', onRefresh);
+    return () => {
+      window.removeEventListener('flymonitor:refresh', onRefresh);
+      controller.abort();
+    };
   }, [load]);
 
   useEffect(() => {
@@ -79,21 +96,54 @@ export function SystemLogsPage({ locale }: { locale: Locale }) {
     return () => window.clearInterval(timer);
   }, [autoRefresh, load]);
 
+  const applyLevel = (next: string) => {
+    setLevel(next);
+    setLimit(100);
+    updateSearchParams({ level: next === 'all' ? null : next }, true);
+  };
+
+  const applyCategory = (next: string) => {
+    setCategory(next);
+    setLimit(100);
+    updateSearchParams({ category: next === 'all' ? null : next }, true);
+  };
+
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setQuery(searchInput);
+    setLimit(100);
+    updateSearchParams({ q: searchInput.trim() || null }, true);
+  };
+
+  const toggleExpand = (id: string) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
   };
 
   const handleClear = async () => {
-    if (!window.confirm(t(locale, 'logsClearConfirm'))) return;
-    setFeedback(null);
-    try {
-      const res = await apiRequest<{ deleted: number }>('/api/v1/system/logs', { method: 'DELETE' });
-      setFeedback({ type: 'info', text: t(locale, 'logsClearedMsg', { count: res.deleted }) });
-      await load();
-    } catch (err) {
-      setFeedback({ type: 'err', text: err instanceof Error ? err.message : String(err) });
-    }
+    if (clearing) return;
+    await confirm({
+      tone: 'danger',
+      title: t(locale, 'logsClearBtn'),
+      description: t(locale, 'logsClearConfirm'),
+      details: [{ label: t(locale, 'logsTitle'), value: String(total), mono: true }],
+      confirmText: t(locale, 'logsClearBtn'),
+      cancelText: t(locale, 'cancel'),
+      onConfirm: async () => {
+        setClearing(true);
+        try {
+          const res = await apiRequest<{ deleted: number }>('/api/v1/system/logs', { method: 'DELETE' });
+          toast.success(t(locale, 'logsClearedMsg', { count: res.deleted }));
+          await load();
+        } finally {
+          setClearing(false);
+        }
+      },
+    });
   };
 
   const handleExport = () => {
@@ -113,39 +163,38 @@ export function SystemLogsPage({ locale }: { locale: Locale }) {
           <h1 className="page-title">{t(locale, 'logsTitle')}</h1>
           <p className="page-subtitle">{t(locale, 'logsSubtitle')}</p>
         </div>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--text-secondary)', cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              checked={autoRefresh}
-              onChange={(e) => setAutoRefresh(e.target.checked)}
-            />
+        <div className="page-actions">
+          <label
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              fontSize: 12,
+              color: 'var(--text-secondary)',
+              cursor: 'pointer',
+            }}
+          >
+            <input type="checkbox" checked={autoRefresh} onChange={(e) => setAutoRefresh(e.target.checked)} />
             {t(locale, 'logsAutoRefresh')}
           </label>
-          <button className="btn" onClick={() => void load()} disabled={loading}>
-            <RefreshCw size={14} /> {t(locale, 'refresh')}
+          <button type="button" className="btn" onClick={() => void load()} disabled={loading}>
+            <RefreshCw size={14} className={loading ? 'icon-spin' : ''} /> {t(locale, 'refresh')}
           </button>
-          <button className="btn" onClick={handleExport} disabled={items.length === 0}>
+          <button type="button" className="btn" onClick={handleExport} disabled={items.length === 0}>
             <Download size={14} /> {t(locale, 'logsExportBtn')}
           </button>
-          <button className="btn btn-danger" onClick={handleClear}>
+          <button type="button" className="btn btn-danger" onClick={() => void handleClear()} disabled={clearing || total === 0}>
             <Trash2 size={14} /> {t(locale, 'logsClearBtn')}
           </button>
         </div>
       </div>
 
-      {feedback && (
-        <div className={`alert-banner ${feedback.type === 'err' ? 'alert-err' : 'alert-info'}`}>
-          <span>{feedback.text}</span>
-        </div>
-      )}
-
       <div className="kpi-grid" style={{ marginBottom: 16 }}>
         <button
           type="button"
-          className="card"
-          style={{ textAlign: 'left', cursor: 'pointer', borderColor: level === 'error' ? 'var(--status-err)' : undefined }}
-          onClick={() => setLevel((v) => (v === 'error' ? 'all' : 'error'))}
+          className="card card-interactive"
+          style={{ borderColor: level === 'error' ? 'var(--status-err)' : undefined }}
+          onClick={() => applyLevel(level === 'error' ? 'all' : 'error')}
         >
           <div className="kpi-label">{t(locale, 'logsLevelError')}</div>
           <div className="kpi-value mono" style={{ color: counts.error > 0 ? 'var(--status-err)' : undefined }}>
@@ -154,9 +203,9 @@ export function SystemLogsPage({ locale }: { locale: Locale }) {
         </button>
         <button
           type="button"
-          className="card"
-          style={{ textAlign: 'left', cursor: 'pointer', borderColor: level === 'warn' ? 'var(--status-warn)' : undefined }}
-          onClick={() => setLevel((v) => (v === 'warn' ? 'all' : 'warn'))}
+          className="card card-interactive"
+          style={{ borderColor: level === 'warn' ? 'var(--status-warn)' : undefined }}
+          onClick={() => applyLevel(level === 'warn' ? 'all' : 'warn')}
         >
           <div className="kpi-label">{t(locale, 'logsLevelWarn')}</div>
           <div className="kpi-value mono" style={{ color: counts.warn > 0 ? 'var(--status-warn)' : undefined }}>
@@ -165,18 +214,18 @@ export function SystemLogsPage({ locale }: { locale: Locale }) {
         </button>
         <button
           type="button"
-          className="card"
-          style={{ textAlign: 'left', cursor: 'pointer', borderColor: level === 'info' ? 'var(--accent)' : undefined }}
-          onClick={() => setLevel((v) => (v === 'info' ? 'all' : 'info'))}
+          className="card card-interactive"
+          style={{ borderColor: level === 'info' ? 'var(--accent)' : undefined }}
+          onClick={() => applyLevel(level === 'info' ? 'all' : 'info')}
         >
           <div className="kpi-label">{t(locale, 'logsLevelInfo')}</div>
           <div className="kpi-value mono">{counts.info}</div>
         </button>
         <button
           type="button"
-          className="card"
-          style={{ textAlign: 'left', cursor: 'pointer', borderColor: level === 'debug' ? 'var(--accent)' : undefined }}
-          onClick={() => setLevel((v) => (v === 'debug' ? 'all' : 'debug'))}
+          className="card card-interactive"
+          style={{ borderColor: level === 'debug' ? 'var(--accent)' : undefined }}
+          onClick={() => applyLevel(level === 'debug' ? 'all' : 'debug')}
         >
           <div className="kpi-label">{t(locale, 'logsLevelDebug')}</div>
           <div className="kpi-value mono">{counts.debug}</div>
@@ -185,7 +234,12 @@ export function SystemLogsPage({ locale }: { locale: Locale }) {
 
       <form className="card" style={{ marginBottom: 16 }} onSubmit={handleSearchSubmit}>
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
-          <select className="select" style={{ width: 'auto', minWidth: 140 }} value={level} onChange={(e) => setLevel(e.target.value)}>
+          <select
+            className="select"
+            style={{ width: 'auto', minWidth: 140 }}
+            value={level}
+            onChange={(e) => applyLevel(e.target.value)}
+          >
             <option value="all">{t(locale, 'logsLevelAll')}</option>
             <option value="error">{t(locale, 'logsLevelError')}</option>
             <option value="warn">{t(locale, 'logsLevelWarn')}</option>
@@ -193,7 +247,12 @@ export function SystemLogsPage({ locale }: { locale: Locale }) {
             <option value="debug">{t(locale, 'logsLevelDebug')}</option>
           </select>
 
-          <select className="select" style={{ width: 'auto', minWidth: 150 }} value={category} onChange={(e) => setCategory(e.target.value)}>
+          <select
+            className="select"
+            style={{ width: 'auto', minWidth: 150 }}
+            value={category}
+            onChange={(e) => applyCategory(e.target.value)}
+          >
             <option value="all">{t(locale, 'logsCategoryAll')}</option>
             <option value="sync">{t(locale, 'logsCategorySync')}</option>
             <option value="billing">{t(locale, 'logsCategoryBilling')}</option>
@@ -235,7 +294,9 @@ export function SystemLogsPage({ locale }: { locale: Locale }) {
             </tr>
           </thead>
           <tbody>
-            {items.length === 0 ? (
+            {loading && items.length === 0 ? (
+              <TableSkeletonRows cols={6} rows={5} />
+            ) : items.length === 0 ? (
               <tr>
                 <td colSpan={6} className="empty-state">
                   {t(locale, 'logsEmpty')}
@@ -244,16 +305,17 @@ export function SystemLogsPage({ locale }: { locale: Locale }) {
             ) : (
               items.map((log) => {
                 const hasDetails = log.details && Object.keys(log.details).length > 0;
-                const isExpanded = expandedId === log.id;
+                const isExpanded = expandedIds.has(log.id);
                 const targetParts = [log.orgSlug, log.appName, log.accountId].filter(Boolean);
+                const detailsText = hasDetails ? JSON.stringify(log.details, null, 2) : '';
                 return (
                   <React.Fragment key={log.id}>
                     <tr
                       style={{ cursor: hasDetails ? 'pointer' : undefined }}
-                      onClick={() => hasDetails && setExpandedId((prev) => (prev === log.id ? null : log.id))}
+                      onClick={() => hasDetails && toggleExpand(log.id)}
                     >
                       <td style={{ color: 'var(--text-muted)' }}>
-                        {hasDetails ? (isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />) : null}
+                        {hasDetails ? isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} /> : null}
                       </td>
                       <td style={{ whiteSpace: 'nowrap', fontSize: 12 }} title={log.createdAt}>
                         <div>{formatRelativeTime(log.createdAt, locale)}</div>
@@ -262,9 +324,9 @@ export function SystemLogsPage({ locale }: { locale: Locale }) {
                         </div>
                       </td>
                       <td>
-                        <span className={`badge ${levelBadgeClass(log.level)} mono`}>
+                        <StatusBadge tone={levelTone(log.level)} mono>
                           {log.level.toUpperCase()}
-                        </span>
+                        </StatusBadge>
                       </td>
                       <td>
                         <span className="badge badge-neutral mono">{log.category}</span>
@@ -276,9 +338,24 @@ export function SystemLogsPage({ locale }: { locale: Locale }) {
                     </tr>
                     {isExpanded && hasDetails && (
                       <tr>
-                        <td colSpan={6} style={{ background: 'var(--bg-subtle, rgba(127,127,127,0.06))', padding: '10px 14px' }}>
-                          <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-muted)', marginBottom: 6 }}>
-                            {t(locale, 'logsDetailsLabel')}
+                        <td colSpan={6} style={{ background: 'var(--bg-elevated)', padding: '10px 14px' }}>
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              marginBottom: 6,
+                            }}
+                          >
+                            <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-muted)' }}>
+                              {t(locale, 'logsDetailsLabel')}
+                            </span>
+                            <CopyButton
+                              value={detailsText}
+                              label={t(locale, 'copy')}
+                              copiedLabel={t(locale, 'copied')}
+                              toastMessage={t(locale, 'copyDone')}
+                            />
                           </div>
                           <pre
                             className="mono"
@@ -291,7 +368,7 @@ export function SystemLogsPage({ locale }: { locale: Locale }) {
                               overflow: 'auto',
                             }}
                           >
-                            {JSON.stringify(log.details, null, 2)}
+                            {detailsText}
                           </pre>
                         </td>
                       </tr>
@@ -306,7 +383,12 @@ export function SystemLogsPage({ locale }: { locale: Locale }) {
 
       {items.length < total && (
         <div style={{ display: 'flex', justifyContent: 'center', marginTop: 14 }}>
-          <button className="btn" onClick={() => setLimit((prev) => Math.min(500, prev + 100))}>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setLimit((prev) => Math.min(500, prev + 100))}
+            disabled={loading}
+          >
             {t(locale, 'logsLoadMoreBtn')}
           </button>
         </div>

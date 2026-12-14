@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { RefreshCw, Plus, ExternalLink, Trash2 } from 'lucide-react';
 import { apiRequest, formatRelativeTime, formatUsd, getCachedResponse } from '../lib/api';
 import { t, translateProtectionMode, translateStatus, type Locale } from '../lib/i18n';
+import { Modal, StatusBadge, TableSkeletonRows, useConfirm, useToast } from '../components/ui';
 
 interface BillingOverview {
   policyVersion: string;
@@ -57,40 +58,58 @@ function isAbortError(err: unknown): boolean {
 }
 
 export function BillingPage({ locale }: { locale: Locale }) {
-  const [data, setData] = useState<BillingOverview | null>(() => getCachedResponse<BillingOverview>('/api/v1/billing/overview'));
+  const [data, setData] = useState<BillingOverview | null>(() =>
+    getCachedResponse<BillingOverview>('/api/v1/billing/overview'),
+  );
+  const [initialLoading, setInitialLoading] = useState(
+    () => !getCachedResponse<BillingOverview>('/api/v1/billing/overview'),
+  );
   const [budgetName, setBudgetName] = useState('');
   const [scopeId, setScopeId] = useState('');
   const [limitUsd, setLimitUsd] = useState('5');
   const [showBudget, setShowBudget] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [feedback, setFeedback] = useState<{ type: 'info' | 'err'; text: string } | null>(null);
 
-  const load = async (signal?: AbortSignal) => {
+  const formId = useId();
+  const abortRef = useRef<AbortController | null>(null);
+  const toast = useToast();
+  const confirm = useConfirm();
+
+  const load = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     try {
-      setData(await apiRequest<BillingOverview>('/api/v1/billing/overview', { signal }));
+      const res = await apiRequest<BillingOverview>('/api/v1/billing/overview', { signal: controller.signal });
+      setData(res);
     } catch (err) {
       if (isAbortError(err)) return;
-      setFeedback({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setInitialLoading(false);
     }
-  };
+  }, [toast]);
 
   useEffect(() => {
-    const controller = new AbortController();
-    void load(controller.signal);
-    return () => controller.abort();
-  }, []);
+    void load();
+    const onRefresh = () => void load();
+    window.addEventListener('flymonitor:refresh', onRefresh);
+    return () => {
+      window.removeEventListener('flymonitor:refresh', onRefresh);
+      abortRef.current?.abort();
+    };
+  }, [load]);
 
   const syncOrg = async (accountId: string, orgSlug: string) => {
     const key = `sync:${accountId}:${orgSlug}`;
     if (busyKey === key) return;
-    setFeedback(null);
     setBusyKey(key);
     try {
       await apiRequest('/api/v1/billing/sync', { method: 'POST', body: { accountId, orgSlug } });
-      setFeedback({ type: 'info', text: t(locale, 'billingSyncDone', { org: orgSlug }) });
+      toast.success(t(locale, 'billingSyncDone', { org: orgSlug }));
       await load();
     } catch (err) {
-      setFeedback({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
       await load();
     } finally {
       setBusyKey((prev) => (prev === key ? null : prev));
@@ -100,14 +119,15 @@ export function BillingPage({ locale }: { locale: Locale }) {
   const syncAll = async () => {
     const key = 'sync:all';
     if (busyKey === key) return;
-    setFeedback(null);
     setBusyKey(key);
     try {
       const res = await apiRequest<{ synced: number; failed: number }>('/api/v1/billing/sync-all', { method: 'POST' });
-      setFeedback({ type: 'info', text: t(locale, 'billingSyncAllDone', { synced: res.synced, failed: res.failed }) });
+      const text = t(locale, 'billingSyncAllDone', { synced: res.synced, failed: res.failed });
+      if (res.failed > 0) toast.warn(text);
+      else toast.success(text);
       await load();
     } catch (err) {
-      setFeedback({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyKey((prev) => (prev === key ? null : prev));
     }
@@ -116,7 +136,6 @@ export function BillingPage({ locale }: { locale: Locale }) {
   const verifyAndSyncAccount = async (accId: string, accName: string) => {
     const key = `verify:${accId}`;
     if (busyKey === key) return;
-    setFeedback(null);
     setBusyKey(key);
     try {
       const verifyRes = await apiRequest<{ organizations?: Array<{ slug: string }> }>(`/api/v1/accounts/${accId}/verify`, {
@@ -125,20 +144,26 @@ export function BillingPage({ locale }: { locale: Locale }) {
       for (const org of verifyRes.organizations ?? []) {
         await apiRequest('/api/v1/billing/sync', { method: 'POST', body: { accountId: accId, orgSlug: org.slug } });
       }
-      setFeedback({ type: 'info', text: t(locale, 'billingVerifySyncDone', { name: accName }) });
+      toast.success(t(locale, 'billingVerifySyncDone', { name: accName }));
       await load();
     } catch (err) {
-      setFeedback({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyKey((prev) => (prev === key ? null : prev));
     }
+  };
+
+  const openBudgetModal = () => {
+    setScopeId(data?.organizations[0]?.orgSlug ?? '');
+    setBudgetName('');
+    setLimitUsd('5');
+    setShowBudget(true);
   };
 
   const createBudget = async (e: React.FormEvent) => {
     e.preventDefault();
     const key = 'budget:create';
     if (busyKey === key) return;
-    setFeedback(null);
     setBusyKey(key);
     try {
       await apiRequest('/api/v1/billing/budgets', {
@@ -146,7 +171,7 @@ export function BillingPage({ locale }: { locale: Locale }) {
         body: {
           name: budgetName,
           scopeType: 'organization',
-          scopeId,
+          scopeId: scopeId.trim(),
           monthlyLimitCents: Math.round(Number(limitUsd) * 100),
           protectionMode: 'notify_only',
         },
@@ -154,10 +179,10 @@ export function BillingPage({ locale }: { locale: Locale }) {
       setBudgetName('');
       setScopeId('');
       setShowBudget(false);
-      setFeedback({ type: 'info', text: t(locale, 'billingBudgetCreated') });
+      toast.success(t(locale, 'billingBudgetCreated'));
       await load();
     } catch (err) {
-      setFeedback({ type: 'err', text: err instanceof Error ? err.message : String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyKey((prev) => (prev === key ? null : prev));
     }
@@ -166,19 +191,27 @@ export function BillingPage({ locale }: { locale: Locale }) {
   const deleteBudget = async (id: string, name: string) => {
     const key = `budget:delete:${id}`;
     if (busyKey === key) return;
-    if (!window.confirm(t(locale, 'billingBudgetDeleteConfirm', { name }))) return;
-    setFeedback(null);
-    setBusyKey(key);
-    try {
-      await apiRequest(`/api/v1/billing/budgets/${id}`, { method: 'DELETE' });
-      setFeedback({ type: 'info', text: t(locale, 'billingBudgetDeleted') });
-      await load();
-    } catch (err) {
-      setFeedback({ type: 'err', text: err instanceof Error ? err.message : String(err) });
-    } finally {
-      setBusyKey((prev) => (prev === key ? null : prev));
-    }
+    await confirm({
+      tone: 'danger',
+      title: t(locale, 'delete'),
+      description: t(locale, 'billingBudgetDeleteConfirm', { name }),
+      confirmText: t(locale, 'delete'),
+      cancelText: t(locale, 'cancel'),
+      onConfirm: async () => {
+        setBusyKey(key);
+        try {
+          await apiRequest(`/api/v1/billing/budgets/${id}`, { method: 'DELETE' });
+          toast.success(t(locale, 'billingBudgetDeleted'));
+          await load();
+        } finally {
+          setBusyKey((prev) => (prev === key ? null : prev));
+        }
+      },
+    });
   };
+
+  const orgOptions = data?.organizations ?? [];
+  const orgUsageMap = new Map(orgOptions.map((o) => [o.orgSlug, o.usageCents]));
 
   return (
     <div>
@@ -186,24 +219,18 @@ export function BillingPage({ locale }: { locale: Locale }) {
         <div>
           <h1 className="page-title">{t(locale, 'billingTitle')}</h1>
           <p className="page-subtitle">
-            {t(locale, 'billingSubtitle', { org: '{org}', version: data?.policyVersion ?? '2026-12' })}
+            {t(locale, 'billingSubtitle', { version: data?.policyVersion ?? '2026-12' })}
           </p>
         </div>
-        <div style={{ display: 'flex', gap: 8 }}>
-          <button className="btn" onClick={syncAll} disabled={busyKey === 'sync:all'}>
-            <RefreshCw size={14} /> {t(locale, 'billingSyncAllBtn')}
+        <div className="page-actions">
+          <button type="button" className="btn" onClick={() => void syncAll()} disabled={busyKey === 'sync:all'}>
+            <RefreshCw size={14} className={busyKey === 'sync:all' ? 'icon-spin' : ''} /> {t(locale, 'billingSyncAllBtn')}
           </button>
-          <button className="btn btn-primary" onClick={() => setShowBudget((v) => !v)}>
+          <button type="button" className="btn btn-primary" onClick={openBudgetModal}>
             <Plus size={14} /> {t(locale, 'billingAddBudgetBtn')}
           </button>
         </div>
       </div>
-
-      {feedback && (
-        <div className={`alert-banner ${feedback.type === 'err' ? 'alert-err' : 'alert-info'}`}>
-          <span>{feedback.text}</span>
-        </div>
-      )}
 
       <div className="kpi-grid">
         <div className="card">
@@ -225,37 +252,6 @@ export function BillingPage({ locale }: { locale: Locale }) {
         </div>
       </div>
 
-      {showBudget && (
-        <form className="card" style={{ marginBottom: 16 }} onSubmit={createBudget}>
-          <h2 className="card-title" style={{ marginBottom: 10 }}>{t(locale, 'billingCreateTitle')}</h2>
-          <div className="form-grid">
-            <div className="field">
-              <label>{t(locale, 'billingBudgetName')}</label>
-              <input className="input" value={budgetName} onChange={(e) => setBudgetName(e.target.value)} placeholder={t(locale, 'billingBudgetNamePlaceholder')} required />
-            </div>
-            <div className="field">
-              <label>{t(locale, 'billingOrgSlug')}</label>
-              <input className="input" value={scopeId} onChange={(e) => setScopeId(e.target.value)} placeholder={t(locale, 'billingOrgSlugPlaceholder')} required />
-            </div>
-            <div className="field">
-              <label>{t(locale, 'billingMonthlyLimit')}</label>
-              <input className="input mono" type="number" step="0.5" value={limitUsd} onChange={(e) => setLimitUsd(e.target.value)} required />
-            </div>
-          </div>
-          <p style={{ fontSize: 12, color: 'var(--text-muted)', margin: '10px 0' }}>
-            {t(locale, 'billingSoftNote')}
-          </p>
-          <div style={{ display: 'flex', gap: 8 }}>
-            <button className="btn btn-primary" type="submit" disabled={busyKey === 'budget:create'}>
-              {t(locale, 'billingSaveBudgetBtn')}
-            </button>
-            <button className="btn" type="button" onClick={() => setShowBudget(false)} disabled={busyKey === 'budget:create'}>
-              {t(locale, 'cancel')}
-            </button>
-          </div>
-        </form>
-      )}
-
       <div className="table-wrap" style={{ marginBottom: 18 }}>
         <table>
           <thead>
@@ -270,99 +266,136 @@ export function BillingPage({ locale }: { locale: Locale }) {
             </tr>
           </thead>
           <tbody>
-            {!data || data.organizations.length === 0 ? (
+            {initialLoading && orgOptions.length === 0 ? (
+              <TableSkeletonRows cols={7} rows={3} />
+            ) : orgOptions.length === 0 ? (
               <tr>
                 <td colSpan={7} className="empty-state">
                   {t(locale, 'billingEmpty')}
                 </td>
               </tr>
             ) : (
-              data.organizations.map((org) => (
-                <tr key={org.id}>
-                  <td>
-                    <div className="mono" style={{ fontWeight: 600 }}>{org.orgSlug}</div>
-                    {(org.accountNames && org.accountNames.length > 0 ? org.accountNames.join(', ') : org.accountName) && (
-                      <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                        {t(locale, 'billingAccountLabel', {
-                          name: org.accountNames && org.accountNames.length > 0 ? org.accountNames.join(', ') : (org.accountName ?? ''),
-                        })}
+              orgOptions.map((org) => {
+                const syncKey = `sync:${org.accountId}:${org.orgSlug}`;
+                const rowBusy = busyKey === syncKey;
+                return (
+                  <tr key={org.id}>
+                    <td>
+                      <div className="mono" style={{ fontWeight: 600 }}>
+                        {org.orgSlug}
                       </div>
-                    )}
-                    <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      {org.syncedAt
-                        ? t(locale, 'billingSyncedTime', { time: formatRelativeTime(org.syncedAt, locale) })
-                        : t(locale, 'billingNotSyncedYet')}
-                      {org.lastAttemptAt && (!org.syncedAt || org.lastAttemptAt > org.syncedAt) && (
-                        <div>{t(locale, 'billingAttemptTime', { time: formatRelativeTime(org.lastAttemptAt, locale) })}</div>
+                      {(org.accountNames && org.accountNames.length > 0 ? org.accountNames.join(', ') : org.accountName) && (
+                        <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                          {t(locale, 'billingAccountLabel', {
+                            name: org.accountNames && org.accountNames.length > 0 ? org.accountNames.join(', ') : (org.accountName ?? ''),
+                          })}
+                        </div>
                       )}
-                    </div>
-                  </td>
-                  <td>
-                    <div>{org.policy.displayName}</div>
-                    {org.billedByParent && <span className="badge badge-neutral">{t(locale, 'billingBilledByParent')}</span>}
-                  </td>
-                  <td className="mono">
-                    {org.dataSource === 'unavailable' ? t(locale, 'unavailable') : `${formatUsd(org.usageCents)} / ${formatUsd(org.totalDueCents)}`}
-                  </td>
-                  <td className="mono">
-                    {org.dataSource === 'unavailable' ? '—' : formatUsd(org.creditBalanceCents)}
-                    {org.dataSource !== 'unavailable' && org.credits && org.credits.length > 0 && (
-                      <div
-                        style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2, maxWidth: 210, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                        title={org.credits
-                          .map((c) => `${c.name || c.kind || 'credit'}: ${formatUsd(c.remaining_cents ?? 0)}`)
-                          .join(' · ')}
-                      >
-                        {org.credits
-                          .map((c) => `${c.name || c.kind || 'credit'} ${formatUsd(c.remaining_cents ?? 0)}`)
-                          .join(' + ')}
+                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                        {org.syncedAt
+                          ? t(locale, 'billingSyncedTime', { time: formatRelativeTime(org.syncedAt, locale) })
+                          : t(locale, 'billingNotSyncedYet')}
+                        {org.lastAttemptAt && (!org.syncedAt || org.lastAttemptAt > org.syncedAt) && (
+                          <div>{t(locale, 'billingAttemptTime', { time: formatRelativeTime(org.lastAttemptAt, locale) })}</div>
+                        )}
                       </div>
-                    )}
-                  </td>
-                  <td className="mono">
-                    {org.forecast.confidence === 'unavailable' ? '—' : formatUsd(org.forecast.projectedMonthEndCents)}
-                    {org.forecast.estimatedExhaustionDate && (
-                      <div style={{ fontSize: 11, color: 'var(--status-warn)' }}>
-                        {t(locale, 'billingEstExhausted', { date: org.forecast.estimatedExhaustionDate })}
+                    </td>
+                    <td>
+                      <div>{org.policy.displayName}</div>
+                      {org.billedByParent && (
+                        <span className="badge badge-neutral">{t(locale, 'billingBilledByParent')}</span>
+                      )}
+                    </td>
+                    <td className="mono">
+                      {org.dataSource === 'unavailable'
+                        ? t(locale, 'unavailable')
+                        : `${formatUsd(org.usageCents)} / ${formatUsd(org.totalDueCents)}`}
+                    </td>
+                    <td className="mono">
+                      {org.dataSource === 'unavailable' ? '—' : formatUsd(org.creditBalanceCents)}
+                      {org.dataSource !== 'unavailable' && org.credits && org.credits.length > 0 && (
+                        <div
+                          style={{
+                            fontSize: 11,
+                            color: 'var(--text-muted)',
+                            marginTop: 2,
+                            maxWidth: 210,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                          title={org.credits
+                            .map((c) => `${c.name || c.kind || 'credit'}: ${formatUsd(c.remaining_cents ?? 0)}`)
+                            .join(' · ')}
+                        >
+                          {org.credits
+                            .map((c) => `${c.name || c.kind || 'credit'} ${formatUsd(c.remaining_cents ?? 0)}`)
+                            .join(' + ')}
+                        </div>
+                      )}
+                    </td>
+                    <td className="mono">
+                      {org.forecast.confidence === 'unavailable' ? '—' : formatUsd(org.forecast.projectedMonthEndCents)}
+                      {org.forecast.estimatedExhaustionDate && (
+                        <div style={{ fontSize: 11, color: 'var(--status-warn)' }}>
+                          {t(locale, 'billingEstExhausted', { date: org.forecast.estimatedExhaustionDate })}
+                        </div>
+                      )}
+                    </td>
+                    <td>
+                      <StatusBadge
+                        tone={
+                          org.dataSource === 'official'
+                            ? 'ok'
+                            : org.dataSource === 'unavailable'
+                              ? 'err'
+                              : 'warn'
+                        }
+                      >
+                        {translateStatus(locale, org.dataSource)}
+                      </StatusBadge>
+                      {org.dataSource === 'unavailable' && org.unavailableFields && org.unavailableFields.length > 0 && (
+                        <div
+                          style={{
+                            fontSize: 11,
+                            color: 'var(--text-muted)',
+                            marginTop: 3,
+                            maxWidth: 200,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                          title={org.unavailableFields.join('; ')}
+                        >
+                          {org.unavailableFields[0]}
+                        </div>
+                      )}
+                    </td>
+                    <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                      <div style={{ display: 'inline-flex', gap: 6 }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => void syncOrg(org.accountId, org.orgSlug)}
+                          disabled={rowBusy}
+                        >
+                          <RefreshCw size={12} className={rowBusy ? 'icon-spin' : ''} /> {t(locale, 'billingSyncBtn')}
+                        </button>
+                        <a
+                          className="btn btn-sm"
+                          href={org.officialDashboardUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          title={t(locale, 'billingOpenOfficialTitle')}
+                          aria-label={t(locale, 'billingOpenOfficialTitle')}
+                        >
+                          <ExternalLink size={12} />
+                        </a>
                       </div>
-                    )}
-                  </td>
-                  <td>
-                    <span className={`badge ${org.dataSource === 'official' ? 'badge-ok' : org.dataSource === 'unavailable' ? 'badge-err' : 'badge-warn'}`}>
-                      {translateStatus(locale, org.dataSource)}
-                    </span>
-                    {org.dataSource === 'unavailable' && org.unavailableFields && org.unavailableFields.length > 0 && (
-                      <div
-                        style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 3, maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                        title={org.unavailableFields.join('; ')}
-                      >
-                        {org.unavailableFields[0]}
-                      </div>
-                    )}
-                  </td>
-                  <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                    <div style={{ display: 'inline-flex', gap: 6 }}>
-                      <button
-                        className="btn btn-sm"
-                        onClick={() => syncOrg(org.accountId, org.orgSlug)}
-                        disabled={busyKey === `sync:${org.accountId}:${org.orgSlug}`}
-                      >
-                        <RefreshCw size={12} /> {t(locale, 'billingSyncBtn')}
-                      </button>
-                      <a
-                        className="btn btn-sm"
-                        href={org.officialDashboardUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        title={t(locale, 'billingOpenOfficialTitle')}
-                        aria-label={t(locale, 'billingOpenOfficialTitle')}
-                      >
-                        <ExternalLink size={12} />
-                      </a>
-                    </div>
-                  </td>
-                </tr>
-              ))
+                    </td>
+                  </tr>
+                );
+              })
             )}
           </tbody>
         </table>
@@ -386,33 +419,39 @@ export function BillingPage({ locale }: { locale: Locale }) {
                 </tr>
               </thead>
               <tbody>
-                {data.unlinkedAccounts.map((acc) => (
-                  <tr key={acc.id}>
-                    <td>
-                      <div style={{ fontWeight: 600 }}>{acc.name}</div>
-                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{acc.email || acc.id}</div>
-                    </td>
-                    <td>
-                      <span className={`badge ${acc.status === 'active' ? 'badge-ok' : acc.status === 'pending' ? 'badge-info' : 'badge-err'}`}>
-                        {translateStatus(locale, acc.status)}
-                      </span>
-                      {acc.lastError && (
-                        <div style={{ fontSize: 11, color: 'var(--status-err)', marginTop: 3 }} title={acc.lastError}>
-                          {acc.lastError}
-                        </div>
-                      )}
-                    </td>
-                    <td style={{ textAlign: 'right' }}>
-                      <button
-                        className="btn btn-sm"
-                        disabled={busyKey === `verify:${acc.id}`}
-                        onClick={() => verifyAndSyncAccount(acc.id, acc.name)}
-                      >
-                        <RefreshCw size={12} /> {t(locale, 'billingVerifyAndSyncBtn')}
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                {data.unlinkedAccounts.map((acc) => {
+                  const verifyBusy = busyKey === `verify:${acc.id}`;
+                  return (
+                    <tr key={acc.id}>
+                      <td>
+                        <div style={{ fontWeight: 600 }}>{acc.name}</div>
+                        <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{acc.email || acc.id}</div>
+                      </td>
+                      <td>
+                        <StatusBadge
+                          tone={acc.status === 'active' ? 'ok' : acc.status === 'pending' ? 'info' : 'err'}
+                        >
+                          {translateStatus(locale, acc.status)}
+                        </StatusBadge>
+                        {acc.lastError && (
+                          <div style={{ fontSize: 11, color: 'var(--status-err)', marginTop: 3 }} title={acc.lastError}>
+                            {acc.lastError}
+                          </div>
+                        )}
+                      </td>
+                      <td style={{ textAlign: 'right' }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={verifyBusy}
+                          onClick={() => void verifyAndSyncAccount(acc.id, acc.name)}
+                        >
+                          <RefreshCw size={12} className={verifyBusy ? 'icon-spin' : ''} /> {t(locale, 'billingVerifyAndSyncBtn')}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -430,6 +469,7 @@ export function BillingPage({ locale }: { locale: Locale }) {
                 <th>{t(locale, 'name')}</th>
                 <th>{t(locale, 'billingBudgetsColScope')}</th>
                 <th>{t(locale, 'billingBudgetsColLimit')}</th>
+                <th>{t(locale, 'billingBudgetsColProgress')}</th>
                 <th>{t(locale, 'billingBudgetsColMode')}</th>
                 <th style={{ textAlign: 'right' }}>{t(locale, 'actions')}</th>
               </tr>
@@ -437,37 +477,154 @@ export function BillingPage({ locale }: { locale: Locale }) {
             <tbody>
               {!data || data.budgets.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="empty-state">{t(locale, 'billingBudgetsEmpty')}</td>
+                  <td colSpan={6} className="empty-state">
+                    {t(locale, 'billingBudgetsEmpty')}
+                  </td>
                 </tr>
               ) : (
-                data.budgets.map((b) => (
-                  <tr key={b.id}>
-                    <td style={{ fontWeight: 500 }}>{b.name}</td>
-                    <td className="mono">{b.scope_id}</td>
-                    <td className="mono">{formatUsd(b.monthly_limit_cents)}</td>
-                    <td>
-                      <span className="badge badge-neutral">
-                        {translateProtectionMode(locale, b.protection_mode)}
-                      </span>
-                    </td>
-                    <td style={{ textAlign: 'right' }}>
-                      <button
-                        className="btn btn-sm btn-danger"
-                        onClick={() => deleteBudget(b.id, b.name)}
-                        disabled={busyKey === `budget:delete:${b.id}`}
-                        title={t(locale, 'delete')}
-                        aria-label={t(locale, 'delete')}
-                      >
-                        <Trash2 size={12} />
-                      </button>
-                    </td>
-                  </tr>
-                ))
+                data.budgets.map((b) => {
+                  const usedCents = orgUsageMap.get(b.scope_id) ?? 0;
+                  const limitCents = b.monthly_limit_cents ?? 0;
+                  const pct = limitCents > 0 ? Math.round((usedCents / limitCents) * 100) : 0;
+                  const barTone = pct >= 100 ? 'err' : pct >= 75 ? 'warn' : 'ok';
+                  return (
+                    <tr key={b.id}>
+                      <td style={{ fontWeight: 500 }}>{b.name}</td>
+                      <td className="mono">{b.scope_id}</td>
+                      <td className="mono">{formatUsd(b.monthly_limit_cents)}</td>
+                      <td style={{ minWidth: 160 }}>
+                        {limitCents > 0 ? (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                            <div className="progress-bar">
+                              <div
+                                className={`progress-fill ${barTone}`}
+                                style={{ width: `${Math.min(100, pct)}%` }}
+                              />
+                            </div>
+                            <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                              {t(locale, 'billingBudgetUsedPct', {
+                                used: formatUsd(usedCents),
+                                limit: formatUsd(limitCents),
+                                pct,
+                              })}
+                            </div>
+                          </div>
+                        ) : (
+                          '—'
+                        )}
+                      </td>
+                      <td>
+                        <span className="badge badge-neutral">
+                          {translateProtectionMode(locale, b.protection_mode)}
+                        </span>
+                      </td>
+                      <td style={{ textAlign: 'right' }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-danger"
+                          onClick={() => void deleteBudget(b.id, b.name)}
+                          disabled={busyKey === `budget:delete:${b.id}`}
+                          title={t(locale, 'delete')}
+                          aria-label={t(locale, 'delete')}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
         </div>
       </div>
+
+      {/* Add Budget Modal */}
+      <Modal
+        open={showBudget}
+        onClose={() => setShowBudget(false)}
+        title={t(locale, 'billingCreateTitle')}
+        size="md"
+        busy={busyKey === 'budget:create'}
+        dirty={Boolean(budgetName.trim())}
+        dirtyHint={t(locale, 'discardChangesHint')}
+        discardLabel={t(locale, 'discardBtn')}
+        keepEditingLabel={t(locale, 'keepEditingBtn')}
+        closeLabel={t(locale, 'close')}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setShowBudget(false)}
+              disabled={busyKey === 'budget:create'}
+            >
+              {t(locale, 'cancel')}
+            </button>
+            <button
+              className="btn btn-primary"
+              type="submit"
+              form={formId}
+              disabled={busyKey === 'budget:create'}
+            >
+              {busyKey === 'budget:create' ? t(locale, 'submitting') : t(locale, 'billingSaveBudgetBtn')}
+            </button>
+          </>
+        }
+      >
+        <form id={formId} onSubmit={createBudget} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div className="field">
+            <label>{t(locale, 'billingBudgetName')}</label>
+            <input
+              className="input"
+              value={budgetName}
+              onChange={(e) => setBudgetName(e.target.value)}
+              placeholder={t(locale, 'billingBudgetNamePlaceholder')}
+              required
+            />
+          </div>
+          <div className="form-grid">
+            <div className="field">
+              <label>{t(locale, 'billingOrgSlug')}</label>
+              {orgOptions.length > 0 ? (
+                <select className="select mono" value={scopeId} onChange={(e) => setScopeId(e.target.value)} required>
+                  {orgOptions.map((o) => (
+                    <option key={o.id} value={o.orgSlug}>
+                      {o.orgSlug}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  className="input mono"
+                  value={scopeId}
+                  onChange={(e) => setScopeId(e.target.value)}
+                  placeholder={t(locale, 'billingOrgSlugPlaceholder')}
+                  required
+                />
+              )}
+              {orgOptions.length === 0 && (
+                <span className="field-hint">{t(locale, 'billingOrgSelectFallback')}</span>
+              )}
+            </div>
+            <div className="field">
+              <label>{t(locale, 'billingMonthlyLimit')}</label>
+              <input
+                className="input mono"
+                type="number"
+                min={0.5}
+                step="0.5"
+                value={limitUsd}
+                onChange={(e) => setLimitUsd(e.target.value)}
+                required
+              />
+            </div>
+          </div>
+          <div className="alert-banner alert-info" style={{ marginBottom: 0 }}>
+            <span>{t(locale, 'billingSoftNote')}</span>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 }
