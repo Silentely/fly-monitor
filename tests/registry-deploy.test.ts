@@ -334,6 +334,9 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
   let failMachineUpdate: boolean;
   let machineUpdateCalls: Array<{ machineId: string; image: string }>;
   let liveMachineImages: Map<string, string>;
+  let liveMachineDigest: string | undefined;
+  let flyImageLookups: string[];
+  let flyResolvedDigest: string | undefined;
   let failMachineId: string | null;
   let holdMachineUpdate: (() => Promise<void>) | null;
   let remoteDeployments: Array<{ id: number; status: string; created_at: string; git: { ref: string } }>;
@@ -425,6 +428,18 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
           return ok({ tokens: [{ type: 'org', org_slug: 'personal', capabilities: ['read', 'write'] }] });
         }
         if (u.pathname === '/graphql') {
+          const { variables } = JSON.parse(String(req.body)) as { variables?: { appName: string; imageRef: string } };
+          if (variables?.imageRef) {
+            expect(u.host).toBe('api.fly.io');
+            expect(variables.appName).toBe('relay-api');
+            flyImageLookups.push(variables.imageRef);
+            const image = flyResolvedDigest ? {
+              ref: variables.imageRef.replace(/^docker\.io\//, 'docker-hub-mirror.fly.io/'),
+              digest: flyResolvedDigest,
+              manifest: { mediaType: 'application/vnd.oci.image.manifest.v1+json' },
+            } : null;
+            return ok({ data: { app: { image } } });
+          }
           return ok({
             data: {
               viewer: { email: 'ops@example.com' },
@@ -463,7 +478,7 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
               name: id,
               state: 'started',
               region: 'sin',
-              image_ref: { digest: image.includes('@') ? image.split('@')[1] : DIGEST_OLD, tag: liveImageTag },
+              image_ref: { digest: liveMachineDigest ?? (image.includes('@') ? image.split('@')[1] : DIGEST_OLD), tag: liveImageTag },
               config: {
                 image,
                 guest: { cpus: 1, cpu_kind: 'shared', memory_mb: 256 },
@@ -518,6 +533,9 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
     failMachineUpdate = false;
     machineUpdateCalls = [];
     liveMachineImages = new Map([['m_001', 'ghcr.io/org/relay:v1']]);
+    liveMachineDigest = undefined;
+    flyImageLookups = [];
+    flyResolvedDigest = undefined;
     failMachineId = null;
     holdMachineUpdate = null;
     remoteDeployments = [];
@@ -574,6 +592,31 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Cookie: cookie },
     body: JSON.stringify({ accountId, ...body }),
+  });
+
+  it.each([['', 'latest'], [':dev', 'dev']])('uses Fly remote image resolution first for %s', async (configuredTag, tag) => {
+    liveMachineImages.set('m_001', `docker-hub-mirror.fly.io/org/relay${configuredTag}@${DIGEST_OLD}`);
+    flyResolvedDigest = DIGEST_NEW;
+    dockerHubRateLimited = true;
+
+    const res = await deploy({ deployType: 'pull_latest' });
+    expect(res.status).toBe(201);
+    expect(flyImageLookups).toEqual([`docker.io/org/relay:${tag}`]);
+    expect(manifestPaths).toEqual([]);
+    expect(machineUpdateCalls).toEqual([{ machineId: 'm_001', image: `docker-hub-mirror.fly.io/org/relay:${tag}@${DIGEST_NEW}` }]);
+  });
+
+  it('does not redeploy when Fly resolves to the running digest even if config pins an image index', async () => {
+    liveMachineImages.set('m_001', `docker.io/org/relay:latest@${DIGEST_OLD}`);
+    liveMachineDigest = DIGEST_AMD64;
+    flyResolvedDigest = DIGEST_AMD64;
+
+    const res = await deploy({ deployType: 'pull_latest' });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ updated: false, digest: DIGEST_AMD64 });
+    expect(flyImageLookups).toEqual(['docker.io/org/relay:latest']);
+    expect(manifestPaths).toEqual([]);
+    expect(machineUpdateCalls).toEqual([]);
   });
 
   it('logs the Docker Hub fallback HTTP status when the manifest lookup is rate limited', async () => {
@@ -633,6 +676,7 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
     const res = await deploy({ deployType: 'pull_latest' });
     expect(res.status).toBe(404);
     expect(await res.json()).toMatchObject({ error: { message: expect.stringContaining('docker.io/org/relay:dev') } });
+    expect(flyImageLookups).toEqual(['docker.io/org/relay:dev']);
     expect(manifestPaths).toEqual(['registry-1.docker.io/v2/org/relay/manifests/dev']);
     expect(machineUpdateCalls).toEqual([]);
   });

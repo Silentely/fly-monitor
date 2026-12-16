@@ -465,7 +465,7 @@ export class ImageUpdateService {
           fromConfig = null;
         }
       }
-      return fromConfig ?? imgRef.digest ?? null;
+      return imgRef.digest ?? fromConfig;
     });
     const knownDigests = machineDigests.filter((d): d is string => Boolean(d));
 
@@ -479,6 +479,7 @@ export class ImageUpdateService {
           proxy: authCtx.proxy,
           cache: this.runtime.cache,
           bypassCache: !params.useCache,
+          flyResolver: { accountId, appName, resolve: (image) => client.resolveImageForApp(appName, image, params.signal) },
           // Never leak Fly.io API token to non-Fly registries
           flyToken: parsed.registry === 'registry.fly.io' ? authCtx.token : undefined,
           registryCredentials: params.registryCredentials ?? (parsed.registry === 'docker.io' ? this.runtime.dockerHubCredentials : undefined),
@@ -557,7 +558,7 @@ export class ImageUpdateService {
 
     const depId = existing?.id ?? generateId('dep');
     const now = nowIso();
-    const targetImage = existing?.image_ref ?? buildPinnedImageRef({ ...parsed, tag: resolved.tag }, resolved.digest);
+    const targetImage = existing?.image_ref ?? resolved.deploymentImage ?? buildPinnedImageRef({ ...parsed, tag: resolved.tag }, resolved.digest);
     const previousDigest = existing ? existing.previous_image_digest : prevApp?.current_digest ?? knownDigests[0] ?? null;
     const claimGuard = `(? = 1 OR NOT EXISTS (
       SELECT 1 FROM deployments WHERE account_id = ? AND app_name = ? AND status IN ('pending', 'running')

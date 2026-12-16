@@ -50,6 +50,7 @@ export interface ResolvedImageDigest {
   mediaType: string | null;
   isMultiArch: boolean;
   platformDigests: string[];
+  deploymentImage?: string;
   checkedAt: string;
   cached: boolean;
 }
@@ -64,6 +65,11 @@ export interface ResolveDigestOptions {
   flyToken?: string;
   registryCredentials?: RegistryCredentials;
   onDockerHubFallback?: (details: DockerHubFallbackDetails) => Promise<void>;
+  flyResolver?: {
+    accountId: string;
+    appName: string;
+    resolve: (taggedImage: string) => Promise<{ digest?: string; ref?: string; manifest?: unknown } | null>;
+  };
   timeoutMs?: number;
   maxResponseBytes?: number;
   signal?: AbortSignal;
@@ -381,7 +387,43 @@ function unsupportedRegistryAuthError(parsed: ParsedImageRef, status: number): A
   );
 }
 
-type ImageManifest = Pick<ResolvedImageDigest, 'digest' | 'mediaType' | 'isMultiArch' | 'platformDigests'>;
+type ImageManifest = Pick<ResolvedImageDigest, 'digest' | 'mediaType' | 'isMultiArch' | 'platformDigests' | 'deploymentImage'>;
+
+async function lookupFlyImage(
+  options: ResolveDigestOptions,
+  parsed: ParsedImageRef,
+  tag: string,
+): Promise<ImageManifest | null> {
+  if (!options.flyResolver) return null;
+
+  try {
+    // Fly's app-scoped image query resolves a tag to the image Fly would deploy.
+    const image = await options.flyResolver.resolve(`${parsed.repositoryRef}:${tag}`);
+    const digest = typeof image?.digest === 'string' ? normalizeDigest(image.digest) : null;
+    if (!image || !digest || typeof image.ref !== 'string') return null;
+
+    const ref = parseImageReference(image.ref);
+    if (ref.repositoryRef !== parsed.repositoryRef || (ref.tag && ref.tag !== tag) || (ref.digest && ref.digest !== digest)) {
+      return null;
+    }
+
+    const manifest = typeof image.manifest === 'string'
+      ? safeJsonParse<unknown>(image.manifest, null)
+      : image.manifest;
+    const mediaType = manifest && typeof manifest === 'object' && 'mediaType' in manifest && typeof manifest.mediaType === 'string'
+      ? manifest.mediaType
+      : null;
+    const isMultiArch = mediaType !== null && MULTI_ARCH_MEDIA_TYPES.has(mediaType);
+    const deploymentImage = ref.tag === tag ? `${ref.raw.split('@', 1)[0]}@${digest}` : undefined;
+    return {
+      digest, mediaType, isMultiArch, deploymentImage,
+      platformDigests: isMultiArch ? extractPlatformDigests(JSON.stringify(manifest)) : [],
+    };
+  } catch (err) {
+    if (options.signal?.aborted) throw err;
+    return null;
+  }
+}
 
 type DockerHubTagLookup =
   | { status: number; outcome: 'resolved'; manifest: ImageManifest }
@@ -445,7 +487,7 @@ async function lookupDockerHubTag(
 }
 
 /**
- * Resolve the current digest for an OCI/Docker image tag using Registry HTTP API v2.
+ * Resolve an image tag through Fly when available, falling back to Registry HTTP API v2.
  * Supports registry.fly.io, ghcr.io, docker.io, and generic OCI registries, including
  * multi-architecture OCI indexes and Docker manifest lists.
  */
@@ -453,7 +495,8 @@ export async function resolveLatestImageDigest(options: ResolveDigestOptions): P
   const parsed = parseImageReference(options.image);
   const tag = parsed.tag ?? 'latest';
 
-  const cacheKey = `registry:digest:${parsed.registry}:${parsed.repository}:${tag}`;
+  const cacheScope = options.flyResolver ? `${options.flyResolver.accountId}:${options.flyResolver.appName}:` : '';
+  const cacheKey = `registry:digest:${cacheScope}${parsed.registry}:${parsed.repository}:${tag}`;
   if (options.cache && !options.bypassCache) {
     const cached = await options.cache.get<Omit<ResolvedImageDigest, 'cached'>>(cacheKey);
     if (cached?.digest) {
@@ -469,6 +512,9 @@ export async function resolveLatestImageDigest(options: ResolveDigestOptions): P
     }
     return { ...result, cached: false };
   };
+
+  const flyManifest = await lookupFlyImage(options, parsed, tag);
+  if (flyManifest) return saveResult(flyManifest);
 
   const timeoutMs = Math.max(2_000, Math.min(30_000, options.timeoutMs ?? DEFAULT_TIMEOUT_MS));
   const maxResponseBytes = Math.min(

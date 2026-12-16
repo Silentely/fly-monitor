@@ -308,17 +308,31 @@ export class FlyApiClient {
     });
   }
 
-  async graphql<T = Record<string, unknown>>(query: string, variables?: Record<string, unknown>) {
+  async graphql<T = Record<string, unknown>>(query: string, variables?: Record<string, unknown>, signal?: AbortSignal) {
     const res = await this.request<{ data?: T; errors?: Array<{ message: string }> }>({
       baseUrl: FLY_BASE_URLS.api,
       path: '/graphql',
       method: 'POST',
       body: { query, variables },
+      signal,
     });
     if (res.data.errors && res.data.errors.length > 0 && !res.data.data) {
       throw new AppError('UPSTREAM_ERROR', res.data.errors.map((e) => e.message).join('; '), 502);
     }
     return { ...res, data: res.data.data as T };
+  }
+
+  async resolveImageForApp(appName: string, imageRef: string, signal?: AbortSignal) {
+    const response = await this.graphql<{
+      app?: { image?: { digest?: string; ref?: string; manifest?: unknown } | null } | null;
+    }>(`
+      query ResolveImageForApp($appName: String!, $imageRef: String!) {
+        app(name: $appName) {
+          image(ref: $imageRef) { digest ref manifest }
+        }
+      }
+    `, { appName, imageRef }, signal);
+    return response.data?.app?.image ?? null;
   }
 
   async discoverOrganizations() {
