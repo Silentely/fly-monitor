@@ -126,7 +126,7 @@ function parseWwwAuthenticateBearer(headerValue: string): {
 
 function normalizeRegistryHost(registry: string): { registry: string; apiHost: string } {
   const lower = registry.toLowerCase();
-  if (lower === 'docker.io' || lower === 'index.docker.io' || lower === 'registry-1.docker.io') {
+  if (['docker.io', 'index.docker.io', 'registry-1.docker.io', 'docker-hub-mirror.fly.io'].includes(lower)) {
     return { registry: 'docker.io', apiHost: 'registry-1.docker.io' };
   }
   return { registry: lower, apiHost: lower };
@@ -223,6 +223,47 @@ export function parseImageReference(rawImage: string): ParsedImageRef {
     repositoryRef,
     canonicalTagRef,
   };
+}
+
+export interface MachineImageReference {
+  registry?: string;
+  repository?: string;
+  tag?: string;
+  digest?: string;
+}
+
+/** Recover a tag without substituting a tag from a different image. */
+export function recoverImageTag(
+  image: string,
+  machineRef?: MachineImageReference,
+  savedImage?: string | null,
+  savedDigest?: string | null,
+): string {
+  if (!image.includes('@')) return image;
+
+  try {
+    const parsed = parseImageReference(image);
+    if (parsed.tag || !parsed.digest) return image;
+
+    const tag = machineRef?.tag;
+    if (machineRef && tag && /^[\w][\w.-]{0,127}$/.test(tag) && (!machineRef.digest || machineRef.digest === parsed.digest)) {
+      const registry = machineRef.registry || parsed.registry;
+      const repository = machineRef.repository || parsed.repository;
+      const reported = parseImageReference(`${registry}/${repository}:${tag}`);
+      if (reported.repositoryRef === parsed.repositoryRef) return buildPinnedImageRef(reported, parsed.digest);
+    }
+
+    if (savedImage) {
+      const saved = parseImageReference(savedImage);
+      if (saved.tag && saved.repositoryRef === parsed.repositoryRef && (saved.digest ?? savedDigest) === parsed.digest) {
+        return buildPinnedImageRef(saved, parsed.digest);
+      }
+    }
+  } catch {
+    // Keep unknown image references intact when syncing Machine snapshots.
+  }
+
+  return image;
 }
 
 /**
@@ -350,16 +391,9 @@ function unsupportedRegistryAuthError(parsed: ParsedImageRef, status: number): A
  */
 export async function resolveLatestImageDigest(options: ResolveDigestOptions): Promise<ResolvedImageDigest> {
   const parsed = parseImageReference(options.image);
-  if (!parsed.tag) {
-    throw new AppError(
-      'UNSUPPORTED_CAPABILITY',
-      `Image "${options.image}" is pinned by digest without a mutable tag; cannot check for a newer tag digest.`,
-      422,
-      { image: options.image },
-    );
-  }
+  const tag = parsed.tag ?? 'latest';
 
-  const cacheKey = `registry:digest:${parsed.registry}:${parsed.repository}:${parsed.tag}`;
+  const cacheKey = `registry:digest:${parsed.registry}:${parsed.repository}:${tag}`;
   if (options.cache && !options.bypassCache) {
     const cached = await options.cache.get<Omit<ResolvedImageDigest, 'cached'>>(cacheKey);
     if (cached?.digest) {
@@ -372,7 +406,7 @@ export async function resolveLatestImageDigest(options: ResolveDigestOptions): P
     options.maxResponseBytes ?? DEFAULT_MAX_REGISTRY_BYTES,
     DEFAULT_MAX_REGISTRY_BYTES,
   );
-  const manifestUrl = `https://${parsed.apiHost}/v2/${parsed.repository}/manifests/${encodeURIComponent(parsed.tag)}`;
+  const manifestUrl = `https://${parsed.apiHost}/v2/${parsed.repository}/manifests/${encodeURIComponent(tag)}`;
   assertSafeExternalUrl(manifestUrl);
 
   const initialAuthHeader = buildCredentialAuthHeader(
@@ -446,15 +480,15 @@ export async function resolveLatestImageDigest(options: ResolveDigestOptions): P
   if (res.status === 404) {
     throw new AppError(
       'NOT_FOUND',
-      `Image tag "${parsed.registry}/${parsed.repository}:${parsed.tag}" not found in registry.`,
+      `Image tag "${parsed.registry}/${parsed.repository}:${tag}" not found in registry.`,
       404,
-      { registry: parsed.registry, repository: parsed.repository, tag: parsed.tag },
+      { registry: parsed.registry, repository: parsed.repository, tag },
     );
   }
   if (res.status < 200 || res.status >= 300) {
     throw new AppError(
       'UPSTREAM_ERROR',
-      `Registry ${parsed.registry} returned HTTP ${res.status} while checking ${parsed.repository}:${parsed.tag}.`,
+      `Registry ${parsed.registry} returned HTTP ${res.status} while checking ${parsed.repository}:${tag}.`,
       502,
       { registry: parsed.registry, status: res.status },
     );
@@ -471,7 +505,7 @@ export async function resolveLatestImageDigest(options: ResolveDigestOptions): P
   if (!digest) {
     throw new AppError(
       'UPSTREAM_ERROR',
-      `Registry ${parsed.registry} did not return a valid Docker-Content-Digest header for ${parsed.repository}:${parsed.tag}.`,
+      `Registry ${parsed.registry} did not return a valid Docker-Content-Digest header for ${parsed.repository}:${tag}.`,
       502,
       { registry: parsed.registry },
     );
@@ -502,7 +536,7 @@ export async function resolveLatestImageDigest(options: ResolveDigestOptions): P
   const result: Omit<ResolvedImageDigest, 'cached'> = {
     registry: parsed.registry,
     repository: parsed.repository,
-    tag: parsed.tag,
+    tag,
     digest,
     mediaType: contentType,
     isMultiArch,

@@ -14,7 +14,9 @@ import {
   buildPinnedImageRef,
   isDigestUpToDate,
   parseImageReference,
+  recoverImageTag,
   resolveLatestImageDigest,
+  type MachineImageReference,
   type RegistryCredentials,
   type ResolvedImageDigest,
 } from './registry.js';
@@ -421,9 +423,9 @@ export class ImageUpdateService {
 
     const firstMachine = machines[0] as {
       config?: { image?: string };
-      image_ref?: { digest?: string };
+      image_ref?: MachineImageReference;
     };
-    const currentImage = existing?.previous_image_ref ?? (prevApp?.current_image?.trim() || firstMachine?.config?.image?.trim() || '');
+    const currentImage = existing?.previous_image_ref ?? (firstMachine?.config?.image?.trim() || prevApp?.current_image?.trim() || '');
     if (!currentImage) {
       throw new AppError(
         'BAD_REQUEST',
@@ -432,7 +434,10 @@ export class ImageUpdateService {
       );
     }
 
-    const parsed = parseImageReference(currentImage);
+    const imageToCheck = existing?.image_ref ?? recoverImageTag(
+      currentImage, firstMachine.image_ref, prevApp?.current_image, prevApp?.current_digest,
+    );
+    const parsed = parseImageReference(imageToCheck);
 
     // Only the upstream Machine can confirm that its previous update took effect.
     const machineDigests: Array<string | null> = machines.map((m) => {
@@ -455,7 +460,7 @@ export class ImageUpdateService {
       (await (async () => {
         const authCtx = await this.accounts.getAccountAuthContext(accountId);
         return resolveLatestImageDigest({
-          image: currentImage,
+          image: imageToCheck,
           transport: this.runtime.transport,
           proxy: authCtx.proxy,
           cache: this.runtime.cache,
@@ -468,6 +473,10 @@ export class ImageUpdateService {
           currentDigests: knownDigests,
         });
       })());
+
+    if (resolved.registry !== parsed.registry || resolved.repository !== parsed.repository || resolved.tag !== (parsed.tag ?? 'latest')) {
+      throw new AppError('CONFLICT', 'The configured image or tag changed during the update check. Try again.', 409);
+    }
 
     if (existing && (!existing.image_ref || existing.image_digest !== resolved.digest)) {
       throw new AppError('CONFLICT', 'The idempotency key targets a different image digest', 409);
@@ -533,7 +542,7 @@ export class ImageUpdateService {
 
     const depId = existing?.id ?? generateId('dep');
     const now = nowIso();
-    const targetImage = existing?.image_ref ?? buildPinnedImageRef(parsed, resolved.digest);
+    const targetImage = existing?.image_ref ?? buildPinnedImageRef({ ...parsed, tag: resolved.tag }, resolved.digest);
     const previousDigest = existing ? existing.previous_image_digest : prevApp?.current_digest ?? knownDigests[0] ?? null;
     const claimGuard = `(? = 1 OR NOT EXISTS (
       SELECT 1 FROM deployments WHERE account_id = ? AND app_name = ? AND status IN ('pending', 'running')

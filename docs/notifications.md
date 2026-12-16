@@ -76,6 +76,8 @@ Fly Monitor 支持通过 **Telegram、Discord、企业微信（WeCom）、通用
 3. 点击 **添加规则（Add Rule）** 保存。
 4. 点击规则列表中的 **立即检测（Check Now）** 可立即执行一次真实检测，并在页面下方 **最近镜像检测明细（Recent Image Check Details）** 查看各应用的当前 digest、最新 digest 及通知结果。
 
+镜像检测和手动拉取更新会沿用已配置的标签，例如 `dev`、`stable` 或 `latest`。如果机器配置只记录了镜像摘要，Fly Monitor 会尝试从 Fly 返回的镜像信息或同一摘要的应用快照中恢复标签。没有可用标签时，查询同一仓库的 `latest`。标签不存在时，检查会报错，机器不会更新。Fly 的 Docker Hub 镜像代理地址会转为对应的 Docker Hub 上游仓库进行查询。
+
 Telegram 使用简体中文发送镜像更新提醒、自动更新成功或失败，以及应用已停止时跳过更新的消息。消息中的应用名、镜像地址、摘要、规则名和上游错误详情保留原文。
 
 ---

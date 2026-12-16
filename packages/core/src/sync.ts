@@ -9,6 +9,7 @@ import {
 } from '@fly-monitor/shared';
 import type { AccountService } from './accounts.js';
 import type { ResourceBudgetManager } from './budget.js';
+import { recoverImageTag, type MachineImageReference } from './registry.js';
 import type { SystemLogService } from './system-logs.js';
 
 export interface SyncAccountResult {
@@ -221,10 +222,24 @@ export class ResourceSyncEngine {
                     .filter(Boolean),
                 ),
               );
+              const existingApp = await this.runtime.db.queryOne<{
+                id: string;
+                account_id: string;
+                snapshot_hash: string | null;
+                current_image: string | null;
+                current_digest: string | null;
+              }>(
+                'SELECT id, account_id, snapshot_hash, current_image, current_digest FROM apps_snapshot WHERE org_slug = ? AND app_name = ?',
+                [org.fly_org_slug, app.name],
+              );
               const firstMachine = machines[0] as
-                | { image_ref?: { repository?: string; tag?: string; digest?: string }; config?: { image?: string } }
+                | { image_ref?: MachineImageReference; config?: { image?: string } }
                 | undefined;
-              const currentImage = firstMachine?.config?.image ?? null;
+              const savedApp = existingApp?.account_id === accountId ? existingApp : null;
+              const machineImage = firstMachine?.config?.image;
+              const currentImage = machineImage
+                ? recoverImageTag(machineImage, firstMachine?.image_ref, savedApp?.current_image, savedApp?.current_digest)
+                : null;
               const currentDigest = firstMachine?.image_ref?.digest ?? null;
               const failedCount = machines.filter((m) => m.state === 'failed').length;
               const deployingCount = machines.filter((m) =>
@@ -255,11 +270,6 @@ export class ResourceSyncEngine {
                 processGroups,
               });
               const snapshotHash = await sha256Hex(hashPayload);
-
-              const existingApp = await this.runtime.db.queryOne<{ id: string; snapshot_hash: string | null }>(
-                'SELECT id, snapshot_hash FROM apps_snapshot WHERE org_slug = ? AND app_name = ?',
-                [org.fly_org_slug, app.name],
-              );
 
               const writes: BatchStatement[] = [];
               const now = nowIso();

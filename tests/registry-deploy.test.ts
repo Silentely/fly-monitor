@@ -288,6 +288,9 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
   let remoteIsMultiArch: boolean;
   let remotePlatformDigests: string[];
   let registryUnauthorized: boolean;
+  let manifestPaths: string[];
+  let liveImageTag: string | undefined;
+  let missingDockerHubTag: boolean;
   let failMachineUpdate: boolean;
   let machineUpdateCalls: Array<{ machineId: string; image: string }>;
   let liveMachineImages: Map<string, string>;
@@ -315,6 +318,11 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
             return { status: 403, statusText: 'Forbidden', headers: {}, bodyText: 'denied', latencyMs: 2 };
           }
           return ok({ token: 'ghcr_tok_ok' }, { 'content-type': 'application/json' });
+        }
+        if (u.host === 'registry-1.docker.io' && u.pathname.startsWith('/v2/org/relay/manifests/')) {
+          manifestPaths.push(`${u.host}${u.pathname}`);
+          if (missingDockerHubTag) return { ...ok({}), status: 404, statusText: 'Not Found' };
+          return ok({}, { 'docker-content-digest': remoteDigest });
         }
         if (u.host === 'ghcr.io' && u.pathname === '/v2/org/relay/manifests/v1') {
           if (registryUnauthorized || req.headers?.Authorization !== 'Bearer ghcr_tok_ok') {
@@ -404,7 +412,7 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
               name: id,
               state: 'started',
               region: 'sin',
-              image_ref: { digest: image.includes('@') ? image.split('@')[1] : DIGEST_OLD },
+              image_ref: { digest: image.includes('@') ? image.split('@')[1] : DIGEST_OLD, tag: liveImageTag },
               config: {
                 image,
                 guest: { cpus: 1, cpu_kind: 'shared', memory_mb: 256 },
@@ -445,12 +453,16 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
   let app: ReturnType<typeof createCoreApp>['app'];
   let cookie: string;
   let accountId: string;
+  let sync: ReturnType<typeof createCoreApp>['sync'];
 
   beforeEach(async () => {
     remoteDigest = DIGEST_OLD;
     remoteIsMultiArch = false;
     remotePlatformDigests = [];
     registryUnauthorized = false;
+    manifestPaths = [];
+    liveImageTag = undefined;
+    missingDockerHubTag = false;
     failMachineUpdate = false;
     machineUpdateCalls = [];
     liveMachineImages = new Map([['m_001', 'ghcr.io/org/relay:v1']]);
@@ -478,6 +490,7 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
 
     const bundle = createCoreApp(runtime);
     app = bundle.app;
+    sync = bundle.sync;
 
     const boot = await app.request('/api/v1/auth/setup', {
       method: 'POST',
@@ -509,6 +522,68 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Cookie: cookie },
     body: JSON.stringify({ accountId, ...body }),
+  });
+
+  it.each([
+    { configTag: '', flyTag: undefined, expectedTag: 'latest' },
+    { configTag: '', flyTag: 'dev', expectedTag: 'dev' },
+    { configTag: ':stable', flyTag: 'dev', expectedTag: 'stable' },
+  ])('resolves a mirrored image through Docker Hub using $expectedTag', async ({ configTag, flyTag, expectedTag }) => {
+    const image = `docker-hub-mirror.fly.io/org/relay${configTag}@${DIGEST_OLD}`;
+    liveMachineImages.set('m_001', image);
+    liveImageTag = flyTag;
+    await db.execute('UPDATE apps_snapshot SET current_image = ? WHERE app_name = ?', [image, 'relay-api']);
+    remoteDigest = DIGEST_NEW;
+
+    const res = await deploy({ deployType: 'pull_latest' });
+    expect(res.status).toBe(201);
+    const target = `docker.io/org/relay:${expectedTag}@${DIGEST_NEW}`;
+    expect(manifestPaths).toEqual([`registry-1.docker.io/v2/org/relay/manifests/${expectedTag}`]);
+    expect(await res.json()).toMatchObject({ image: target, previousDigest: DIGEST_OLD });
+    expect(machineUpdateCalls).toEqual([{ machineId: 'm_001', image: target }]);
+
+    liveImageTag = undefined;
+    liveMachineImages.set('m_001', `docker-hub-mirror.fly.io/org/relay@${DIGEST_NEW}`);
+    await sync.syncAccount(accountId);
+    expect(await db.queryOne('SELECT current_image FROM apps_snapshot WHERE app_name = ?', ['relay-api']))
+      .toEqual({ current_image: target });
+  });
+
+  it('reports a missing configured tag without falling back to latest or updating Machines', async () => {
+    liveMachineImages.set('m_001', `docker-hub-mirror.fly.io/org/relay:dev@${DIGEST_OLD}`);
+    missingDockerHubTag = true;
+
+    const res = await deploy({ deployType: 'pull_latest' });
+    expect(res.status).toBe(404);
+    expect(await res.json()).toMatchObject({ error: { message: expect.stringContaining('docker.io/org/relay:dev') } });
+    expect(manifestPaths).toEqual(['registry-1.docker.io/v2/org/relay/manifests/dev']);
+    expect(machineUpdateCalls).toEqual([]);
+  });
+
+  it('uses the synchronized Machine tag in an automatic rolling update', async () => {
+    liveMachineImages.set('m_001', `docker-hub-mirror.fly.io/org/relay@${DIGEST_OLD}`);
+    liveImageTag = 'dev';
+    await sync.syncAccount(accountId);
+    remoteDigest = DIGEST_NEW;
+
+    const rule = await app.request('/api/v1/automation/rules', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        name: 'Check dev tag',
+        ruleType: 'auto_image_update',
+        scopeType: 'app',
+        condition: { intervalSec: 3600, appNames: ['relay-api'] },
+        action: { mode: 'auto_update', notifyOnUpdate: false },
+      }),
+    });
+    expect(rule.status).toBe(201);
+    const { id } = await rule.json() as { id: string };
+    const run = await app.request(`/api/v1/automation/rules/${id}/run`, { method: 'POST', headers: { Cookie: cookie } });
+    expect(run.status).toBe(200);
+    expect(await run.json()).toMatchObject({ updatedCount: 1, items: [{ status: 'updated' }] });
+    expect(manifestPaths).toEqual(['registry-1.docker.io/v2/org/relay/manifests/dev']);
+    expect(machineUpdateCalls).toEqual([{ machineId: 'm_001', image: `docker.io/org/relay:dev@${DIGEST_NEW}` }]);
   });
 
   it.each([
