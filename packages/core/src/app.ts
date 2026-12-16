@@ -89,7 +89,7 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
   const billing = new BillingService(runtime, accounts, budget, systemLogs);
   const monitoring = new MonitoringService(runtime, accounts, budget);
   const notifications = new NotificationService(runtime);
-  const imageUpdate = new ImageUpdateService(runtime, accounts, notifications, auth);
+  const imageUpdate = new ImageUpdateService(runtime, accounts, notifications, auth, systemLogs);
   const jobs = new PersistentJobEngine(runtime, sync, billing, budget, monitoring, imageUpdate, { systemLogs });
 
   // Global error handler

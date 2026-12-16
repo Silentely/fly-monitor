@@ -10,6 +10,7 @@ import type { AccountService } from './accounts.js';
 import type { AuthService } from './auth.js';
 import { assertNoActiveDeployment } from './deployment-state.js';
 import type { NotificationService } from './jobs.js';
+import type { SystemLogService } from './system-logs.js';
 import {
   buildPinnedImageRef,
   isDigestUpToDate,
@@ -17,6 +18,7 @@ import {
   recoverImageTag,
   resolveLatestImageDigest,
   type MachineImageReference,
+  type DockerHubFallbackDetails,
   type RegistryCredentials,
   type ResolvedImageDigest,
 } from './registry.js';
@@ -306,11 +308,23 @@ export class ImageUpdateService {
     accounts: AccountService,
     notifications: NotificationService,
     auth?: AuthService,
+    private readonly systemLogs?: SystemLogService,
   ) {
     this.runtime = runtime;
     this.accounts = accounts;
     this.notifications = notifications;
     this.auth = auth;
+  }
+
+  private async logDockerHubFallback(accountId: string, appName: string, details: DockerHubFallbackDetails): Promise<void> {
+    await this.systemLogs?.write({
+      level: details.outcome === 'resolved' ? 'info' : 'warn',
+      category: 'deploy',
+      message: `Docker Hub tag lookup for ${details.repository}:${details.tag}: ${details.registryHost} HTTP ${details.registryStatus}; ${details.fallbackHost} ${details.fallbackStatus === null ? details.outcome : `HTTP ${details.fallbackStatus} (${details.outcome})`}`,
+      accountId,
+      appName,
+      details: { ...details },
+    });
   }
 
   private async writeAuditSafe(entry: {
@@ -467,7 +481,8 @@ export class ImageUpdateService {
           bypassCache: !params.useCache,
           // Never leak Fly.io API token to non-Fly registries
           flyToken: parsed.registry === 'registry.fly.io' ? authCtx.token : undefined,
-          registryCredentials: params.registryCredentials,
+          registryCredentials: params.registryCredentials ?? (parsed.registry === 'docker.io' ? this.runtime.dockerHubCredentials : undefined),
+          onDockerHubFallback: (details) => this.logDockerHubFallback(accountId, appName, details),
           maxResponseBytes: this.runtime.budget.maxResponseBytes,
           signal: params.signal,
           currentDigests: knownDigests,
@@ -791,6 +806,8 @@ export class ImageUpdateService {
           cache: this.runtime.cache,
           bypassCache: true,
           flyToken: parsed.registry === 'registry.fly.io' ? authCtx.token : undefined,
+          registryCredentials: parsed.registry === 'docker.io' ? this.runtime.dockerHubCredentials : undefined,
+          onDockerHubFallback: (details) => this.logDockerHubFallback(app.account_id, app.app_name, details),
           maxResponseBytes: this.runtime.budget.maxResponseBytes,
           currentDigests: localDigests,
         });

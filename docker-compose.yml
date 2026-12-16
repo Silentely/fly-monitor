@@ -16,6 +16,8 @@ services:
       MASTER_ENCRYPTION_KEY: "${MASTER_ENCRYPTION_KEY:?Set a 32+ char random key}"
       SESSION_SECRET: "${SESSION_SECRET:?Set a 32+ char random secret}"
       BOOTSTRAP_TOKEN: "${BOOTSTRAP_TOKEN:-}"
+      DOCKER_HUB_USERNAME: "${DOCKER_HUB_USERNAME:-}"
+      DOCKER_HUB_TOKEN: "${DOCKER_HUB_TOKEN:-}"
       ENABLE_FLYCTL: "false"
     volumes:
       - fly_monitor_data:/data

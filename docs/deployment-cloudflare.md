@@ -74,6 +74,15 @@ npx wrangler secret put BOOTSTRAP_TOKEN
 
 > **Critical**: Keep the original `MASTER_ENCRYPTION_KEY` to decrypt existing credentials and restore backups encrypted with it.
 
+For authenticated Docker Hub tag checks, set `DOCKER_HUB_USERNAME` and a read-only Docker Hub access token as Worker secrets. Fly Monitor uses them for both manual and scheduled checks. Deployment still follows the configured tag, such as `latest` or `dev`.
+
+```bash
+npx wrangler secret put DOCKER_HUB_USERNAME
+npx wrangler secret put DOCKER_HUB_TOKEN
+```
+
+If Docker Hub rate limits a check, the **System Logs** page records the upstream and fallback HTTP status codes and the tag checked.
+
 ### 7. Verify Live Deployment
 
 Replace the example hostname with the URL reported by Wrangler.

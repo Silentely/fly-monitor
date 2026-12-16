@@ -46,6 +46,8 @@ Open the console from localhost or over HTTPS, then enter the separate `BOOTSTRA
 | `MASTER_ENCRYPTION_KEY` | **Yes** | — | AES-256-GCM master encryption key (`>= 16` chars, recommend 32-byte hex). |
 | `SESSION_SECRET` | **Yes** | — | HMAC-SHA256 session cookie signing key (`>= 16` chars, recommend 32-byte hex). |
 | `BOOTSTRAP_TOKEN` | For initial setup | — | One-time setup credential (at least 32 characters). Existing installations can leave it unset. |
+| `DOCKER_HUB_USERNAME` | No | — | Docker Hub account for authenticated manual and scheduled tag checks. Set together with `DOCKER_HUB_TOKEN`. |
+| `DOCKER_HUB_TOKEN` | No | — | Read-only Docker Hub access token. Store it in the deployment environment. |
 | `PORT` | No | `8080` | Internal HTTP server port. |
 | `DATA_DIR` | No | `/data` | SQLite database directory inside container. |
 | `NODE_OPTIONS` | No | `--max-old-space-size=160` | V8 heap cap for low-RAM containers. |

@@ -21,6 +21,8 @@ export interface WorkerEnv {
   MASTER_ENCRYPTION_KEY?: string;
   SESSION_SECRET?: string;
   BOOTSTRAP_TOKEN?: string;
+  DOCKER_HUB_USERNAME?: string;
+  DOCKER_HUB_TOKEN?: string;
   APP_VERSION?: string;
   GIT_COMMIT?: string;
   BUILD_TIME?: string;
@@ -31,6 +33,8 @@ const WORKER_BOOT_TIME = new Date().toISOString();
 function createRuntimeFromEnv(env: WorkerEnv): RuntimeContext {
   const masterEncryptionKey = requireRuntimeSecret('MASTER_ENCRYPTION_KEY', env.MASTER_ENCRYPTION_KEY);
   const sessionSecret = requireRuntimeSecret('SESSION_SECRET', env.SESSION_SECRET);
+  const dockerHubUsername = env.DOCKER_HUB_USERNAME?.trim();
+  const dockerHubToken = env.DOCKER_HUB_TOKEN?.trim();
   const db = new CloudflareD1Provider(env.DB);
   const cache = env.CACHE ? new CloudflareKVCacheProvider(env.CACHE) : new NoopCacheProvider();
   const objectStorage = new CloudflareR2Provider(env.BACKUPS);
@@ -54,6 +58,7 @@ function createRuntimeFromEnv(env: WorkerEnv): RuntimeContext {
     masterEncryptionKey,
     sessionSecret,
     bootstrapToken: env.BOOTSTRAP_TOKEN,
+    dockerHubCredentials: dockerHubUsername && dockerHubToken ? { username: dockerHubUsername, password: dockerHubToken } : undefined,
     getDiagnostics: (jobStats, budgetStats) =>
       collectCloudflareDiagnostics(cache, budget, jobStats, budgetStats),
   };

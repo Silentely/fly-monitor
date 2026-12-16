@@ -329,6 +329,8 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
   let manifestPaths: string[];
   let liveImageTag: string | undefined;
   let missingDockerHubTag: boolean;
+  let dockerHubRateLimited: boolean;
+  let runtime: RuntimeContext;
   let failMachineUpdate: boolean;
   let machineUpdateCalls: Array<{ machineId: string; image: string }>;
   let liveMachineImages: Map<string, string>;
@@ -351,6 +353,14 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
         });
 
         // Registry endpoints
+        if (u.host === 'auth.docker.io' && u.pathname === '/token') {
+          expect(req.headers?.Authorization).toBe('Basic ' + btoa('hub-user:hub-read-token'));
+          expect(u.searchParams.get('scope')).toBe('repository:org/relay:pull');
+          return ok({ token: 'hub-bearer' });
+        }
+        if (u.host === 'hub.docker.com') {
+          return { ...ok({}), status: 403, statusText: 'Forbidden' };
+        }
         if (u.host === 'ghcr.io' && u.pathname === '/token') {
           if (registryUnauthorized) {
             return { status: 403, statusText: 'Forbidden', headers: {}, bodyText: 'denied', latencyMs: 2 };
@@ -359,6 +369,9 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
         }
         if (u.host === 'registry-1.docker.io' && u.pathname.startsWith('/v2/org/relay/manifests/')) {
           manifestPaths.push(`${u.host}${u.pathname}`);
+          if (dockerHubRateLimited && req.headers?.Authorization !== 'Bearer hub-bearer') {
+            return { ...ok({}), status: 429, statusText: 'Too Many Requests' };
+          }
           if (missingDockerHubTag) return { ...ok({}), status: 404, statusText: 'Not Found' };
           return ok({}, { 'docker-content-digest': remoteDigest });
         }
@@ -501,6 +514,7 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
     manifestPaths = [];
     liveImageTag = undefined;
     missingDockerHubTag = false;
+    dockerHubRateLimited = false;
     failMachineUpdate = false;
     machineUpdateCalls = [];
     liveMachineImages = new Map([['m_001', 'ghcr.io/org/relay:v1']]);
@@ -514,7 +528,7 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
     cache = new BoundedMemoryCache(500, 1024 * 1024);
     monitor = new NodeSelfMonitor();
 
-    const runtime: RuntimeContext = {
+    runtime = {
       db,
       cache,
       transport: createStubTransport(),
@@ -562,6 +576,31 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
     body: JSON.stringify({ accountId, ...body }),
   });
 
+  it('logs the Docker Hub fallback HTTP status when the manifest lookup is rate limited', async () => {
+    liveMachineImages.set('m_001', `docker-hub-mirror.fly.io/org/relay:dev@${DIGEST_OLD}`);
+    dockerHubRateLimited = true;
+    const res = await deploy({ deployType: 'pull_latest' });
+    expect(res.status).toBe(429);
+    expect(await res.json()).toMatchObject({ error: { details: { fallbackStatus: 403 } } });
+    const log = await db.queryOne<{ details_json: string }>(
+      "SELECT details_json FROM system_logs WHERE category = 'deploy' AND app_name = 'relay-api'",
+    );
+    expect(JSON.parse(log?.details_json ?? '{}')).toMatchObject({ registryStatus: 429, fallbackStatus: 403, outcome: 'http_error', tag: 'dev' });
+    expect(machineUpdateCalls).toEqual([]);
+  });
+
+  it('uses server-side Docker Hub credentials for a pull-latest request without credentials in the body', async () => {
+    runtime.dockerHubCredentials = { username: 'hub-user', password: 'hub-read-token' };
+    dockerHubRateLimited = true;
+    remoteDigest = DIGEST_NEW;
+    liveMachineImages.set('m_001', `docker-hub-mirror.fly.io/org/relay@${DIGEST_OLD}`);
+
+    const res = await deploy({ deployType: 'pull_latest' });
+    expect(res.status).toBe(201);
+    expect(manifestPaths).toEqual(['registry-1.docker.io/v2/org/relay/manifests/latest']);
+    expect(machineUpdateCalls).toEqual([{ machineId: 'm_001', image: `docker.io/org/relay:latest@${DIGEST_NEW}` }]);
+  });
+
   it.each([
     { configTag: '', flyTag: undefined, expectedTag: 'latest' },
     { configTag: '', flyTag: 'dev', expectedTag: 'dev' },
@@ -599,6 +638,8 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
   });
 
   it('uses the synchronized Machine tag in an automatic rolling update', async () => {
+    runtime.dockerHubCredentials = { username: 'hub-user', password: 'hub-read-token' };
+    dockerHubRateLimited = true;
     liveMachineImages.set('m_001', `docker-hub-mirror.fly.io/org/relay@${DIGEST_OLD}`);
     liveImageTag = 'dev';
     await sync.syncAccount(accountId);

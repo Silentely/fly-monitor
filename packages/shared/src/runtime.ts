@@ -89,5 +89,6 @@ export interface RuntimeContext {
   masterEncryptionKey: string;
   sessionSecret: string;
   bootstrapToken?: string;
+  dockerHubCredentials?: { username: string; password: string };
   getDiagnostics(jobStats: { pending: number; running: number; failed24h: number }, budgetStats: { dbWritesToday: number; degradedMode: boolean }): Promise<SelfDiagnostics>;
 }

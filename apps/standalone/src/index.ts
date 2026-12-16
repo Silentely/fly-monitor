@@ -47,6 +47,8 @@ export async function startStandaloneServer(opts: StandaloneServerOptions = {}) 
   const masterEncryptionKey = requireRuntimeSecret('MASTER_ENCRYPTION_KEY', opts.masterEncryptionKey ?? process.env.MASTER_ENCRYPTION_KEY);
   const sessionSecret = requireRuntimeSecret('SESSION_SECRET', opts.sessionSecret ?? process.env.SESSION_SECRET);
   const bootstrapToken = opts.bootstrapToken ?? process.env.BOOTSTRAP_TOKEN;
+  const dockerHubUsername = process.env.DOCKER_HUB_USERNAME?.trim();
+  const dockerHubToken = process.env.DOCKER_HUB_TOKEN?.trim();
 
   const db = new NodeSqliteProvider(dbPath);
   await runMigrations(db);
@@ -82,6 +84,7 @@ export async function startStandaloneServer(opts: StandaloneServerOptions = {}) 
     masterEncryptionKey,
     sessionSecret,
     bootstrapToken,
+    dockerHubCredentials: dockerHubUsername && dockerHubToken ? { username: dockerHubUsername, password: dockerHubToken } : undefined,
     getDiagnostics: async (jobStats, budgetStats) => ({
       ...await selfMonitor.collect(db, cache, budget, jobStats, budgetStats),
       scheduler: { enabled: opts.enableScheduler !== false, lastSuccessAt: lastSchedulerSuccessAt },

@@ -63,6 +63,7 @@ export interface ResolveDigestOptions {
   bypassCache?: boolean;
   flyToken?: string;
   registryCredentials?: RegistryCredentials;
+  onDockerHubFallback?: (details: DockerHubFallbackDetails) => Promise<void>;
   timeoutMs?: number;
   maxResponseBytes?: number;
   signal?: AbortSignal;
@@ -311,7 +312,7 @@ async function exchangeBearerToken(params: {
   timeoutMs: number;
   maxResponseBytes: number;
   signal?: AbortSignal;
-}): Promise<string | null> {
+}): Promise<{ token: string | null; status: number; headers: Record<string, string> }> {
   const realmUrl = assertSafeExternalUrl(params.challenge.realm);
   if (params.challenge.service && !realmUrl.searchParams.has('service')) {
     realmUrl.searchParams.set('service', params.challenge.service);
@@ -337,16 +338,11 @@ async function exchangeBearerToken(params: {
     proxy: params.proxy,
   });
 
-  if (res.status < 200 || res.status >= 300) {
-    return null;
-  }
-
-  try {
-    const data = JSON.parse(res.bodyText) as { token?: string; access_token?: string };
-    return data.token?.trim() || data.access_token?.trim() || null;
-  } catch {
-    return null;
-  }
+  const data = res.status >= 200 && res.status < 300
+    ? safeJsonParse<{ token?: string; access_token?: string } | null>(res.bodyText, null)
+    : null;
+  const token = data?.token ?? data?.access_token;
+  return { token: typeof token === 'string' ? token.trim() || null : null, status: res.status, headers: res.headers };
 }
 
 function buildCredentialAuthHeader(
@@ -387,22 +383,44 @@ function unsupportedRegistryAuthError(parsed: ParsedImageRef, status: number): A
 
 type ImageManifest = Pick<ResolvedImageDigest, 'digest' | 'mediaType' | 'isMultiArch' | 'platformDigests'>;
 
+type DockerHubTagLookup =
+  | { status: number; outcome: 'resolved'; manifest: ImageManifest }
+  | { status: number | null; outcome: 'http_error' | 'invalid_payload' | 'invalid_repository' | 'transport_error' };
+
+export interface DockerHubFallbackDetails {
+  repository: string;
+  tag: string;
+  registryHost: string;
+  registryStatus: number;
+  fallbackHost: 'hub.docker.com';
+  fallbackStatus: number | null;
+  outcome: DockerHubTagLookup['outcome'];
+}
+
 async function lookupDockerHubTag(
   options: ResolveDigestOptions, repository: string, tag: string, timeoutMs: number, maxResponseBytes: number,
-): Promise<ImageManifest | null> {
+): Promise<DockerHubTagLookup> {
   const parts = repository.split('/');
-  if (parts.length !== 2 || parts.some((part) => !/^[a-z0-9][a-z0-9_.-]*$/.test(part))) return null;
+  if (parts.length !== 2 || parts.some((part) => !/^[a-z0-9][a-z0-9_.-]*$/.test(part))) {
+    return { status: null, outcome: 'invalid_repository' };
+  }
   const [namespace, name] = parts.map(encodeURIComponent);
-  const res = await options.transport.request({
-    url: `https://hub.docker.com/v2/namespaces/${namespace}/repositories/${name}/tags/${encodeURIComponent(tag)}`,
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-    proxy: options.proxy,
-    signal: options.signal,
-    timeoutMs,
-    maxResponseBytes,
-  });
-  if (res.status !== 200) return null;
+  let res;
+  try {
+    res = await options.transport.request({
+      url: `https://hub.docker.com/v2/namespaces/${namespace}/repositories/${name}/tags/${encodeURIComponent(tag)}`,
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      proxy: options.proxy,
+      signal: options.signal,
+      timeoutMs,
+      maxResponseBytes,
+    });
+  } catch (err) {
+    if (options.signal?.aborted) throw err;
+    return { status: null, outcome: 'transport_error' };
+  }
+  if (res.status !== 200) return { status: res.status, outcome: 'http_error' };
 
   const metadata = safeJsonParse<{
     name?: unknown;
@@ -410,9 +428,8 @@ async function lookupDockerHubTag(
     media_type?: unknown;
     images?: Array<{ os?: string; architecture?: string; digest?: unknown } | null>;
   } | null>(res.bodyText, null);
-  if (metadata?.name !== tag || typeof metadata.digest !== 'string') return null;
-  const digest = normalizeDigest(metadata.digest);
-  if (!digest) return null;
+  const digest = metadata?.name === tag && typeof metadata.digest === 'string' ? normalizeDigest(metadata.digest) : null;
+  if (!metadata || !digest) return { status: res.status, outcome: 'invalid_payload' };
 
   const mediaType = typeof metadata.media_type === 'string' ? metadata.media_type : null;
   const isMultiArch = mediaType !== null && MULTI_ARCH_MEDIA_TYPES.has(mediaType);
@@ -424,7 +441,7 @@ async function lookupDockerHubTag(
       if (platformDigest) platformDigests.add(platformDigest);
     }
   }
-  return { digest, mediaType, isMultiArch, platformDigests: [...platformDigests] };
+  return { status: res.status, outcome: 'resolved', manifest: { digest, mediaType, isMultiArch, platformDigests: [...platformDigests] } };
 }
 
 /**
@@ -485,17 +502,36 @@ export async function resolveLatestImageDigest(options: ResolveDigestOptions): P
     });
   };
 
-  // Step 1: HEAD request (prefer minimal bandwidth)
-  let activeAuthHeader = initialAuthHeader;
-  let res = await doManifestRequest('HEAD', activeAuthHeader);
+  // Get an authenticated Docker Hub token before making any anonymous registry request.
+  const dockerHubAuth = parsed.registry === 'docker.io' && options.registryCredentials?.username && options.registryCredentials.password
+    ? await exchangeBearerToken({
+        challenge: { realm: 'https://auth.docker.io/token', service: 'registry.docker.io', scope: `repository:${parsed.repository}:pull` },
+        transport: options.transport,
+        proxy: options.proxy,
+        authHeader: initialAuthHeader,
+        timeoutMs,
+        maxResponseBytes,
+        signal: options.signal,
+      })
+    : null;
+  if (dockerHubAuth && !dockerHubAuth.token && dockerHubAuth.status !== 429) {
+    throw unsupportedRegistryAuthError(parsed, dockerHubAuth.status);
+  }
+
+  let activeAuthHeader = dockerHubAuth?.token ? `Bearer ${dockerHubAuth.token}` : initialAuthHeader;
+  const authRateLimited = dockerHubAuth?.status === 429;
+  let registryHost = authRateLimited ? 'auth.docker.io' : parsed.apiHost;
+  let res = authRateLimited
+    ? { status: dockerHubAuth.status, headers: dockerHubAuth.headers, bodyText: '' }
+    : await doManifestRequest('HEAD', activeAuthHeader);
 
   // Step 2: Handle 401 WWW-Authenticate Bearer challenge
-  if (res.status === 401) {
+  if (res.status === 401 && !dockerHubAuth) {
     const wwwAuth = getHeaderCaseInsensitive(res.headers, 'www-authenticate');
     const challenge = wwwAuth ? parseWwwAuthenticateBearer(wwwAuth) : null;
 
     if (challenge) {
-      const bearerToken = await exchangeBearerToken({
+      const exchange = await exchangeBearerToken({
         challenge,
         transport: options.transport,
         proxy: options.proxy,
@@ -505,9 +541,12 @@ export async function resolveLatestImageDigest(options: ResolveDigestOptions): P
         signal: options.signal,
       });
 
-      if (bearerToken) {
-        activeAuthHeader = `Bearer ${bearerToken}`;
+      if (exchange.token) {
+        activeAuthHeader = `Bearer ${exchange.token}`;
         res = await doManifestRequest('HEAD', activeAuthHeader);
+      } else if (parsed.registry === 'docker.io' && exchange.status === 429) {
+        registryHost = new URL(challenge.realm).hostname;
+        res = { status: exchange.status, headers: exchange.headers, bodyText: '' };
       }
     } else if (parsed.registry === 'registry.fly.io' && options.flyToken && !options.registryCredentials) {
       // Fallback for Fly registry endpoints that accept direct Bearer token
@@ -538,9 +577,15 @@ export async function resolveLatestImageDigest(options: ResolveDigestOptions): P
     );
   }
   if (res.status === 429) {
+    let fallback: DockerHubFallbackDetails | undefined;
     if (parsed.registry === 'docker.io') {
-      const manifest = await lookupDockerHubTag(options, parsed.repository, tag, timeoutMs, maxResponseBytes);
-      if (manifest) return saveResult(manifest);
+      const lookup = await lookupDockerHubTag(options, parsed.repository, tag, timeoutMs, maxResponseBytes);
+      fallback = {
+        repository: parsed.repository, tag, registryHost, registryStatus: res.status,
+        fallbackHost: 'hub.docker.com', fallbackStatus: lookup.status, outcome: lookup.outcome,
+      };
+      await options.onDockerHubFallback?.(fallback);
+      if (lookup.outcome === 'resolved') return saveResult(lookup.manifest);
     }
     const retryAfter = getHeaderCaseInsensitive(res.headers, 'retry-after')?.trim();
     const retryAfterSeconds = retryAfter && /^\d+$/.test(retryAfter) ? Number(retryAfter) : undefined;
@@ -549,7 +594,7 @@ export async function resolveLatestImageDigest(options: ResolveDigestOptions): P
       'RATE_LIMITED',
       `Registry ${parsed.registry} rate limited the check for ${parsed.repository}:${tag}. ${retryHint}`,
       429,
-      { registry: parsed.registry, status: res.status, retryAfterSeconds },
+      { registry: parsed.registry, status: res.status, retryAfterSeconds, ...fallback },
     );
   }
   if (res.status < 200 || res.status >= 300) {
