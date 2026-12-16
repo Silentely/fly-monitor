@@ -1,6 +1,7 @@
 import {
   AppError,
   nowIso,
+  safeJsonParse,
   sha256Hex,
   type AccountTransport,
   type CacheProvider,
@@ -384,6 +385,48 @@ function unsupportedRegistryAuthError(parsed: ParsedImageRef, status: number): A
   );
 }
 
+type ImageManifest = Pick<ResolvedImageDigest, 'digest' | 'mediaType' | 'isMultiArch' | 'platformDigests'>;
+
+async function lookupDockerHubTag(
+  options: ResolveDigestOptions, repository: string, tag: string, timeoutMs: number, maxResponseBytes: number,
+): Promise<ImageManifest | null> {
+  const parts = repository.split('/');
+  if (parts.length !== 2 || parts.some((part) => !/^[a-z0-9][a-z0-9_.-]*$/.test(part))) return null;
+  const [namespace, name] = parts.map(encodeURIComponent);
+  const res = await options.transport.request({
+    url: `https://hub.docker.com/v2/namespaces/${namespace}/repositories/${name}/tags/${encodeURIComponent(tag)}`,
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    proxy: options.proxy,
+    signal: options.signal,
+    timeoutMs,
+    maxResponseBytes,
+  });
+  if (res.status !== 200) return null;
+
+  const metadata = safeJsonParse<{
+    name?: unknown;
+    digest?: unknown;
+    media_type?: unknown;
+    images?: Array<{ os?: string; architecture?: string; digest?: unknown } | null>;
+  } | null>(res.bodyText, null);
+  if (metadata?.name !== tag || typeof metadata.digest !== 'string') return null;
+  const digest = normalizeDigest(metadata.digest);
+  if (!digest) return null;
+
+  const mediaType = typeof metadata.media_type === 'string' ? metadata.media_type : null;
+  const isMultiArch = mediaType !== null && MULTI_ARCH_MEDIA_TYPES.has(mediaType);
+  const platformDigests = new Set<string>();
+  if (isMultiArch && Array.isArray(metadata.images)) {
+    for (const image of metadata.images) {
+      if (!image?.os || image.os === 'unknown' || !image.architecture || image.architecture === 'unknown') continue;
+      const platformDigest = typeof image.digest === 'string' ? normalizeDigest(image.digest) : null;
+      if (platformDigest) platformDigests.add(platformDigest);
+    }
+  }
+  return { digest, mediaType, isMultiArch, platformDigests: [...platformDigests] };
+}
+
 /**
  * Resolve the current digest for an OCI/Docker image tag using Registry HTTP API v2.
  * Supports registry.fly.io, ghcr.io, docker.io, and generic OCI registries, including
@@ -400,6 +443,15 @@ export async function resolveLatestImageDigest(options: ResolveDigestOptions): P
       return { ...cached, cached: true };
     }
   }
+
+  const saveResult = async (manifest: ImageManifest): Promise<ResolvedImageDigest> => {
+    const result = { ...manifest, registry: parsed.registry, repository: parsed.repository, tag, checkedAt: nowIso() };
+    if (options.cache) {
+      const ttl = Math.max(5, Math.min(300, options.cacheTtlSec ?? DEFAULT_CACHE_TTL_SEC));
+      await options.cache.set(cacheKey, result, ttl);
+    }
+    return { ...result, cached: false };
+  };
 
   const timeoutMs = Math.max(2_000, Math.min(30_000, options.timeoutMs ?? DEFAULT_TIMEOUT_MS));
   const maxResponseBytes = Math.min(
@@ -485,6 +537,21 @@ export async function resolveLatestImageDigest(options: ResolveDigestOptions): P
       { registry: parsed.registry, repository: parsed.repository, tag },
     );
   }
+  if (res.status === 429) {
+    if (parsed.registry === 'docker.io') {
+      const manifest = await lookupDockerHubTag(options, parsed.repository, tag, timeoutMs, maxResponseBytes);
+      if (manifest) return saveResult(manifest);
+    }
+    const retryAfter = getHeaderCaseInsensitive(res.headers, 'retry-after')?.trim();
+    const retryAfterSeconds = retryAfter && /^\d+$/.test(retryAfter) ? Number(retryAfter) : undefined;
+    const retryHint = retryAfterSeconds === undefined ? 'Try again later.' : `Try again in ${retryAfterSeconds} seconds.`;
+    throw new AppError(
+      'RATE_LIMITED',
+      `Registry ${parsed.registry} rate limited the check for ${parsed.repository}:${tag}. ${retryHint}`,
+      429,
+      { registry: parsed.registry, status: res.status, retryAfterSeconds },
+    );
+  }
   if (res.status < 200 || res.status >= 300) {
     throw new AppError(
       'UPSTREAM_ERROR',
@@ -533,23 +600,7 @@ export async function resolveLatestImageDigest(options: ResolveDigestOptions): P
     }
   }
 
-  const result: Omit<ResolvedImageDigest, 'cached'> = {
-    registry: parsed.registry,
-    repository: parsed.repository,
-    tag,
-    digest,
-    mediaType: contentType,
-    isMultiArch,
-    platformDigests,
-    checkedAt: nowIso(),
-  };
-
-  if (options.cache) {
-    const ttl = Math.max(5, Math.min(300, options.cacheTtlSec ?? DEFAULT_CACHE_TTL_SEC));
-    await options.cache.set(cacheKey, result, ttl);
-  }
-
-  return { ...result, cached: false };
+  return saveResult({ digest, mediaType: contentType, isMultiArch, platformDigests });
 }
 
 /**

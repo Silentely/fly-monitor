@@ -7,7 +7,7 @@ async (page) => {
   const appRow = (name) => ({
     id: name, account_id: 'account-' + name, org_slug: 'test', app_name: name,
     status: 'running', machine_count: 0, running_machine_count: 0,
-    current_image: name + ':current', regions: [],
+    current_image: `docker-hub-mirror.fly.io/sample/${name}${name === 'beta' ? ':dev' : ''}@sha256:${'a'.repeat(64)}`, regions: [],
   });
   await page.addInitScript(() => {
     const fetchOriginal = window.fetch.bind(window);
@@ -66,9 +66,11 @@ async (page) => {
   await release('beta', detail('beta'));
   await release('alpha', detail('alpha'));
   assert(await page.getByRole('heading', { name: 'beta', exact: true }).isVisible(), 'Late alpha detail replaced beta');
+  assert((await page.locator('.drawer-subtitle').textContent()) === 'test · docker-hub-mirror.fly.io/sample/beta:dev', 'Tagged image subtitle should omit its digest');
 
   await row('alpha').click();
   await release('alpha', detail('alpha'));
+  assert((await page.locator('.drawer-subtitle').textContent()) === 'test · docker-hub-mirror.fly.io/sample/alpha', 'Digest-only image subtitle should show the repository');
   await tab().click();
   await waitFor('alpha/deployments');
   await row('beta').click();

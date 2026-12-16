@@ -67,6 +67,44 @@ describe('parseImageReference & buildPinnedImageRef', () => {
 });
 
 describe('resolveLatestImageDigest (Registry HTTP v2)', () => {
+  it.each([200, 429])('checks the same Docker Hub tag through the Hub API after a registry 429 (Hub HTTP %s)', async (hubStatus) => {
+    const requests: string[] = [];
+    const transport: AccountTransport = {
+      supportedProtocols: ['direct'],
+      async request(req) {
+        requests.push(req.url);
+        if (req.url.startsWith('https://registry-1.docker.io/')) {
+          return { status: 429, statusText: 'Too Many Requests', headers: { 'Retry-After': '120' }, bodyText: '', latencyMs: 1 };
+        }
+        expect(req.headers?.Authorization).toBeUndefined();
+        return {
+          status: hubStatus,
+          statusText: '',
+          headers: {},
+          bodyText: JSON.stringify({
+            name: 'dev', digest: DIGEST_NEW, media_type: 'application/vnd.oci.image.index.v1+json',
+            images: [
+              { architecture: 'amd64', os: 'linux', digest: DIGEST_AMD64 },
+              { architecture: 'unknown', os: 'unknown', digest: DIGEST_ATTEST },
+            ],
+          }),
+          latencyMs: 1,
+        };
+      },
+      async testProxy() { return { ok: true, latencyMs: 1 }; },
+    };
+    const result = resolveLatestImageDigest({ image: 'docker.io/acme/web:dev', transport, registryCredentials: { token: 'registry-token' } });
+    if (hubStatus === 200) {
+      await expect(result).resolves.toMatchObject({ tag: 'dev', digest: DIGEST_NEW, isMultiArch: true, platformDigests: [DIGEST_AMD64] });
+    } else {
+      await expect(result).rejects.toMatchObject({ code: 'RATE_LIMITED', statusCode: 429, details: { retryAfterSeconds: 120 } });
+    }
+    expect(requests).toEqual([
+      'https://registry-1.docker.io/v2/acme/web/manifests/dev',
+      'https://hub.docker.com/v2/namespaces/acme/repositories/web/tags/dev',
+    ]);
+  });
+
   it('authenticates registry.fly.io with Fly token and never leaks Fly token to other registries', async () => {
     const seenAuthByHost = new Map<string, string | undefined>();
     const transport: AccountTransport = {

@@ -83,8 +83,9 @@ export function AppDetailDrawer({
   onRemoteDeployAction: (deploymentId: string, action: 'retry' | 'cancel') => void;
 }) {
   const title = detail ? detail.app.app_name : (selectedApp ?? '');
+  const imageName = detail?.app.current_image?.split('@', 1)[0];
   const subtitle = detail
-    ? `${detail.app.org_slug} · ${detail.app.current_image || t(locale, 'appsNoImage')}`
+    ? `${detail.app.org_slug} · ${imageName || t(locale, 'appsNoImage')}`
     : t(locale, 'loading');
 
   return (
