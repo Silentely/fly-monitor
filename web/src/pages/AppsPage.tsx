@@ -6,6 +6,7 @@ import { getSearchParam, isTestHarnessPath, updateSearchParams } from '../lib/ro
 import { Modal, StatusBadge, TableSkeletonRows, useConfirm, useToast } from '../components/ui';
 import { AppDetailDrawer } from '../components/apps/AppDetailDrawer';
 import {
+  formatImageTagLabel,
   getAppStatusTone,
   type AccountOpt,
   type AppDetailData,
@@ -507,10 +508,10 @@ export function AppsPage({ locale }: { locale: Locale }) {
     await confirm({
       tone: 'warn',
       title: t(locale, 'appsPullLatestBtn'),
-      description: t(locale, 'appsPullLatestConfirm', { app: detail.app.app_name, image: currentImage }),
+      description: t(locale, 'appsPullLatestConfirm'),
       details: [
         { label: t(locale, 'appsColApp'), value: detail.app.app_name, mono: true },
-        { label: 'Image', value: currentImage, mono: true },
+        { label: t(locale, 'appsPullLatestImageTag'), value: formatImageTagLabel(currentImage, locale), mono: true },
       ],
       confirmText: t(locale, 'appsPullLatestBtn'),
       cancelText: t(locale, 'cancel'),

@@ -7,7 +7,7 @@ import { AppLogsTab } from './AppLogsTab';
 import { AppNetworkingTab } from './AppNetworkingTab';
 import { AppSecretsTab } from './AppSecretsTab';
 import { MachinesTab } from './MachinesTab';
-import type { AppDetailData, AppSubTab, LogEntry, MachineRow } from './types';
+import { formatImageTagLabel, type AppDetailData, type AppSubTab, type LogEntry, type MachineRow } from './types';
 
 export function AppDetailDrawer({
   open,
@@ -83,9 +83,8 @@ export function AppDetailDrawer({
   onRemoteDeployAction: (deploymentId: string, action: 'retry' | 'cancel') => void;
 }) {
   const title = detail ? detail.app.app_name : (selectedApp ?? '');
-  const imageName = detail?.app.current_image?.split('@', 1)[0];
   const subtitle = detail
-    ? `${detail.app.org_slug} · ${imageName || t(locale, 'appsNoImage')}`
+    ? `${detail.app.org_slug} · ${formatImageTagLabel(detail.app.current_image, locale) || t(locale, 'appsNoImage')}`
     : t(locale, 'loading');
 
   return (

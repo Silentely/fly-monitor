@@ -6,7 +6,7 @@ async (page) => {
   };
   const appRow = (name) => ({
     id: name, account_id: 'account-' + name, org_slug: 'test', app_name: name,
-    status: 'running', machine_count: 0, running_machine_count: 0,
+    status: 'running', machine_count: 1, running_machine_count: 1,
     current_image: `docker-hub-mirror.fly.io/sample/${name}${name === 'beta' ? ':dev' : ''}@sha256:${'a'.repeat(64)}`, regions: [],
   });
   await page.addInitScript(() => {
@@ -39,7 +39,18 @@ async (page) => {
     }, { key, body });
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   };
-  const detail = (name) => ({ app: appRow(name), machines: [], volumes: [], deployments: [] });
+  const detail = (name) => ({
+    app: appRow(name),
+    machines: [{ machine_id: `${name}-machine`, name, state: 'started', region: 'iad', health_status: 'passing' }],
+    volumes: [], deployments: [],
+  });
+  const verifyPullDialog = async (imageLabel) => {
+    await page.getByRole('button', { name: 'Pull Latest Image & Redeploy', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Pull Latest Image & Redeploy' });
+    assert(!(await dialog.textContent()).includes('@sha256:'), 'Pull confirmation should omit the digest');
+    assert(await dialog.getByText(imageLabel, { exact: true }).isVisible(), 'Pull confirmation should show the image tag');
+    await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+  };
   const row = (name) => page.getByRole('row').filter({ hasText: name });
   const tab = () => page.getByRole('button', { name: /^(Deployments|部署记录)/ });
   const origin = 'http://127.0.0.1:45271';
@@ -51,12 +62,13 @@ async (page) => {
       window.$RefreshReg$ = () => {};
       window.$RefreshSig$ = () => type => type;
       window.__vite_plugin_react_preamble_installed__ = true;
-      const [{default: React}, {default: ReactDOM}, {AppsPage}] = await Promise.all([
+      const [{default: React}, {default: ReactDOM}, {AppsPage}, {ConfirmProvider}] = await Promise.all([
         import('/node_modules/.vite/deps/react.js'),
         import('/node_modules/.vite/deps/react-dom_client.js'),
-        import('/src/pages/AppsPage.tsx')
+        import('/src/pages/AppsPage.tsx'),
+        import('/src/components/ui/ConfirmDialog.tsx')
       ]);
-      ReactDOM.createRoot(document.querySelector('#root')).render(React.createElement(AppsPage, {locale: 'en'}));
+      ReactDOM.createRoot(document.querySelector('#root')).render(React.createElement(ConfirmProvider, null, React.createElement(AppsPage, {locale: 'en'})));
     </script>`,
   }));
   await page.goto(origin + '/__apps-regression');
@@ -67,10 +79,12 @@ async (page) => {
   await release('alpha', detail('alpha'));
   assert(await page.getByRole('heading', { name: 'beta', exact: true }).isVisible(), 'Late alpha detail replaced beta');
   assert((await page.locator('.drawer-subtitle').textContent()) === 'test · docker-hub-mirror.fly.io/sample/beta:dev', 'Tagged image subtitle should omit its digest');
+  await verifyPullDialog('docker-hub-mirror.fly.io/sample/beta:dev');
 
   await row('alpha').click();
   await release('alpha', detail('alpha'));
-  assert((await page.locator('.drawer-subtitle').textContent()) === 'test · docker-hub-mirror.fly.io/sample/alpha', 'Digest-only image subtitle should show the repository');
+  assert((await page.locator('.drawer-subtitle').textContent()) === 'test · docker-hub-mirror.fly.io/sample/alpha:latest (default)', 'Digest-only image subtitle should show the default tag');
+  await verifyPullDialog('docker-hub-mirror.fly.io/sample/alpha:latest (default)');
   await tab().click();
   await waitFor('alpha/deployments');
   await row('beta').click();

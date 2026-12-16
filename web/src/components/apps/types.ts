@@ -1,4 +1,4 @@
-import type { Locale } from '../../lib/i18n';
+import { t, type Locale } from '../../lib/i18n';
 
 export interface AppRow {
   id: string;
@@ -59,6 +59,13 @@ export interface LogEntry {
 }
 
 export type AppSubTab = 'machines' | 'volumes' | 'networking' | 'logs' | 'deploy' | 'secrets';
+
+export function formatImageTagLabel(image: string | null | undefined, locale: Locale): string {
+  const name = image?.trim().split('@', 1)[0] ?? '';
+  return name && name.lastIndexOf(':') <= name.lastIndexOf('/')
+    ? t(locale, 'appsImageDefaultTag', { image: name })
+    : name;
+}
 
 export function getAppStatusTone(app: Pick<AppRow, 'status' | 'running_machine_count'>): 'ok' | 'err' | 'info' | 'neutral' {
   if (app.status === 'running') return 'ok';
