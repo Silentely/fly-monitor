@@ -425,8 +425,8 @@ export class ImageUpdateService {
     }
     const { client } = await this.accounts.createFlyClient(accountId);
     await assertNoActiveDeployment(db, client, accountId, appName, params.replace);
-    const prevApp = await db.queryOne<{ current_image: string | null; current_digest: string | null }>(
-      'SELECT current_image, current_digest FROM apps_snapshot WHERE account_id = ? AND app_name = ? LIMIT 1',
+    const prevApp = await db.queryOne<{ current_image: string | null; current_digest: string | null; image_update_tag: string | null }>(
+      'SELECT current_image, current_digest, image_update_tag FROM apps_snapshot WHERE account_id = ? AND app_name = ? LIMIT 1',
       [accountId, appName],
     );
 
@@ -448,10 +448,12 @@ export class ImageUpdateService {
       );
     }
 
-    const imageToCheck = existing?.image_ref ?? recoverImageTag(
+    const recordedImage = existing?.image_ref ?? recoverImageTag(
       currentImage, firstMachine.image_ref, prevApp?.current_image, prevApp?.current_digest,
     );
-    const parsed = parseImageReference(imageToCheck);
+    const parsed = parseImageReference(recordedImage);
+    const configuredTag = existing ? null : prevApp?.image_update_tag;
+    const imageToCheck = configuredTag ? `${parsed.repositoryRef}:${configuredTag}` : recordedImage;
 
     // Only the upstream Machine can confirm that its previous update took effect.
     const machineDigests: Array<string | null> = machines.map((m) => {
@@ -490,7 +492,7 @@ export class ImageUpdateService {
         });
       })());
 
-    if (resolved.registry !== parsed.registry || resolved.repository !== parsed.repository || resolved.tag !== (parsed.tag ?? 'latest')) {
+    if (resolved.registry !== parsed.registry || resolved.repository !== parsed.repository || resolved.tag !== (configuredTag ?? parsed.tag)) {
       throw new AppError('CONFLICT', 'The configured image or tag changed during the update check. Try again.', 409);
     }
 
@@ -727,9 +729,10 @@ export class ImageUpdateService {
       app_name: string;
       current_image: string | null;
       current_digest: string | null;
+      image_update_tag: string | null;
       running_machine_count: number;
     }>(
-      `SELECT s.id, s.account_id, s.app_name, s.current_image, s.current_digest, s.running_machine_count
+      `SELECT s.id, s.account_id, s.app_name, s.current_image, s.current_digest, s.image_update_tag, s.running_machine_count
        FROM apps_snapshot s
        JOIN accounts a ON a.id = s.account_id
        WHERE a.enabled = 1 AND s.id > ?
@@ -801,7 +804,7 @@ export class ImageUpdateService {
         }
 
         const resolved = await resolveLatestImageDigest({
-          image: currentImage,
+          image: app.image_update_tag ? `${parsed.repositoryRef}:${app.image_update_tag}` : currentImage,
           transport: this.runtime.transport,
           proxy: authCtx.proxy,
           cache: this.runtime.cache,

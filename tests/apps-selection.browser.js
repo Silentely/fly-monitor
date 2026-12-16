@@ -21,8 +21,16 @@ async (page) => {
       return new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json' } });
     };
   });
+  let savedUpdateTag;
   await page.route('**/api/v1/**', async (route) => {
     const path = new URL(route.request().url()).pathname;
+    if (path === '/api/v1/apps/alpha/image-update-tag' && route.request().method() === 'PUT') {
+      const body = route.request().postDataJSON();
+      assert(body.accountId === 'account-alpha', 'The update tag must target the selected account');
+      savedUpdateTag = body.tag;
+      await route.fulfill({ json: { imageUpdateTag: body.tag } });
+      return;
+    }
     const bodies = {
       '/api/v1/auth/status': { initialized: true, authenticated: true, user: { username: 'test', role: 'admin' } },
       '/api/v1/apps': { items: [appRow('alpha'), appRow('beta')] },
@@ -45,7 +53,7 @@ async (page) => {
     volumes: [], deployments: [],
   });
   const verifyPullDialog = async (imageLabel) => {
-    await page.getByRole('button', { name: 'Pull Latest Image & Redeploy', exact: true }).click();
+    await page.getByRole('button', { name: 'Pull Latest Image & Redeploy', exact: true }).first().click();
     const dialog = page.getByRole('dialog', { name: 'Pull Latest Image & Redeploy' });
     assert(!(await dialog.textContent()).includes('@sha256:'), 'Pull confirmation should omit the digest');
     assert(await dialog.getByText(imageLabel, { exact: true }).isVisible(), 'Pull confirmation should show the image tag');
@@ -83,10 +91,15 @@ async (page) => {
 
   await row('alpha').click();
   await release('alpha', detail('alpha'));
-  assert((await page.locator('.drawer-subtitle').textContent()) === 'test · docker-hub-mirror.fly.io/sample/alpha:latest (default)', 'Digest-only image subtitle should show the default tag');
-  await verifyPullDialog('docker-hub-mirror.fly.io/sample/alpha:latest (default)');
+  assert((await page.locator('.drawer-subtitle').textContent()) === 'test · docker-hub-mirror.fly.io/sample/alpha (no tag recorded)', 'Digest-only image subtitle should show that no tag is recorded');
+  await verifyPullDialog('docker-hub-mirror.fly.io/sample/alpha (no tag recorded)');
   await tab().click();
   await waitFor('alpha/deployments');
+  await page.getByLabel('Image update tag', { exact: true }).fill('latest');
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await page.getByRole('button', { name: 'Save', exact: true }).waitFor();
+  assert(savedUpdateTag === 'latest', 'The tag should be saved through the settings API');
+  await verifyPullDialog('docker-hub-mirror.fly.io/sample/alpha:latest');
   await row('beta').click();
   await release('beta', detail('beta'));
   await tab().click();

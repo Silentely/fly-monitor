@@ -26,7 +26,7 @@ import {
   validateAndNormalizeImageCheckRuleInput,
   type ImageCheckRuleRow,
 } from './image-update.js';
-import { parseImageReference, type RegistryCredentials } from './registry.js';
+import { isValidImageTag, parseImageReference, type RegistryCredentials } from './registry.js';
 import { assertNoActiveDeployment, reconcileSourceDeployments, remoteDeploymentFields, type LocalSourceDeployment } from './deployment-state.js';
 
 const SESSION_COOKIE = 'fm_session';
@@ -776,6 +776,32 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
       volumes,
       deployments,
     });
+  });
+
+  app.put('/api/v1/apps/:appName/image-update-tag', async (c) => {
+    const user = requireRole(['admin', 'operator'])(c.get('user'));
+    const appName = c.req.param('appName');
+    const body = await c.req.json<{ accountId?: unknown; tag?: unknown }>();
+    const tag = typeof body?.tag === 'string' ? body.tag.trim() : body?.tag;
+    if (tag !== null && (typeof tag !== 'string' || !isValidImageTag(tag))) {
+      throw new AppError('BAD_REQUEST', 'Specify a valid image tag, such as latest or dev, or null to clear it.', 400);
+    }
+
+    if (body.accountId !== undefined && typeof body.accountId !== 'string') {
+      throw new AppError('BAD_REQUEST', 'accountId must be a string.', 400);
+    }
+    const accountId = await resolveAppAccountId(appName, body.accountId);
+    const saved = await runtime.db.execute(
+      'UPDATE apps_snapshot SET image_update_tag = ? WHERE account_id = ? AND app_name = ?',
+      [tag, accountId, appName],
+    );
+    if (saved.changes === 0) throw new AppError('NOT_FOUND', `App "${appName}" not found in local snapshots`, 404);
+
+    await auth.writeAudit({
+      actor: user, action: 'app.image_update_tag', resourceType: 'app', resourceId: appName, accountId,
+      details: { tag },
+    });
+    return c.json({ imageUpdateTag: tag });
   });
 
   const ALLOWED_MACHINE_ACTIONS = new Set(['start', 'stop', 'restart', 'suspend', 'cordon', 'uncordon']);

@@ -8,6 +8,8 @@ import type { DeploymentRow } from './types';
 export function AppDeployTab({
   locale,
   currentImage,
+  imageUpdateTag,
+  onSaveImageUpdateTag,
   hasMachines,
   deployImage,
   deployRef,
@@ -25,6 +27,8 @@ export function AppDeployTab({
 }: {
   locale: Locale;
   currentImage: string | null;
+  imageUpdateTag?: string | null;
+  onSaveImageUpdateTag: (tag: string) => void;
   hasMachines: boolean;
   deployImage: string;
   deployRef: string;
@@ -44,8 +48,37 @@ export function AppDeployTab({
   onTriggerRollback: (targetImage: string) => void;
   onRemoteDeployAction: (deploymentId: string, action: 'retry' | 'cancel') => void;
 }) {
+  const tagInputId = React.useId();
+  const savingTag = busyAction === 'image-update-tag';
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <form
+        key={imageUpdateTag ?? ''}
+        onSubmit={(event) => {
+          event.preventDefault();
+          onSaveImageUpdateTag(String(new FormData(event.currentTarget).get('tag') ?? ''));
+        }}
+      >
+        <div className="field">
+          <label htmlFor={tagInputId}>{t(locale, 'appsImageUpdateTagLabel')}</label>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <input
+              id={tagInputId}
+              name="tag"
+              className="input mono"
+              style={{ minWidth: 0 }}
+              aria-describedby={`${tagInputId}-hint`}
+              defaultValue={imageUpdateTag ?? ''}
+              maxLength={128}
+              disabled={savingTag || pullingLatest}
+            />
+            <button type="submit" className="btn" disabled={savingTag || pullingLatest}>
+              {savingTag ? t(locale, 'submitting') : t(locale, 'save')}
+            </button>
+          </div>
+          <small id={`${tagInputId}-hint`}>{t(locale, 'appsImageUpdateTagHint')}</small>
+        </div>
+      </form>
       <p style={{ fontSize: 12, color: 'var(--text-secondary)', margin: 0 }}>{t(locale, 'appsDeployModeHint')}</p>
       <form onSubmit={onTriggerDeploy} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
         <div className="form-grid">
@@ -76,7 +109,7 @@ export function AppDeployTab({
             type="button"
             className="btn"
             onClick={onTriggerPullLatest}
-            disabled={pullingLatest || !currentImage || !hasMachines}
+            disabled={pullingLatest || savingTag || !currentImage || !hasMachines}
             title={!currentImage || !hasMachines ? t(locale, 'appsPullLatestDisabledHint') : t(locale, 'appsPullLatestBtn')}
           >
             <RefreshCw size={13} className={pullingLatest ? 'icon-spin' : ''} />{' '}

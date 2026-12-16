@@ -20,6 +20,7 @@ export function AppDetailDrawer({
   busyAction,
   pullingLatest,
   onPullLatest,
+  onSaveImageUpdateTag,
   onDeleteApp,
   onMachineAction,
   onCloneMachine,
@@ -54,6 +55,7 @@ export function AppDetailDrawer({
   busyAction: string | null;
   pullingLatest: boolean;
   onPullLatest: () => void;
+  onSaveImageUpdateTag: (tag: string) => void;
   onDeleteApp: () => void;
   onMachineAction: (m: MachineRow, action: 'start' | 'stop' | 'restart' | 'suspend' | 'cordon' | 'uncordon') => void;
   onCloneMachine: (m: MachineRow) => void;
@@ -102,7 +104,7 @@ export function AppDetailDrawer({
               type="button"
               className="btn btn-sm btn-primary"
               onClick={onPullLatest}
-              disabled={pullingLatest || !detail.app.current_image || detail.machines.length === 0}
+              disabled={pullingLatest || busyAction === 'image-update-tag' || !detail.app.current_image || detail.machines.length === 0}
               title={
                 !detail.app.current_image || detail.machines.length === 0
                   ? t(locale, 'appsPullLatestDisabledHint')
@@ -267,6 +269,8 @@ export function AppDetailDrawer({
             <AppDeployTab
               locale={locale}
               currentImage={detail.app.current_image}
+              imageUpdateTag={detail.app.image_update_tag}
+              onSaveImageUpdateTag={onSaveImageUpdateTag}
               hasMachines={detail.machines.length > 0}
               deployImage={deployImage}
               deployRef={deployRef}

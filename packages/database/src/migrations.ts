@@ -4,9 +4,10 @@ export interface Migration {
   version: string;
   name: string;
   sql: string;
+  singleStatement?: boolean;
 }
 
-export const LATEST_SCHEMA_VERSION = '0007';
+export const LATEST_SCHEMA_VERSION = '0008';
 
 export const MIGRATIONS: Migration[] = [
   {
@@ -456,6 +457,12 @@ WHERE app_snapshot_id NOT IN (SELECT id FROM apps_snapshot);
 DELETE FROM volumes_snapshot
 WHERE app_name NOT IN (SELECT app_name FROM apps_snapshot);`,
   },
+  {
+    version: '0008',
+    name: 'app_image_update_tag',
+    sql: 'ALTER TABLE apps_snapshot ADD COLUMN image_update_tag TEXT;',
+    singleStatement: true,
+  },
 ];
 
 export async function runMigrations(db: DatabaseProvider): Promise<{ applied: string[]; currentVersion: string }> {
@@ -469,11 +476,16 @@ export async function runMigrations(db: DatabaseProvider): Promise<{ applied: st
 
   for (const migration of MIGRATIONS) {
     if (appliedSet.has(migration.version)) continue;
-    await db.execRaw(migration.sql);
-    await db.execute('INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (?, ?)', [
-      migration.version,
-      migration.name,
-    ]);
+    const record = {
+      sql: 'INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (?, ?)',
+      params: [migration.version, migration.name],
+    };
+    if (migration.singleStatement) {
+      await db.batch([{ sql: migration.sql }, record]);
+    } else {
+      await db.execRaw(migration.sql);
+      await db.execute(record.sql, record.params);
+    }
     newlyApplied.push(migration.version);
   }
 

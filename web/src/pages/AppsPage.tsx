@@ -501,8 +501,27 @@ export function AppsPage({ locale }: { locale: Locale }) {
     });
   };
 
+  const saveImageUpdateTag = async (tag: string) => {
+    const current = selection.current;
+    if (!current || pullingLatest || busyAction === 'image-update-tag') return;
+    setBusyAction('image-update-tag');
+    try {
+      const result = await apiRequest<{ imageUpdateTag: string | null }>(
+        `/api/v1/apps/${encodeURIComponent(current.name)}/image-update-tag`,
+        { method: 'PUT', body: { accountId: current.accountId, tag: tag.trim() || null } },
+      );
+      if (selection.current !== current) return;
+      setDetail((previous) => previous ? { ...previous, app: { ...previous.app, image_update_tag: result.imageUpdateTag } } : previous);
+      toast.success(t(locale, 'appsImageUpdateTagSaved'));
+    } catch (err) {
+      if (selection.current === current) toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction((previous) => previous === 'image-update-tag' ? null : previous);
+    }
+  };
+
   const triggerPullLatest = async () => {
-    if (!detail || pullingLatest) return;
+    if (!detail || pullingLatest || busyAction === 'image-update-tag') return;
     const currentImage = detail.app.current_image?.trim();
     if (!currentImage || detail.machines.length === 0) return;
     await confirm({
@@ -511,7 +530,7 @@ export function AppsPage({ locale }: { locale: Locale }) {
       description: t(locale, 'appsPullLatestConfirm'),
       details: [
         { label: t(locale, 'appsColApp'), value: detail.app.app_name, mono: true },
-        { label: t(locale, 'appsPullLatestImageTag'), value: formatImageTagLabel(currentImage, locale), mono: true },
+        { label: t(locale, 'appsPullLatestImageTag'), value: formatImageTagLabel(currentImage, locale, detail.app.image_update_tag), mono: true },
       ],
       confirmText: t(locale, 'appsPullLatestBtn'),
       cancelText: t(locale, 'cancel'),
@@ -876,6 +895,7 @@ export function AppsPage({ locale }: { locale: Locale }) {
         busyAction={busyAction}
         pullingLatest={pullingLatest}
         onPullLatest={() => void triggerPullLatest()}
+        onSaveImageUpdateTag={(tag) => void saveImageUpdateTag(tag)}
         onDeleteApp={() => void handleDeleteApp()}
         onMachineAction={(m, act) => void machineAction(m, act)}
         onCloneMachine={(m) => void cloneMachine(m)}

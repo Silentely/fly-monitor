@@ -10,6 +10,7 @@ export interface AppRow {
   machine_count: number;
   running_machine_count: number;
   current_image: string | null;
+  image_update_tag?: string | null;
   regions: string[];
   last_synced_at: string;
 }
@@ -60,11 +61,13 @@ export interface LogEntry {
 
 export type AppSubTab = 'machines' | 'volumes' | 'networking' | 'logs' | 'deploy' | 'secrets';
 
-export function formatImageTagLabel(image: string | null | undefined, locale: Locale): string {
+export function formatImageTagLabel(image: string | null | undefined, locale: Locale, updateTag?: string | null): string {
   const name = image?.trim().split('@', 1)[0] ?? '';
-  return name && name.lastIndexOf(':') <= name.lastIndexOf('/')
-    ? t(locale, 'appsImageDefaultTag', { image: name })
-    : name;
+  if (!name) return '';
+  const tagOffset = name.lastIndexOf(':');
+  const hasTag = tagOffset > name.lastIndexOf('/');
+  if (updateTag) return `${hasTag ? name.slice(0, tagOffset) : name}:${updateTag}`;
+  return hasTag ? name : t(locale, 'appsImageNoTag', { image: name });
 }
 
 export function getAppStatusTone(app: Pick<AppRow, 'status' | 'running_machine_count'>): 'ok' | 'err' | 'info' | 'neutral' {

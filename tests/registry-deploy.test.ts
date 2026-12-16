@@ -50,10 +50,10 @@ describe('parseImageReference & buildPinnedImageRef', () => {
     expect(official.repository).toBe('library/nginx');
     expect(official.tag).toBe('1.27');
 
-    const defaultTag = parseImageReference('user/web');
-    expect(defaultTag.registry).toBe('docker.io');
-    expect(defaultTag.repository).toBe('user/web');
-    expect(defaultTag.tag).toBe('latest');
+    const untagged = parseImageReference('user/web');
+    expect(untagged.registry).toBe('docker.io');
+    expect(untagged.repository).toBe('user/web');
+    expect(untagged.tag).toBeNull();
   });
 
   it('rejects private/SSRF registry hosts and reports digest-only refs without tag', () => {
@@ -594,8 +594,43 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
     body: JSON.stringify({ accountId, ...body }),
   });
 
-  it.each([['', 'latest'], [':dev', 'dev']])('uses Fly remote image resolution first for %s', async (configuredTag, tag) => {
-    liveMachineImages.set('m_001', `docker-hub-mirror.fly.io/org/relay${configuredTag}@${DIGEST_OLD}`);
+  const saveUpdateTag = (tag: string | null, selectedAccountId = accountId) => app.request('/api/v1/apps/relay-api/image-update-tag', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ accountId: selectedAccountId, tag }),
+  });
+
+  it('saves a tag for a digest-only app and uses it after sync without updating on save', async () => {
+    const currentImage = `docker-hub-mirror.fly.io/org/relay@${DIGEST_OLD}`;
+    liveMachineImages.set('m_001', currentImage);
+    await sync.syncAccount(accountId);
+    expect((await saveUpdateTag('latest', 'other-account')).status).toBe(404);
+    expect((await saveUpdateTag('docker.io/another/repository:dev')).status).toBe(400);
+    const saved = await saveUpdateTag(' latest ');
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toEqual({ imageUpdateTag: 'latest' });
+    expect(flyImageLookups).toEqual([]);
+    expect(machineUpdateCalls).toEqual([]);
+
+    await sync.syncAccount(accountId);
+    const detail = await app.request(`/api/v1/apps/relay-api?accountId=${accountId}`, { headers: { Cookie: cookie } });
+    expect(await detail.json()).toMatchObject({ app: { current_image: currentImage, image_update_tag: 'latest' } });
+
+    flyResolvedDigest = DIGEST_OLD;
+    const same = await deploy({ deployType: 'pull_latest' });
+    expect(same.status).toBe(200);
+    expect(await same.json()).toMatchObject({ updated: false });
+    expect(flyImageLookups).toEqual(['docker.io/org/relay:latest']);
+    expect(machineUpdateCalls).toEqual([]);
+
+    const cleared = await saveUpdateTag(null);
+    expect(await cleared.json()).toEqual({ imageUpdateTag: null });
+    expect((await deploy({ deployType: 'pull_latest' })).status).toBe(422);
+    expect(flyImageLookups).toEqual(['docker.io/org/relay:latest']);
+  });
+
+  it.each(['latest', 'dev'])('uses Fly remote image resolution first for %s', async (tag) => {
+    liveMachineImages.set('m_001', `docker-hub-mirror.fly.io/org/relay:${tag}@${DIGEST_OLD}`);
     flyResolvedDigest = DIGEST_NEW;
     dockerHubRateLimited = true;
 
@@ -604,6 +639,21 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
     expect(flyImageLookups).toEqual([`docker.io/org/relay:${tag}`]);
     expect(manifestPaths).toEqual([]);
     expect(machineUpdateCalls).toEqual([{ machineId: 'm_001', image: `docker-hub-mirror.fly.io/org/relay:${tag}@${DIGEST_NEW}` }]);
+  });
+
+  it.each(['', `@${DIGEST_OLD}`])('rejects an untagged image %s before looking up a registry', async (suffix) => {
+    liveMachineImages.set('m_001', `docker-hub-mirror.fly.io/org/relay${suffix}`);
+    await db.execute('UPDATE apps_snapshot SET current_image = ? WHERE app_name = ?', ['docker.io/org/relay', 'relay-api']);
+    flyResolvedDigest = DIGEST_NEW;
+
+    const res = await deploy({ deployType: 'pull_latest' });
+    expect(res.status).toBe(422);
+    expect(await res.json()).toMatchObject({ error: {
+      code: 'UNSUPPORTED_CAPABILITY', message: expect.stringContaining('No image tag is recorded'),
+    } });
+    expect(flyImageLookups).toEqual([]);
+    expect(manifestPaths).toEqual([]);
+    expect(machineUpdateCalls).toEqual([]);
   });
 
   it('does not redeploy when Fly resolves to the running digest even if config pins an image index', async () => {
@@ -636,7 +686,7 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
     runtime.dockerHubCredentials = { username: 'hub-user', password: 'hub-read-token' };
     dockerHubRateLimited = true;
     remoteDigest = DIGEST_NEW;
-    liveMachineImages.set('m_001', `docker-hub-mirror.fly.io/org/relay@${DIGEST_OLD}`);
+    liveMachineImages.set('m_001', `docker-hub-mirror.fly.io/org/relay:latest@${DIGEST_OLD}`);
 
     const res = await deploy({ deployType: 'pull_latest' });
     expect(res.status).toBe(201);
@@ -645,7 +695,7 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
   });
 
   it.each([
-    { configTag: '', flyTag: undefined, expectedTag: 'latest' },
+    { configTag: ':latest', flyTag: undefined, expectedTag: 'latest' },
     { configTag: '', flyTag: 'dev', expectedTag: 'dev' },
     { configTag: ':stable', flyTag: 'dev', expectedTag: 'stable' },
   ])('resolves a mirrored image through Docker Hub using $expectedTag', async ({ configTag, flyTag, expectedTag }) => {
@@ -681,12 +731,17 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
     expect(machineUpdateCalls).toEqual([]);
   });
 
-  it('uses the synchronized Machine tag in an automatic rolling update', async () => {
+  it.each([
+    { tag: 'dev', machineTag: 'dev', configuredTag: null },
+    { tag: 'dev', machineTag: 'latest', configuredTag: 'dev' },
+    { tag: null, machineTag: undefined, configuredTag: null },
+  ])('uses the selected tag in automatic rolling updates ($tag, configured $configuredTag)', async ({ tag, machineTag, configuredTag }) => {
     runtime.dockerHubCredentials = { username: 'hub-user', password: 'hub-read-token' };
     dockerHubRateLimited = true;
     liveMachineImages.set('m_001', `docker-hub-mirror.fly.io/org/relay@${DIGEST_OLD}`);
-    liveImageTag = 'dev';
+    liveImageTag = machineTag;
     await sync.syncAccount(accountId);
+    if (configuredTag) expect((await saveUpdateTag(configuredTag)).status).toBe(200);
     remoteDigest = DIGEST_NEW;
 
     const rule = await app.request('/api/v1/automation/rules', {
@@ -704,6 +759,14 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
     const { id } = await rule.json() as { id: string };
     const run = await app.request(`/api/v1/automation/rules/${id}/run`, { method: 'POST', headers: { Cookie: cookie } });
     expect(run.status).toBe(200);
+    if (!tag) {
+      expect(await run.json()).toMatchObject({ unsupportedCount: 1, updatedCount: 0, items: [{
+        status: 'unsupported', message: expect.stringContaining('No image tag is recorded'),
+      }] });
+      expect(manifestPaths).toEqual([]);
+      expect(machineUpdateCalls).toEqual([]);
+      return;
+    }
     expect(await run.json()).toMatchObject({ updatedCount: 1, items: [{ status: 'updated' }] });
     expect(manifestPaths).toEqual(['registry-1.docker.io/v2/org/relay/manifests/dev']);
     expect(machineUpdateCalls).toEqual([{ machineId: 'm_001', image: `docker.io/org/relay:dev@${DIGEST_NEW}` }]);

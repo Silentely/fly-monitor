@@ -210,11 +210,6 @@ export function parseImageReference(rawImage: string): ParsedImageRef {
   // Validate registry API host against SSRF rules
   assertSafeExternalUrl(`https://${apiHost}`);
 
-  // If neither tag nor digest was given, OCI/Docker defaults to "latest"
-  if (!tag && !digest) {
-    tag = 'latest';
-  }
-
   const repositoryRef =
     registry === 'docker.io'
       ? `docker.io/${repository}`
@@ -240,6 +235,10 @@ export interface MachineImageReference {
   digest?: string;
 }
 
+export function isValidImageTag(tag: string): boolean {
+  return /^[\w][\w.-]{0,127}$/.test(tag);
+}
+
 /** Recover a tag without substituting a tag from a different image. */
 export function recoverImageTag(
   image: string,
@@ -254,7 +253,7 @@ export function recoverImageTag(
     if (parsed.tag || !parsed.digest) return image;
 
     const tag = machineRef?.tag;
-    if (machineRef && tag && /^[\w][\w.-]{0,127}$/.test(tag) && (!machineRef.digest || machineRef.digest === parsed.digest)) {
+    if (machineRef && tag && isValidImageTag(tag) && (!machineRef.digest || machineRef.digest === parsed.digest)) {
       const registry = machineRef.registry || parsed.registry;
       const repository = machineRef.repository || parsed.repository;
       const reported = parseImageReference(`${registry}/${repository}:${tag}`);
@@ -493,7 +492,14 @@ async function lookupDockerHubTag(
  */
 export async function resolveLatestImageDigest(options: ResolveDigestOptions): Promise<ResolvedImageDigest> {
   const parsed = parseImageReference(options.image);
-  const tag = parsed.tag ?? 'latest';
+  const tag = parsed.tag;
+  if (!tag) {
+    throw new AppError(
+      'UNSUPPORTED_CAPABILITY',
+      `No image tag is recorded for ${parsed.repositoryRef}. Specify an explicit image tag before checking for updates.`,
+      422,
+    );
+  }
 
   const cacheScope = options.flyResolver ? `${options.flyResolver.accountId}:${options.flyResolver.appName}:` : '';
   const cacheKey = `registry:digest:${cacheScope}${parsed.registry}:${parsed.repository}:${tag}`;
