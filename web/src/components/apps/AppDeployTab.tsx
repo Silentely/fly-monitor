@@ -3,7 +3,11 @@ import { RefreshCw, RotateCcw } from 'lucide-react';
 import { formatRelativeTime } from '../../lib/api';
 import { t, translateStatus, type Locale } from '../../lib/i18n';
 import { StatusBadge } from '../ui';
-import type { DeploymentRow } from './types';
+import {
+  formatDeploymentRefLabel,
+  formatImageRefLabel,
+  type DeploymentRow,
+} from './types';
 
 export function AppDeployTab({
   locale,
@@ -50,6 +54,9 @@ export function AppDeployTab({
 }) {
   const tagInputId = React.useId();
   const savingTag = busyAction === 'image-update-tag';
+  const rollbackImageLabel = previousRollbackImage
+    ? formatImageRefLabel(previousRollbackImage, locale) || previousRollbackImage
+    : '';
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <form
@@ -121,8 +128,9 @@ export function AppDeployTab({
               className="btn"
               onClick={() => onTriggerRollback(previousRollbackImage)}
               disabled={busyAction === 'rollback'}
+              title={previousRollbackImage}
             >
-              <RotateCcw size={13} /> {t(locale, 'appsDeployRollbackBtn')} ({previousRollbackImage})
+              <RotateCcw size={13} /> {t(locale, 'appsDeployRollbackBtn')} ({rollbackImageLabel})
             </button>
           )}
         </div>
@@ -149,23 +157,29 @@ export function AppDeployTab({
                   </td>
                 </tr>
               ) : (
-                deployments.map((d) => (
-                  <tr key={d.id}>
-                    <td className="mono">{d.id}</td>
-                    <td className="mono">{d.deploy_type}</td>
-                    <td className="mono" style={{ fontSize: 11 }}>
-                      {d.image_ref ?? d.source_ref ?? '—'}
-                    </td>
-                    <td>
-                      <StatusBadge
-                        tone={d.status === 'succeeded' ? 'ok' : d.status === 'failed' ? 'err' : 'info'}
-                      >
-                        {translateStatus(locale, d.status)}
-                      </StatusBadge>
-                    </td>
-                    <td>{formatRelativeTime(d.started_at, locale)}</td>
-                  </tr>
-                ))
+                deployments.map((d) => {
+                  const refValue = d.image_ref ?? d.source_ref ?? '';
+                  const refLabel = d.image_ref
+                    ? formatImageRefLabel(d.image_ref, locale) || d.image_ref
+                    : formatDeploymentRefLabel(d.source_ref, locale) || '—';
+                  return (
+                    <tr key={d.id}>
+                      <td className="mono">{d.id}</td>
+                      <td className="mono">{d.deploy_type}</td>
+                      <td className="mono" style={{ fontSize: 11 }} title={refValue || undefined}>
+                        {refLabel}
+                      </td>
+                      <td>
+                        <StatusBadge
+                          tone={d.status === 'succeeded' ? 'ok' : d.status === 'failed' ? 'err' : 'info'}
+                        >
+                          {translateStatus(locale, d.status)}
+                        </StatusBadge>
+                      </td>
+                      <td>{formatRelativeTime(d.started_at, locale)}</td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -202,10 +216,14 @@ export function AppDeployTab({
                       const rId = String(rd.id ?? idx);
                       const rStatus = String(rd.status ?? 'unknown');
                       const rBusy = busyAction === `remote-deploy:${rId}`;
+                      const rRef = String(rd.ref ?? rd.git_sha ?? '');
+                      const rRefLabel = formatDeploymentRefLabel(rRef, locale) || '—';
                       return (
                         <tr key={rId}>
                           <td className="mono">{rId}</td>
-                          <td className="mono">{String(rd.ref ?? rd.git_sha ?? '—')}</td>
+                          <td className="mono" title={rRef || undefined}>
+                            {rRefLabel}
+                          </td>
                           <td>
                             <span className="badge badge-neutral">{translateStatus(locale, rStatus)}</span>
                           </td>

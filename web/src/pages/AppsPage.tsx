@@ -6,8 +6,10 @@ import { getSearchParam, isTestHarnessPath, updateSearchParams } from '../lib/ro
 import { Modal, StatusBadge, TableSkeletonRows, useConfirm, useToast } from '../components/ui';
 import { AppDetailDrawer } from '../components/apps/AppDetailDrawer';
 import {
+  formatImageRefLabel,
   formatImageTagLabel,
   getAppStatusTone,
+  shortDigestLabel,
   type AccountOpt,
   type AppDetailData,
   type AppRow,
@@ -549,7 +551,7 @@ export function AppsPage({ locale }: { locale: Locale }) {
               deployType: 'pull_latest',
             },
           });
-          const shortDigest = res.digest ? res.digest.slice(0, 19) : '—';
+          const shortDigest = shortDigestLabel(res.digest);
           if (!res.updated) {
             toast.info(
               t(locale, 'appsPullLatestAlreadyLatest', {
@@ -582,14 +584,18 @@ export function AppsPage({ locale }: { locale: Locale }) {
 
   const triggerRollback = async (targetImage: string) => {
     if (!detail || busyAction === 'rollback') return;
+    const targetLabel = formatImageRefLabel(targetImage, locale) || targetImage;
+    const currentLabel = detail.app.current_image
+      ? formatImageRefLabel(detail.app.current_image, locale) || detail.app.current_image
+      : '—';
     await confirm({
       tone: 'warn',
       title: t(locale, 'appsDeployRollbackBtn'),
-      description: t(locale, 'appsDeployRollbackConfirm', { app: detail.app.app_name, image: targetImage }),
+      description: t(locale, 'appsDeployRollbackConfirm', { app: detail.app.app_name, image: targetLabel }),
       details: [
         { label: t(locale, 'appsColApp'), value: detail.app.app_name, mono: true },
-        { label: 'Current', value: detail.app.current_image ?? '—', mono: true },
-        { label: 'Target', value: targetImage, mono: true },
+        { label: 'Current', value: currentLabel, mono: true },
+        { label: 'Target', value: targetLabel, mono: true },
       ],
       confirmText: t(locale, 'appsDeployRollbackBtn'),
       cancelText: t(locale, 'cancel'),

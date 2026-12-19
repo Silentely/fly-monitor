@@ -61,6 +61,17 @@ export interface LogEntry {
 
 export type AppSubTab = 'machines' | 'volumes' | 'networking' | 'logs' | 'deploy' | 'secrets';
 
+const DIGEST_RE = /^([a-z0-9_+.-]+):([a-f0-9]{16,})$/i;
+const SHORT_DIGEST_LENGTH = 8;
+
+export function shortDigestLabel(digest: string | null | undefined): string {
+  const value = digest?.trim();
+  if (!value) return '—';
+  const match = DIGEST_RE.exec(value);
+  if (match) return `${match[1]}:…${match[2]!.slice(-SHORT_DIGEST_LENGTH)}`;
+  return value;
+}
+
 export function formatImageTagLabel(image: string | null | undefined, locale: Locale, updateTag?: string | null): string {
   const name = image?.trim().split('@', 1)[0] ?? '';
   if (!name) return '';
@@ -68,6 +79,41 @@ export function formatImageTagLabel(image: string | null | undefined, locale: Lo
   const hasTag = tagOffset > name.lastIndexOf('/');
   if (updateTag) return `${hasTag ? name.slice(0, tagOffset) : name}:${updateTag}`;
   return hasTag ? name : t(locale, 'appsImageNoTag', { image: name });
+}
+
+export function formatImageRefLabel(
+  image: string | null | undefined,
+  locale: Locale,
+  updateTag?: string | null,
+): string {
+  const raw = image?.trim();
+  if (!raw) return '';
+  if (DIGEST_RE.test(raw)) return shortDigestLabel(raw);
+
+  const [basePart = '', digestPart] = raw.split('@', 2);
+  const name = basePart.trim();
+  const digest = digestPart?.trim() ?? '';
+  if (!name) return digest ? shortDigestLabel(digest) : '';
+
+  const tagOffset = name.lastIndexOf(':');
+  const hasTag = tagOffset > name.lastIndexOf('/');
+  if (updateTag) return `${hasTag ? name.slice(0, tagOffset) : name}:${updateTag}`;
+  if (hasTag) return name;
+  if (digest) return `${name}@${shortDigestLabel(digest)}`;
+  return t(locale, 'appsImageNoTag', { image: name });
+}
+
+export function formatDeploymentRefLabel(ref: string | null | undefined, locale: Locale): string {
+  const raw = ref?.trim();
+  if (!raw) return '';
+  if (DIGEST_RE.test(raw)) return shortDigestLabel(raw);
+  const atIndex = raw.indexOf('@');
+  if (atIndex > 0) {
+    const digest = raw.slice(atIndex + 1).trim();
+    if (DIGEST_RE.test(digest)) return formatImageRefLabel(raw, locale);
+  }
+  if (/^[a-f0-9]{40}$/i.test(raw)) return `${raw.slice(0, 7)}…`;
+  return raw;
 }
 
 export function getAppStatusTone(app: Pick<AppRow, 'status' | 'running_machine_count'>): 'ok' | 'err' | 'info' | 'neutral' {

@@ -2,6 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { buildUrl, isTestHarnessPath, parseLocation } from '../web/src/lib/router.js';
 import { generateRestoreUploadId, sha256HexBytes } from '../web/src/lib/backup.js';
 import { buildPathParamsRecord, extractPathParamNames } from '../web/src/lib/explorerParams.js';
+import {
+  formatDeploymentRefLabel,
+  formatImageRefLabel,
+  formatImageTagLabel,
+  shortDigestLabel,
+} from '../web/src/components/apps/types.js';
 
 describe('Web router helpers', () => {
   it('maps all routes bidirectionally and falls back to overview', () => {
@@ -57,5 +63,36 @@ describe('Web explorer path param helpers', () => {
       app_name: 'demo-app',
       extra: 'val',
     });
+  });
+});
+
+describe('Web deployment and image label helpers', () => {
+  const digest = 'sha256:099fa58d85f7100727a1808a3b9b83011aa90b24e4cbafef11e6391b068258e3';
+
+  it('shortens sha256 digests to their last 8 characters', () => {
+    expect(shortDigestLabel(digest)).toBe('sha256:…068258e3');
+    expect(shortDigestLabel(null)).toBe('—');
+  });
+
+  it('prefers image tags over pinned digests and shortens untagged digests', () => {
+    expect(formatImageTagLabel(`docker-hub-mirror.fly.io/debug502/comm2api:latest@${digest}`, 'zh')).toBe(
+      'docker-hub-mirror.fly.io/debug502/comm2api:latest',
+    );
+    expect(formatImageRefLabel(`docker-hub-mirror.fly.io/debug502/comm2api:latest@${digest}`, 'zh')).toBe(
+      'docker-hub-mirror.fly.io/debug502/comm2api:latest',
+    );
+    expect(formatImageRefLabel(`docker-hub-mirror.fly.io/debug502/comm2api@${digest}`, 'zh')).toBe(
+      'docker-hub-mirror.fly.io/debug502/comm2api@sha256:…068258e3',
+    );
+    expect(formatImageRefLabel(digest, 'zh')).toBe('sha256:…068258e3');
+    expect(formatImageRefLabel('docker-hub-mirror.fly.io/debug502/comm2api', 'zh')).toContain('未记录标签');
+  });
+
+  it('shortens digest-bearing refs and git commit SHAs in deployment records', () => {
+    expect(formatDeploymentRefLabel(`registry.fly.io/demo:release@${digest}`, 'zh')).toBe(
+      'registry.fly.io/demo:release',
+    );
+    expect(formatDeploymentRefLabel('0123456789abcdef0123456789abcdef01234567', 'zh')).toBe('0123456…');
+    expect(formatDeploymentRefLabel('main', 'zh')).toBe('main');
   });
 });
