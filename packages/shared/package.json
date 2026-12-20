@@ -1,4 +1,5 @@
 {
+  "license": "MIT",
   "name": "@fly-monitor/shared",
   "version": "1.0.0",
   "type": "module",
