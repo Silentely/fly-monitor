@@ -55,7 +55,7 @@ Fly Monitor 支持通过 **Telegram、Discord、企业微信（WeCom）、通用
 1. 切换到 **通知渠道（Notification Channels）** 页签。
 2. 点击刚创建的 Telegram 渠道右侧的 **测试发送（Test Send）** 按钮（仅测试该单个渠道，且自动跳过冷却时间）；也可点击页面右上角的 **测试通知（Test Notify）** 向全部已启用渠道发送测试消息。
 3. 验证结果：
-   - **成功**：Telegram 会收到简体中文测试通知，第一行显示 `[Fly Monitor · 信息]`。列表中「上次发送（Last Sent）」更新，「最近错误（Last Error）」显示 `—`。
+   - **成功**：Telegram 会收到简体中文 HTML 排版测试通知，第一行显示 `ℹ️ Fly Monitor · 测试通知`。列表中「上次发送（Last Sent）」更新，「最近错误（Last Error）」显示 `—`。
    - **失败**：系统不会静默吞错，会在列表「最近错误」及 `GET /api/v1/notifications/logs` 中记录失败状态与脱敏后的原因（常见原因：未先向 Bot 发送 `/start`、Chat ID 填错、Bot Token 无效、或服务器无法访问 `api.telegram.org`）。
 
 ### 第五步：关联镜像更新检测规则，接收真实镜像更新通知
@@ -88,7 +88,7 @@ Telegram 使用简体中文发送镜像更新提醒、自动更新成功或失�
 
 | 渠道类型 | `channelType` | 必填配置字段 | 网页配置位置与说明 | 请求体格式 |
 |---|---|---|---|---|
-| **Telegram Bot** | `telegram` | `botToken`、`chatId` | 通知渠道页或自动化规则页快捷卡片；调用 `https://api.telegram.org/bot<token>/sendMessage` | `{ "chat_id": "...", "text": "[Fly Monitor · 信息]\nFly Monitor 测试通知\n..." }` |
+| **Telegram Bot** | `telegram` | `botToken`、`chatId` | 通知渠道页或自动化规则页快捷卡片；调用 `https://api.telegram.org/bot<token>/sendMessage` | `{ "chat_id": "...", "text": "ℹ️ <b>Fly Monitor · 测试通知</b>\n\n...", "parse_mode": "HTML", "link_preview_options": { "is_disabled": true } }` |
 | **Discord** | `discord` | `webhookUrl` | 在 Discord 频道设置 → 整合 → Webhooks 复制 Webhook URL 填入「Webhook 地址」 | `{ "content": "**[LEVEL] Title**\nBody" }` |
 | **企业微信（WeCom）** | `wecom` | `webhookUrl` | 在企业微信群中添加自定义群机器人，复制 Webhook URL 填入「Webhook 地址」 | `{ "msgtype": "text", "text": { "content": "[Fly Monitor] Title\nBody" } }` |
 | **通用 Webhook** | `webhook` | `webhookUrl` | 填入可公开访问且支持 JSON `POST` 的接收端 URL | `{ "source": "fly-monitor", "eventType": "...", "severity": "...", "title": "...", "body": "...", "timestamp": "..." }` |

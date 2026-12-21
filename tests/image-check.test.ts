@@ -414,8 +414,10 @@ describe('Automated image update detection, Telegram notification & rolling auto
     expect(testJson.failed).toBe(0);
     expect(state.telegramCalls.length).toBe(1);
     expect(state.telegramCalls[0]!.body.chat_id).toBe('-1001234567890');
+    expect(state.telegramCalls[0]!.body.parse_mode).toBe('HTML');
+    expect(state.telegramCalls[0]!.body.link_preview_options).toEqual({ is_disabled: true });
     expect(state.telegramCalls[0]!.body.text).toMatch(
-      /^\[Fly Monitor · 信息\]\nFly Monitor 测试通知\n运行环境：docker\n发送时间：\d{4}-\d{2}-\d{2}T/,
+      /^ℹ️ <b>Fly Monitor · 测试通知<\/b>\n\n<b>运行环境<\/b>：<code>docker<\/code>\n<b>发送时间<\/b>：<code>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC<\/code>$/,
     );
 
     const webhook = await app.request('/api/v1/notifications/channels', {
@@ -482,13 +484,15 @@ describe('Automated image update detection, Telegram notification & rolling auto
 
     // Verify Telegram was notified exactly once (for app-new only)
     expect(state.telegramCalls.length).toBe(1);
+    expect(state.telegramCalls[0]!.body.parse_mode).toBe('HTML');
+    expect(state.telegramCalls[0]!.body.link_preview_options).toEqual({ is_disabled: true });
     expect(String(state.telegramCalls[0]!.body.text)).toBe([
-      '[Fly Monitor · 信息]',
-      '应用 app-new 有可用的镜像更新',
-      `镜像：registry.fly.io/app-new:latest@${DIGEST_OLD}`,
-      '当前摘要：sha256:111111111111...',
-      '最新摘要：sha256:222222222222...',
-      '规则：Hourly Image Check',
+      '🔔 <b>Fly Monitor · 发现镜像更新</b>',
+      '',
+      '<b>应用</b>：<code>app-new</code>',
+      '<b>镜像</b>：<code>registry.fly.io/app-new:latest</code>',
+      '<b>摘要</b>：<code>111111111111</code> → <code>222222222222</code>',
+      '<b>规则</b>：<code>Hourly Image Check</code>',
     ].join('\n'));
     expect(state.updateMachineCalls.length).toBe(0); // notify_only never updates machines
 
@@ -648,8 +652,15 @@ describe('Automated image update detection, Telegram notification & rolling auto
     expect((state.updateMachineCalls[0]?.body.config as { image?: string }).image).toBe(
       `registry.fly.io/app-new:latest@${DIGEST_NEW}`,
     );
-    expect(state.telegramCalls[0]?.body.text).toContain('已自动将应用 app-new 更新至最新镜像');
-    expect(state.telegramCalls[0]?.body.text).toContain('已更新机器数：1');
+    expect(String(state.telegramCalls[0]?.body.text)).toBe([
+      '✅ <b>Fly Monitor · 自动更新完成</b>',
+      '',
+      '<b>应用</b>：<code>app-new</code>',
+      '<b>镜像</b>：<code>registry.fly.io/app-new:latest</code>',
+      '<b>摘要</b>：<code>111111111111</code> → <code>222222222222</code>',
+      '<b>机器</b>：已更新 1 台',
+      '<b>规则</b>：<code>Auto Update app-new</code>',
+    ].join('\n'));
 
     // Verify apps_snapshot updated and deployment recorded previous digest for rollback
     const snap = await db.queryOne<{ current_digest: string }>(
@@ -727,8 +738,16 @@ describe('Automated image update detection, Telegram notification & rolling auto
     expect(byApp['app-new']).toBe('skipped_conflict');
     // 2. All-stopped app not started
     expect(byApp['app-stopped']).toBe('skipped_stopped');
-    const stoppedNotification = state.telegramCalls.find((call) => call.body.text.includes('应用 app-stopped 有新镜像，已跳过自动更新'));
-    expect(stoppedNotification?.body.text).toContain('应用已停止，跳过更新以保留停止或自动停止状态。');
+    const stoppedNotification = state.telegramCalls.find((call) => String(call.body.text).includes('<b>应用</b>：<code>app-stopped</code>'));
+    expect(String(stoppedNotification?.body.text)).toBe([
+      '⏭️ <b>Fly Monitor · 已跳过自动更新</b>',
+      '',
+      '<b>应用</b>：<code>app-stopped</code>',
+      '<b>镜像</b>：<code>registry.fly.io/app-new:latest</code>',
+      '<b>摘要</b>：<code>111111111111</code> → <code>222222222222</code>',
+      '<b>原因</b>：应用当前已停止，保留停止/自动停止状态',
+      '<b>规则</b>：<code>Auto Update Safety Check</code>',
+    ].join('\n'));
     // 3. Mixed app updates started machine normally and sets skip_launch: true on stopped machine
     expect(byApp['app-mixed']).toBe('updated');
     const mixCall1 = state.updateMachineCalls.find((c) => c.machineId === 'm-mix-1');
@@ -762,8 +781,10 @@ describe('Automated image update detection, Telegram notification & rolling auto
     };
     expect(failSummary.failedCount).toBe(1);
     expect(failSummary.items[0]?.status).toBe('update_failed');
-    expect(state.telegramCalls.at(-1)?.body.text).toContain('[Fly Monitor · 警告]\n应用 app-new 自动更新失败');
-    expect(state.telegramCalls.at(-1)?.body.text).toContain('目标摘要：sha256:222222222222...\n错误：');
+    expect(String(state.telegramCalls.at(-1)?.body.text)).toContain('⚠️ <b>Fly Monitor · 自动更新失败</b>');
+    expect(String(state.telegramCalls.at(-1)?.body.text)).toContain(
+      '<b>目标摘要</b>：<code>222222222222</code>\n<b>规则</b>：<code>Fail Snapshot Check</code>\n<b>错误</b>：<code>',
+    );
 
     // Old apps_snapshot must remain intact
     const oldSnap = await db.queryOne<{ current_digest: string; current_image: string }>(
@@ -849,5 +870,36 @@ describe('Automated image update detection, Telegram notification & rolling auto
     ]);
     expect(state.flyImageLookups).toEqual(['app-dockerhub:docker.io/debug502/comm2api:latest']);
     expect(state.registryRequests).toEqual([]);
+  });
+
+  it('escapes HTML special characters in Telegram notifications and formats generic events cleanly', async () => {
+    await app.request('/api/v1/notifications/channels', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        name: 'HTML Escape TG',
+        channelType: 'telegram',
+        config: { botToken: FAKE_TG_TOKEN, chatId: '-100555' },
+      }),
+    });
+
+    const { notifications } = createCoreApp(runtime);
+    await notifications.dispatch({
+      eventType: 'system.alert',
+      severity: 'warning',
+      title: 'Alert <prod> & staging',
+      body: 'Value > threshold & needs check',
+      preferTelegram: true,
+    });
+
+    expect(state.telegramCalls.length).toBe(1);
+    expect(state.telegramCalls[0]!.body.parse_mode).toBe('HTML');
+    expect(state.telegramCalls[0]!.body.link_preview_options).toEqual({ is_disabled: true });
+    expect(state.telegramCalls[0]!.body.text).toBe([
+      '⚠️ <b>Fly Monitor · 警告</b>',
+      '',
+      '<b>Alert &lt;prod&gt; &amp; staging</b>',
+      'Value &gt; threshold &amp; needs check',
+    ].join('\n'));
   });
 });

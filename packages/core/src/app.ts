@@ -1712,14 +1712,19 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     requireRole(['admin', 'operator'])(c.get('user'));
     const body = await c.req.json<{ channelId?: string }>().catch(() => ({} as { channelId?: string }));
     const sentAt = nowIso();
+    const sentAtUtc = `${sentAt.slice(0, 19).replace('T', ' ')} UTC`;
     const res = await notifications.dispatch({
       eventType: 'system.test',
       severity: 'info',
       title: 'Fly Monitor Test Notification',
       body: `Test notification from ${runtime.capabilities.runtime} runtime at ${sentAt}.`,
       telegram: {
-        title: 'Fly Monitor 测试通知',
-        body: `运行环境：${runtime.capabilities.runtime}\n发送时间：${sentAt}`,
+        icon: 'ℹ️',
+        heading: '测试通知',
+        fields: [
+          { label: '运行环境', value: runtime.capabilities.runtime, code: true },
+          { label: '发送时间', value: sentAtUtc, code: true },
+        ],
       },
       channelIds: body.channelId ? [body.channelId] : undefined,
       cooldownOverrideSec: 0,

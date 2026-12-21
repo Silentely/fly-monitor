@@ -297,6 +297,26 @@ function shortDigest(digest: string | null | undefined): string {
   return digest;
 }
 
+function shortDigestHex(digest: string | null | undefined): string | null {
+  if (!digest) return null;
+  const trimmed = digest.trim();
+  if (!trimmed) return null;
+  const colonIdx = trimmed.indexOf(':');
+  const hex = colonIdx >= 0 ? trimmed.slice(colonIdx + 1) : trimmed;
+  return hex.length > 12 ? hex.slice(0, 12) : hex;
+}
+
+function stripImageDigest(image: string): string {
+  const trimmed = image.trim();
+  const atIdx = trimmed.indexOf('@');
+  return atIdx > 0 ? trimmed.slice(0, atIdx) : trimmed;
+}
+
+function truncateTelegramError(message: string, maxLen = 500): string {
+  if (message.length <= maxLen) return message;
+  return `${message.slice(0, maxLen - 1)}…`;
+}
+
 export class ImageUpdateService {
   private readonly runtime: RuntimeContext;
   private readonly accounts: AccountService;
@@ -856,7 +876,9 @@ export class ImageUpdateService {
         const currentDigestDisplay = app.current_digest ?? localDigests[0] ?? null;
         const currentDigestText = shortDigest(currentDigestDisplay);
         const latestDigestText = shortDigest(resolved.digest);
-        const telegramCurrentDigest = currentDigestDisplay ? currentDigestText : '未知';
+        const currentDigestHex = shortDigestHex(currentDigestDisplay);
+        const latestDigestHex = shortDigestHex(resolved.digest) ?? latestDigestText;
+        const currentImageDisplay = stripImageDigest(currentImage);
         const dedupKey = `image_update:${app.app_name}:${resolved.digest}`;
 
         if (idempotencyKey) {
@@ -881,8 +903,15 @@ export class ImageUpdateService {
                 title: `New image detected for ${app.app_name} (auto-update skipped: app stopped)`,
                 body: `Image: ${currentImage}\nCurrent: ${currentDigestText}\nLatest: ${latestDigestText}\nSkipped auto-update to respect stopped/auto-stop state.`,
                 telegram: {
-                  title: `应用 ${app.app_name} 有新镜像，已跳过自动更新`,
-                  body: `镜像：${currentImage}\n当前摘要：${telegramCurrentDigest}\n最新摘要：${latestDigestText}\n应用已停止，跳过更新以保留停止或自动停止状态。`,
+                  icon: '⏭️',
+                  heading: '已跳过自动更新',
+                  fields: [
+                    { label: '应用', value: app.app_name, code: true },
+                    { label: '镜像', value: currentImageDisplay, code: true },
+                    { label: '摘要', from: currentDigestHex, to: latestDigestHex },
+                    { label: '原因', value: '应用当前已停止，保留停止/自动停止状态' },
+                    { label: '规则', value: rule.name, code: true },
+                  ],
                 },
                 dedupKey: `${dedupKey}:stopped`,
                 accountId: app.account_id,
@@ -923,8 +952,15 @@ export class ImageUpdateService {
                 title: `Auto-updated ${app.app_name} to latest image`,
                 body: `Image: ${deployRes.image}\nPrevious: ${currentDigestText}\nLatest: ${latestDigestText}\nMachines updated: ${deployRes.updatedMachines.length}`,
                 telegram: {
-                  title: `已自动将应用 ${app.app_name} 更新至最新镜像`,
-                  body: `镜像：${deployRes.image}\n更新前摘要：${telegramCurrentDigest}\n最新摘要：${latestDigestText}\n已更新机器数：${deployRes.updatedMachines.length}`,
+                  icon: '✅',
+                  heading: '自动更新完成',
+                  fields: [
+                    { label: '应用', value: app.app_name, code: true },
+                    { label: '镜像', value: stripImageDigest(deployRes.image || currentImage), code: true },
+                    { label: '摘要', from: currentDigestHex, to: latestDigestHex },
+                    { label: '机器', value: `已更新 ${deployRes.updatedMachines.length} 台` },
+                    { label: '规则', value: rule.name, code: true },
+                  ],
                 },
                 dedupKey: `${dedupKey}:updated`,
                 accountId: app.account_id,
@@ -981,8 +1017,15 @@ export class ImageUpdateService {
               title: `Auto-update failed for ${app.app_name}`,
               body: `Image: ${currentImage}\nTarget digest: ${latestDigestText}\nError: ${errMsg}`,
               telegram: {
-                title: `应用 ${app.app_name} 自动更新失败`,
-                body: `镜像：${currentImage}\n目标摘要：${latestDigestText}\n错误：${errMsg}`,
+                icon: '⚠️',
+                heading: '自动更新失败',
+                fields: [
+                  { label: '应用', value: app.app_name, code: true },
+                  { label: '镜像', value: currentImageDisplay, code: true },
+                  { label: '目标摘要', value: latestDigestHex, code: true },
+                  { label: '规则', value: rule.name, code: true },
+                  { label: '错误', value: truncateTelegramError(errMsg), code: true },
+                ],
               },
               dedupKey: `${dedupKey}:failed`,
               accountId: app.account_id,
@@ -1018,8 +1061,14 @@ export class ImageUpdateService {
             title: `Image update available for ${app.app_name}`,
             body: `Image: ${currentImage}\nCurrent: ${currentDigestText}\nLatest: ${latestDigestText}\nRule: ${rule.name}`,
             telegram: {
-              title: `应用 ${app.app_name} 有可用的镜像更新`,
-              body: `镜像：${currentImage}\n当前摘要：${telegramCurrentDigest}\n最新摘要：${latestDigestText}\n规则：${rule.name}`,
+              icon: '🔔',
+              heading: '发现镜像更新',
+              fields: [
+                { label: '应用', value: app.app_name, code: true },
+                { label: '镜像', value: currentImageDisplay, code: true },
+                { label: '摘要', from: currentDigestHex, to: latestDigestHex },
+                { label: '规则', value: rule.name, code: true },
+              ],
             },
             dedupKey,
             accountId: app.account_id,

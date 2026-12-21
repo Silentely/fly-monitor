@@ -20,9 +20,73 @@ const TELEGRAM_SEVERITY_LABELS = {
   warning: '警告',
   critical: '严重',
   recovery: '恢复',
-};
+} as const;
+
+const TELEGRAM_SEVERITY_ICONS = {
+  info: 'ℹ️',
+  warning: '⚠️',
+  critical: '🚨',
+  recovery: '✅',
+} as const;
 
 type NotificationSeverity = keyof typeof TELEGRAM_SEVERITY_LABELS;
+
+export type TelegramNotificationField =
+  | { label: string; value: string; code?: boolean }
+  | { label: string; from: string | null; to: string; unknownLabel?: string };
+
+export interface TelegramNotificationPayload {
+  icon?: string;
+  heading?: string;
+  title?: string;
+  body?: string;
+  fields?: TelegramNotificationField[];
+  note?: string;
+}
+
+function escapeTelegramHtml(text: string): string {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function formatTelegramHtml(
+  event: { severity: NotificationSeverity; title: string; body: string },
+  telegram?: TelegramNotificationPayload,
+): string {
+  const icon = telegram?.icon ?? TELEGRAM_SEVERITY_ICONS[event.severity];
+  const heading = telegram?.heading ?? TELEGRAM_SEVERITY_LABELS[event.severity];
+  const header = `${icon} <b>Fly Monitor · ${escapeTelegramHtml(heading)}</b>`;
+
+  if (telegram?.fields && telegram.fields.length > 0) {
+    const lines = [header, ''];
+    if (telegram.title) {
+      lines.push(`<b>${escapeTelegramHtml(telegram.title)}</b>`);
+    }
+    for (const field of telegram.fields) {
+      if ('to' in field) {
+        const left = field.from
+          ? `<code>${escapeTelegramHtml(field.from)}</code>`
+          : escapeTelegramHtml(field.unknownLabel ?? '未知');
+        const right = `<code>${escapeTelegramHtml(field.to)}</code>`;
+        lines.push(`<b>${escapeTelegramHtml(field.label)}</b>：${left} → ${right}`);
+      } else {
+        const rendered = field.code
+          ? `<code>${escapeTelegramHtml(field.value)}</code>`
+          : escapeTelegramHtml(field.value);
+        lines.push(`<b>${escapeTelegramHtml(field.label)}</b>：${rendered}`);
+      }
+    }
+    if (telegram.note) {
+      lines.push('', escapeTelegramHtml(telegram.note));
+    }
+    return lines.join('\n');
+  }
+
+  const title = telegram?.title ?? event.title;
+  const body = telegram?.body ?? event.body;
+  const lines = [header, '', `<b>${escapeTelegramHtml(title)}</b>`];
+  if (body) lines.push(escapeTelegramHtml(body));
+  return lines.join('\n');
+}
 
 export interface EnqueueJobInput {
   jobType: string;
@@ -110,7 +174,7 @@ export class NotificationService {
     severity: NotificationSeverity;
     title: string;
     body: string;
-    telegram?: { title: string; body: string };
+    telegram?: TelegramNotificationPayload;
     dedupKey?: string;
     accountId?: string | null;
     channelIds?: string[];
@@ -196,8 +260,7 @@ export class NotificationService {
 
       try {
         const cfg = JSON.parse(await decryptSecret(ch.config_enc, this.runtime.masterEncryptionKey)) as Record<string, string>;
-        const channelEvent = ch.channel_type === 'telegram' && telegram ? { ...event, ...telegram } : event;
-        await this.sendToChannel(ch.channel_type, cfg, channelEvent);
+        await this.sendToChannel(ch.channel_type, cfg, event, telegram);
         await this.runtime.db.execute(
           `INSERT INTO notification_logs (id, channel_id, event_type, dedup_key, severity, title, body, status)
            VALUES (?, ?, ?, ?, ?, ?, ?, 'sent')`,
@@ -229,6 +292,7 @@ export class NotificationService {
     type: string,
     cfg: Record<string, string>,
     event: { severity: NotificationSeverity; title: string; body: string; eventType: string },
+    telegram?: TelegramNotificationPayload,
   ): Promise<void> {
     if (type === 'in_app') return;
 
@@ -246,7 +310,9 @@ export class NotificationService {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           chat_id: cfg.chatId,
-          text: `[Fly Monitor · ${TELEGRAM_SEVERITY_LABELS[event.severity]}]\n${event.title}\n${event.body}`,
+          text: formatTelegramHtml(event, telegram),
+          parse_mode: 'HTML',
+          link_preview_options: { is_disabled: true },
         }),
         timeoutMs: 10_000,
       });
