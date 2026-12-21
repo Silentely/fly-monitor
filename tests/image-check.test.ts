@@ -31,6 +31,16 @@ interface MockState {
       bodyText?: string;
     }
   >;
+  flyImageByAppRef?: Record<
+    string,
+    {
+      ref: string;
+      digest: string;
+      manifest?: { mediaType?: string };
+    } | null
+  >;
+  flyImageLookups?: string[];
+  registryRequests?: string[];
   machinesByApp: Record<
     string,
     Array<{
@@ -84,8 +94,27 @@ function createStubTransport(state: MockState): AccountTransport {
         return { status: 200, statusText: 'OK', headers: {}, bodyText: '', latencyMs: 1 };
       }
 
+      // Fly GraphQL image resolution stub
+      if (u.host === 'api.fly.io' && u.pathname === '/graphql') {
+        const body = req.body ? (JSON.parse(req.body) as { variables?: { appName?: string; imageRef?: string } }) : {};
+        const appName = body.variables?.appName;
+        const imageRef = body.variables?.imageRef;
+        if (appName && imageRef) {
+          state.flyImageLookups?.push(`${appName}:${imageRef}`);
+          const image = state.flyImageByAppRef?.[`${appName}:${imageRef}`] ?? null;
+          return {
+            status: 200,
+            statusText: 'OK',
+            headers: { 'content-type': 'application/json' },
+            bodyText: JSON.stringify({ data: { app: { image } } }),
+            latencyMs: 2,
+          };
+        }
+      }
+
       // Registry HTTP v2 stub
       if (u.pathname.startsWith('/v2/') && u.pathname.includes('/manifests/')) {
+        state.registryRequests?.push(`${u.host}${u.pathname}`);
         const repoPath = u.pathname.slice(4, u.pathname.indexOf('/manifests/'));
         const key = `${u.host}/${repoPath}`;
         const spec = state.registryByRepo[key];
@@ -155,6 +184,11 @@ function createStubTransport(state: MockState): AccountTransport {
             latencyMs: 5,
           };
         }
+      }
+
+      if (u.host === 'hub.docker.com') {
+        state.registryRequests?.push(`${u.host}${u.pathname}`);
+        return { status: 429, statusText: 'Too Many Requests', headers: {}, bodyText: '', latencyMs: 2 };
       }
 
       return { status: 404, statusText: 'Not Found', headers: {}, bodyText: '', latencyMs: 1 };
@@ -764,5 +798,56 @@ describe('Automated image update detection, Telegram notification & rolling auto
 
     const scheduled = await jobs.scheduleDueJobs();
     expect(scheduled.imageChecks).toBe(0);
+  });
+
+  it('prefers Fly remote image resolution during scheduled image checks to avoid Docker Hub 429', async () => {
+    state.registryByRepo['registry-1.docker.io/debug502/comm2api'] = { status: 429 };
+    state.flyImageByAppRef = {
+      'app-dockerhub:docker.io/debug502/comm2api:latest': {
+        ref: 'docker-hub-mirror.fly.io/debug502/comm2api:latest',
+        digest: DIGEST_NEW,
+        manifest: { mediaType: 'application/vnd.oci.image.manifest.v1+json' },
+      },
+    };
+    state.flyImageLookups = [];
+    state.registryRequests = [];
+
+    await db.execute(
+      `INSERT INTO apps_snapshot (id, account_id, app_name, org_slug, status, current_image, current_digest, running_machine_count)
+       VALUES ('snap-dh', ?, 'app-dockerhub', 'personal', 'deployed', ?, ?, 1)`,
+      [accountId, `docker-hub-mirror.fly.io/debug502/comm2api:latest@${DIGEST_OLD}`, DIGEST_OLD],
+    );
+
+    const ruleRes = await app.request('/api/v1/automation/rules', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        name: 'Docker Hub Fly Resolver Check',
+        ruleType: 'auto_image_update',
+        scopeType: 'app',
+        condition: { intervalSec: 3600, appNames: ['app-dockerhub'] },
+        action: { mode: 'notify_only' },
+      }),
+    });
+    const { id: ruleId } = (await ruleRes.json()) as { id: string };
+
+    const runRes = await app.request(`/api/v1/automation/rules/${ruleId}/run`, {
+      method: 'POST',
+      headers: { Cookie: cookie },
+    });
+    expect(runRes.status).toBe(200);
+    const summary = (await runRes.json()) as {
+      updatesFound: number;
+      failedCount: number;
+      items: Array<{ appName: string; status: string; latestDigest: string | null }>;
+    };
+
+    expect(summary.failedCount).toBe(0);
+    expect(summary.updatesFound).toBe(1);
+    expect(summary.items).toMatchObject([
+      { appName: 'app-dockerhub', status: 'notified', latestDigest: DIGEST_NEW },
+    ]);
+    expect(state.flyImageLookups).toEqual(['app-dockerhub:docker.io/debug502/comm2api:latest']);
+    expect(state.registryRequests).toEqual([]);
   });
 });

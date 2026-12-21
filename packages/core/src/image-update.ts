@@ -754,8 +754,9 @@ export class ImageUpdateService {
     let failedCount = 0;
     let notificationFailedCount = 0;
 
-    // Cache auth contexts per account during this run
+    // Cache auth contexts and Fly clients per account during this run
     const authCtxCache = new Map<string, Awaited<ReturnType<AccountService['getAccountAuthContext']>>>();
+    const flyClientCache = new Map<string, Awaited<ReturnType<AccountService['createFlyClient']>>['client']>();
 
     for (const app of targetApps) {
       const currentImage = app.current_image?.trim() || '';
@@ -802,6 +803,11 @@ export class ImageUpdateService {
           authCtx = await this.accounts.getAccountAuthContext(app.account_id);
           authCtxCache.set(app.account_id, authCtx);
         }
+        let flyClient = flyClientCache.get(app.account_id);
+        if (!flyClient) {
+          flyClient = (await this.accounts.createFlyClient(app.account_id)).client;
+          flyClientCache.set(app.account_id, flyClient);
+        }
 
         const resolved = await resolveLatestImageDigest({
           image: app.image_update_tag ? `${parsed.repositoryRef}:${app.image_update_tag}` : currentImage,
@@ -809,6 +815,11 @@ export class ImageUpdateService {
           proxy: authCtx.proxy,
           cache: this.runtime.cache,
           bypassCache: true,
+          flyResolver: {
+            accountId: app.account_id,
+            appName: app.app_name,
+            resolve: (image) => flyClient.resolveImageForApp(app.app_name, image),
+          },
           flyToken: parsed.registry === 'registry.fly.io' ? authCtx.token : undefined,
           registryCredentials: parsed.registry === 'docker.io' ? this.runtime.dockerHubCredentials : undefined,
           onDockerHubFallback: (details) => this.logDockerHubFallback(app.account_id, app.app_name, details),
