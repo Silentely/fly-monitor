@@ -19,9 +19,6 @@ ENV APP_VERSION=${APP_VERSION} \
 
 RUN pnpm install --frozen-lockfile && pnpm run build
 
-FROM scratch AS verified-build
-COPY --from=verified-assets / /app/
-
 FROM ${BUILT_ASSETS} AS assets
 
 # Production runtime image (lean, non-root, zero devDependencies/build tools)
