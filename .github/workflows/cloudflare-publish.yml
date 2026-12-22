@@ -69,7 +69,9 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: cloudflare-assets-${{ github.sha }}
-          path: web/dist
+          path: ${{ runner.temp }}/cloudflare-artifacts
+      - name: Restore verified front-end and workspace package outputs
+        run: tar -xzf "$RUNNER_TEMP/cloudflare-artifacts/cloudflare-assets.tar.gz"
       - name: Verify deployment commit
         id: current
         run: |

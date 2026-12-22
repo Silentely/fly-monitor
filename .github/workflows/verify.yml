@@ -47,10 +47,13 @@ jobs:
           cache-from: type=gha,scope=fly-monitor-ci
           cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=fly-monitor-ci' || '' }}
       - run: bash scripts/smoke-runtime.sh docker fly-monitor:ci
+      - name: Package verified Cloudflare inputs
+        if: inputs.upload-cloudflare-assets
+        run: tar -czf "$RUNNER_TEMP/cloudflare-assets.tar.gz" web/dist packages/*/dist packages/providers/*/dist packages/runtime/*/dist
       - uses: actions/upload-artifact@v4
         if: inputs.upload-cloudflare-assets
         with:
           name: cloudflare-assets-${{ github.sha }}
-          path: web/dist/
+          path: ${{ runner.temp }}/cloudflare-assets.tar.gz
           retention-days: 3
           if-no-files-found: error

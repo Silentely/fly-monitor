@@ -43,6 +43,10 @@ it('deploys Cloudflare only after verification from the same workflow run', () =
   const artifact = 'name: cloudflare-assets-${{ github.sha }}';
   expect(verify).toContain(artifact);
   expect(publish).toContain(artifact);
+  expect(verify).toContain('web/dist packages/*/dist packages/providers/*/dist packages/runtime/*/dist');
+  expect(publish.indexOf('Restore verified front-end')).toBeLessThan(
+    publish.indexOf('Validate configured Worker bundle'),
+  );
   expect(publish).not.toMatch(/run-id:|pnpm run build|pnpm test/);
   expect(publish).toContain("github.event_name != 'pull_request'");
 });
