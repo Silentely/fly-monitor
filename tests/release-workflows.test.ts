@@ -6,15 +6,15 @@ const read = (file: string) => readFileSync(new URL(`../${file}`, import.meta.ur
 it('uses the locked Wrangler for validation and production deployment', () => {
   const pkg = JSON.parse(read('package.json'));
   expect(pkg.devDependencies.wrangler).toMatch(/^\d+\.\d+\.\d+$/);
-  const workflow = read('.github/workflows/cloudflare-deploy.yml');
+  const workflow = read('.github/workflows/cloudflare-publish.yml');
   expect(workflow).toContain('pnpm exec wrangler deploy --dry-run');
   expect(workflow).toContain('pnpm exec wrangler d1 migrations apply');
   expect(workflow).toContain('pnpm exec wrangler deploy --config');
 });
 
 it('serializes Cloudflare releases and checks the candidate before remote writes', () => {
-  const workflow = read('.github/workflows/cloudflare-deploy.yml');
-  expect(workflow).toMatch(/group: cloudflare-production\s+cancel-in-progress: false/);
+  const workflow = read('.github/workflows/cloudflare-publish.yml');
+  expect(workflow).toMatch(/group: cloudflare-production\s+queue: max/);
   expect(workflow).toContain('git ls-remote --exit-code origin refs/heads/main');
   expect(workflow.indexOf('Verify deployment commit')).toBeLessThan(workflow.indexOf('Apply D1 Migrations'));
 });
@@ -26,7 +26,23 @@ it('requires same-checkout verification and a container smoke before publishing'
     expect(workflow.indexOf(gate)).toBeGreaterThan(0);
     expect(workflow.indexOf(gate)).toBeLessThan(push);
   }
-  const ci = read('.github/workflows/ci.yml');
-  expect(ci).toContain('scripts/smoke-runtime.sh worker');
-  expect(ci).toContain('scripts/smoke-runtime.sh docker');
+  const verify = read('.github/workflows/verify.yml');
+  expect(verify).toContain('scripts/smoke-runtime.sh worker');
+  expect(verify).toContain('scripts/smoke-runtime.sh docker');
+});
+
+it('deploys Cloudflare only after verification from the same workflow run', () => {
+  const automatic = read('.github/workflows/ci.yml');
+  const manual = read('.github/workflows/cloudflare-deploy.yml');
+  const verify = read('.github/workflows/verify.yml');
+  const publish = read('.github/workflows/cloudflare-publish.yml');
+  for (const caller of [automatic, manual]) {
+    expect(caller).toContain('uses: ./.github/workflows/verify.yml');
+    expect(caller).toMatch(/needs: (?:verify|\[verify, deploy-scope\])\s[\s\S]*uses: \.\/\.github\/workflows\/cloudflare-publish\.yml/);
+  }
+  const artifact = 'name: cloudflare-assets-${{ github.sha }}';
+  expect(verify).toContain(artifact);
+  expect(publish).toContain(artifact);
+  expect(publish).not.toMatch(/run-id:|pnpm run build|pnpm test/);
+  expect(publish).toContain("github.event_name != 'pull_request'");
 });
