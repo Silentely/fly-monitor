@@ -1,4 +1,5 @@
 # syntax=docker/dockerfile:1.7
+ARG BUILT_ASSETS=builder
 FROM node:22-alpine AS builder
 WORKDIR /app
 RUN corepack enable && corepack prepare pnpm@10.34.7 --activate
@@ -17,6 +18,11 @@ ENV APP_VERSION=${APP_VERSION} \
     BUILD_TIME=${BUILD_TIME}
 
 RUN pnpm install --frozen-lockfile && pnpm run build
+
+FROM scratch AS verified-build
+COPY --from=verified-assets / /app/
+
+FROM ${BUILT_ASSETS} AS assets
 
 # Production runtime image (lean, non-root, zero devDependencies/build tools)
 FROM node:22-alpine AS runner
@@ -38,12 +44,12 @@ ENV NODE_ENV=production \
 
 RUN addgroup -S flymon && adduser -S flymon -G flymon && mkdir -p /data && chown -R flymon:flymon /data
 
-COPY --from=builder /app/package.json /app/pnpm-workspace.yaml /app/pnpm-lock.yaml ./
-COPY --from=builder /app/packages ./packages
-COPY --from=builder /app/apps/standalone/package.json ./apps/standalone/package.json
-COPY --from=builder /app/apps/standalone/dist ./apps/standalone/dist
-COPY --from=builder /app/web/dist ./web/dist
-COPY --from=builder /app/migrations ./migrations
+COPY --from=assets /app/package.json /app/pnpm-workspace.yaml /app/pnpm-lock.yaml ./
+COPY --from=assets /app/packages ./packages
+COPY --from=assets /app/apps/standalone/package.json ./apps/standalone/package.json
+COPY --from=assets /app/apps/standalone/dist ./apps/standalone/dist
+COPY --from=assets /app/web/dist ./web/dist
+COPY --from=assets /app/migrations ./migrations
 
 RUN corepack enable && corepack prepare pnpm@10.34.7 --activate \
     && pnpm install --prod --frozen-lockfile --filter @fly-monitor/standalone... \

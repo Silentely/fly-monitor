@@ -6,76 +6,20 @@ name: Cloudflare Deploy
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths-ignore:
-      - "docs/**"
-      - "**.md"
+
+permissions:
+  contents: read
 
 jobs:
-  deploy:
-    runs-on: ubuntu-latest
+  verify:
     if: vars.ENABLE_CF_ACTIONS_DEPLOY == 'true' && github.ref == 'refs/heads/main'
-    concurrency:
-      group: cloudflare-production
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10.34.7
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - name: Prepare Wrangler Config
-        env:
-          CLOUDFLARE_D1_DATABASE_ID: ${{ vars.CLOUDFLARE_D1_DATABASE_ID }}
-          CLOUDFLARE_KV_NAMESPACE_ID: ${{ vars.CLOUDFLARE_KV_NAMESPACE_ID }}
-        run: |
-          node --input-type=module <<'NODE'
-          import { writeFileSync } from "node:fs";
-          import ts from "typescript";
+    uses: ./.github/workflows/verify.yml
+    with:
+      upload-cloudflare-assets: true
 
-          const d1Id = process.env.CLOUDFLARE_D1_DATABASE_ID?.trim();
-          const kvId = process.env.CLOUDFLARE_KV_NAMESPACE_ID?.trim();
-          if (!d1Id || !kvId) {
-            const missing = [
-              !d1Id && "CLOUDFLARE_D1_DATABASE_ID",
-              !kvId && "CLOUDFLARE_KV_NAMESPACE_ID",
-            ].filter(Boolean);
-            console.error(`::error::Missing GitHub Actions repository variables: ${missing.join(", ")}`);
-            process.exit(1);
-          }
-
-          const { config, error } = ts.readConfigFile("wrangler.jsonc", ts.sys.readFile);
-          if (error) throw new Error(ts.flattenDiagnosticMessageText(error.messageText, "\n"));
-
-          const database = config.d1_databases?.find(({ binding }) => binding === "DB");
-          const namespace = config.kv_namespaces?.find(({ binding }) => binding === "CACHE");
-          if (!database || !namespace) throw new Error("wrangler.jsonc must define the DB and CACHE bindings");
-
-          database.database_id = d1Id;
-          namespace.id = kvId;
-          config.vars = {
-            ...(config.vars ?? {}),
-            GIT_COMMIT: (process.env.GITHUB_SHA ?? "local").slice(0, 7),
-            BUILD_TIME: new Date().toISOString(),
-          };
-          writeFileSync("wrangler.ci.json", JSON.stringify(config, null, 2) + "\n");
-          NODE
-      - run: pnpm run build && pnpm run typecheck && pnpm test
-      - run: pnpm exec wrangler deploy --dry-run --config wrangler.ci.json
-      - name: Verify deployment commit
-        run: test "$(git ls-remote --exit-code origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
-      - name: Apply D1 Migrations
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: pnpm exec wrangler d1 migrations apply fly-monitor --remote --config wrangler.ci.json
-      - name: Deploy Worker
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: pnpm exec wrangler deploy --config wrangler.ci.json
+  deploy:
+    needs: verify
+    uses: ./.github/workflows/cloudflare-publish.yml
+    secrets:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
