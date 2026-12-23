@@ -1,5 +1,5 @@
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { extname, join, resolve } from 'node:path';
+import { readFile, realpath, stat } from 'node:fs/promises';
+import { extname, join, resolve, sep } from 'node:path';
 import { serve } from '@hono/node-server';
 import { DOCKER_DEFAULT_BUDGET, type RuntimeContext } from '@fly-monitor/shared';
 import { runMigrations } from '@fly-monitor/database';
@@ -96,40 +96,63 @@ export async function startStandaloneServer(opts: StandaloneServerOptions = {}) 
     details: { runtime: 'docker', flyctlVersion: flyctlVersion ?? null },
   });
 
-  // Serve built frontend static assets + SPA fallback
-  app.get('*', (c) => {
+  const resolvedStaticDir = await realpath(staticDir).catch(() => resolve(staticDir));
+  const resolvedStaticPrefix = resolvedStaticDir.endsWith(sep) ? resolvedStaticDir : `${resolvedStaticDir}${sep}`;
+
+  // Serve built frontend static assets + SPA fallback (async I/O + realpath symlink guard)
+  app.get('*', async (c) => {
     const reqPath = c.req.path === '/' ? '/index.html' : c.req.path;
-    const safePath = resolve(staticDir, `.${reqPath}`);
-    if (safePath.startsWith(resolve(staticDir)) && existsSync(safePath) && statSync(safePath).isFile()) {
-      const ext = extname(safePath);
-      const body = readFileSync(safePath);
-      return c.body(body, 200, {
-        'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
-        'Cache-Control': reqPath.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache',
-      });
+    const safePath = resolve(resolvedStaticDir, `.${reqPath}`);
+    if (safePath === resolvedStaticDir || safePath.startsWith(resolvedStaticPrefix)) {
+      try {
+        const realFilePath = await realpath(safePath);
+        if (realFilePath === resolvedStaticDir || realFilePath.startsWith(resolvedStaticPrefix)) {
+          const st = await stat(realFilePath);
+          if (st.isFile()) {
+            const ext = extname(realFilePath);
+            const body = await readFile(realFilePath);
+            return c.body(body, 200, {
+              'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
+              'Cache-Control': reqPath.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache',
+            });
+          }
+        }
+      } catch {
+        // Fall through to SPA index.html
+      }
     }
-    const indexPath = join(staticDir, 'index.html');
-    if (existsSync(indexPath)) {
-      return c.body(readFileSync(indexPath), 200, { 'Content-Type': 'text/html; charset=utf-8' });
+    const indexPath = join(resolvedStaticDir, 'index.html');
+    try {
+      const html = await readFile(indexPath);
+      return c.body(html, 200, { 'Content-Type': 'text/html; charset=utf-8' });
+    } catch {
+      return c.text('Fly Monitor API is running. Build frontend with `pnpm build:web` to serve UI.', 200);
     }
-    return c.text('Fly Monitor API is running. Build frontend with `pnpm build:web` to serve UI.', 200);
   });
 
-  // Lightweight persistent background scheduler (every 60s, bounded batch)
+  // Lightweight persistent background scheduler (every 60s, bounded batch, non-reentrant)
   let schedulerTimer: NodeJS.Timeout | null = null;
+  let schedulerStopped = false;
+  let schedulerInFlight: Promise<void> | null = null;
   if (opts.enableScheduler !== false) {
-    schedulerTimer = setInterval(async () => {
-      try {
-        await jobs.scheduleDueJobs();
-        await jobs.processBatch(3);
-        lastSchedulerSuccessAt = new Date().toISOString();
-      } catch (err) {
-        // Isolated scheduler tick
-        await systemLogs.error('jobs', `Background scheduler tick failed: ${err instanceof Error ? err.message : String(err)}`, {
-          details: { lastSchedulerSuccessAt },
-        });
-      }
-    }, 60_000);
+    const runSchedulerTick = () => {
+      if (schedulerStopped || schedulerInFlight) return;
+      schedulerInFlight = (async () => {
+        try {
+          await jobs.scheduleDueJobs();
+          await jobs.processBatch(3);
+          lastSchedulerSuccessAt = new Date().toISOString();
+        } catch (err) {
+          // Isolated scheduler tick
+          await systemLogs.error('jobs', `Background scheduler tick failed: ${err instanceof Error ? err.message : String(err)}`, {
+            details: { lastSchedulerSuccessAt },
+          });
+        }
+      })().finally(() => {
+        schedulerInFlight = null;
+      });
+    };
+    schedulerTimer = setInterval(runSchedulerTick, 60_000);
     schedulerTimer.unref();
   }
 
@@ -139,12 +162,57 @@ export async function startStandaloneServer(opts: StandaloneServerOptions = {}) 
     hostname: host,
   });
 
-  const shutdown = async () => {
-    if (schedulerTimer) clearInterval(schedulerTimer);
-    selfMonitor.stop();
-    transport.destroy();
-    server.close();
-    await db.close();
+  let shutdownPromise: Promise<void> | null = null;
+  const shutdown = () => {
+    if (shutdownPromise) return shutdownPromise;
+    shutdownPromise = (async () => {
+      schedulerStopped = true;
+      if (schedulerTimer) {
+        clearInterval(schedulerTimer);
+        schedulerTimer = null;
+      }
+      selfMonitor.stop();
+
+      const waitWithTimeout = async (promise: Promise<unknown>, timeoutMs: number) => {
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([
+            promise,
+            new Promise<void>((resolveTimeout) => {
+              timer = setTimeout(resolveTimeout, timeoutMs);
+              timer.unref();
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      };
+
+      const closeServerPromise = new Promise<void>((resolveClose) => {
+        server.close(() => resolveClose());
+        if ('closeIdleConnections' in server && typeof server.closeIdleConnections === 'function') {
+          server.closeIdleConnections();
+        }
+      });
+
+      let timedOut = false;
+      await waitWithTimeout(
+        Promise.allSettled([
+          closeServerPromise,
+          schedulerInFlight ?? Promise.resolve(),
+        ]),
+        5_000,
+      ).then(() => {
+        if (schedulerInFlight) timedOut = true;
+      });
+      if (timedOut) {
+        console.warn('[fly-monitor] Graceful shutdown timed out while waiting for active scheduler tick; closing resources.');
+      }
+
+      transport.destroy();
+      await db.close();
+    })();
+    return shutdownPromise;
   };
 
   return { server, app, runtime, shutdown };

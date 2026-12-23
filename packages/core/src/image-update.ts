@@ -3,6 +3,7 @@ import {
   generateId,
   nowIso,
   safeJsonParse,
+  type AccountTransport,
   type RuntimeContext,
 } from '@fly-monitor/shared';
 import { redactSensitiveText } from '@fly-monitor/security';
@@ -25,6 +26,16 @@ import {
 
 export type ImageCheckMode = 'notify_only' | 'auto_update';
 export type ImageCheckScopeType = 'all' | 'app';
+
+const WORKER_IMAGE_CHECK_SUBREQUESTS = 40;
+const WORKER_MIN_SUBREQUESTS_PER_APP = 6;
+
+class ImageCheckSubrequestBudgetError extends AppError {
+  constructor() {
+    super('BUDGET_EXCEEDED', 'Image check subrequest budget reached for this Worker execution', 429);
+    this.name = 'ImageCheckSubrequestBudgetError';
+  }
+}
 
 export interface ImageCheckRuleRow {
   id: string;
@@ -118,6 +129,7 @@ export interface PullLatestParams {
   registryCredentials?: RegistryCredentials;
   useCache?: boolean;
   signal?: AbortSignal;
+  transport?: AccountTransport;
   /**
    * When true (used by automated background updates), respect user-stopped or
    * auto-stopped apps: skip rolling update if all machines are stopped/suspended,
@@ -443,7 +455,8 @@ export class ImageUpdateService {
         throw new AppError('CONFLICT', `Deployment ${existing.id} cannot be retried in its current state`, 409);
       }
     }
-    const { client } = await this.accounts.createFlyClient(accountId);
+    const activeTransport = params.transport ?? this.runtime.transport;
+    const { client } = await this.accounts.createFlyClient(accountId, activeTransport);
     await assertNoActiveDeployment(db, client, accountId, appName, params.replace);
     const prevApp = await db.queryOne<{ current_image: string | null; current_digest: string | null; image_update_tag: string | null }>(
       'SELECT current_image, current_digest, image_update_tag FROM apps_snapshot WHERE account_id = ? AND app_name = ? LIMIT 1',
@@ -497,7 +510,7 @@ export class ImageUpdateService {
         const authCtx = await this.accounts.getAccountAuthContext(accountId);
         return resolveLatestImageDigest({
           image: imageToCheck,
-          transport: this.runtime.transport,
+          transport: activeTransport,
           proxy: authCtx.proxy,
           cache: this.runtime.cache,
           bypassCache: !params.useCache,
@@ -778,7 +791,64 @@ export class ImageUpdateService {
     const authCtxCache = new Map<string, Awaited<ReturnType<AccountService['getAccountAuthContext']>>>();
     const flyClientCache = new Map<string, Awaited<ReturnType<AccountService['createFlyClient']>>['client']>();
 
+    const isCloudflare = this.runtime.capabilities.runtime === 'cloudflare';
+    let remainingSubrequests = WORKER_IMAGE_CHECK_SUBREQUESTS;
+    const baseTransport = this.runtime.transport;
+    const budgetedTransport: AccountTransport = isCloudflare
+      ? {
+          supportedProtocols: baseTransport.supportedProtocols,
+          testProxy: baseTransport.testProxy.bind(baseTransport),
+          request: (req) => baseTransport.request({
+            ...req,
+            reserveSubrequests: (count) => {
+              if (count > remainingSubrequests) throw new ImageCheckSubrequestBudgetError();
+              remainingSubrequests -= count;
+            },
+          }),
+        }
+      : baseTransport;
+
+    // Pre-fetch machines_snapshot in chunks to avoid N+1 SQL queries per app
+    const machinesByAppKey = new Map<string, Array<{ image_digest: string | null; image_ref: string | null }>>();
+    const uniqueAppNames = Array.from(new Set(targetApps.map((a) => a.app_name)));
+    for (let offset = 0; offset < uniqueAppNames.length; offset += 50) {
+      const chunk = uniqueAppNames.slice(offset, offset + 50);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = await this.runtime.db.query<{
+        account_id: string;
+        app_name: string;
+        image_digest: string | null;
+        image_ref: string | null;
+      }>(
+        `SELECT account_id, app_name, image_digest, image_ref FROM machines_snapshot WHERE app_name IN (${placeholders})`,
+        chunk,
+      );
+      for (const m of rows) {
+        const key = `${m.account_id}\0${m.app_name}`;
+        let list = machinesByAppKey.get(key);
+        if (!list) {
+          list = [];
+          machinesByAppKey.set(key, list);
+        }
+        list.push({ image_digest: m.image_digest, image_ref: m.image_ref });
+      }
+    }
+
+    const startedAt = Date.now();
+    const timeBudgetMs = Math.max(5_000, this.runtime.budget.maxTaskExecutionMs - 2_000);
+    let processedApps = 0;
+    let lastProcessedAppId: string | undefined;
+    let budgetExhausted = false;
+
     for (const app of targetApps) {
+      if (
+        processedApps > 0 &&
+        (Date.now() - startedAt >= timeBudgetMs || (isCloudflare && remainingSubrequests < WORKER_MIN_SUBREQUESTS_PER_APP))
+      ) {
+        budgetExhausted = true;
+        break;
+      }
+
       const currentImage = app.current_image?.trim() || '';
       if (!currentImage) {
         skippedCount++;
@@ -792,14 +862,13 @@ export class ImageUpdateService {
           status: 'skipped_no_image',
           message: 'No container image recorded in apps_snapshot.',
         });
+        processedApps++;
+        lastProcessedAppId = app.id;
         continue;
       }
 
-      // Collect known digests from apps_snapshot + machines_snapshot (local read-only, zero upstream calls)
-      const machineRows = await this.runtime.db.query<{ image_digest: string | null; image_ref: string | null }>(
-        'SELECT image_digest, image_ref FROM machines_snapshot WHERE account_id = ? AND app_name = ?',
-        [app.account_id, app.app_name],
-      );
+      // Collect known digests from apps_snapshot + pre-fetched machines_snapshot (zero upstream calls)
+      const machineRows = machinesByAppKey.get(`${app.account_id}\0${app.app_name}`) ?? [];
       const localDigests: string[] = [];
       for (const m of machineRows) {
         let d = m.image_digest?.trim() || null;
@@ -816,6 +885,7 @@ export class ImageUpdateService {
         localDigests.push(app.current_digest.trim());
       }
 
+      let appBudgetExceeded = false;
       try {
         const parsed = parseImageReference(currentImage);
         let authCtx = authCtxCache.get(app.account_id);
@@ -825,13 +895,13 @@ export class ImageUpdateService {
         }
         let flyClient = flyClientCache.get(app.account_id);
         if (!flyClient) {
-          flyClient = (await this.accounts.createFlyClient(app.account_id)).client;
+          flyClient = (await this.accounts.createFlyClient(app.account_id, budgetedTransport)).client;
           flyClientCache.set(app.account_id, flyClient);
         }
 
         const resolved = await resolveLatestImageDigest({
           image: app.image_update_tag ? `${parsed.repositoryRef}:${app.image_update_tag}` : currentImage,
-          transport: this.runtime.transport,
+          transport: budgetedTransport,
           proxy: authCtx.proxy,
           cache: this.runtime.cache,
           bypassCache: true,
@@ -893,6 +963,7 @@ export class ImageUpdateService {
               useCache: true,
               respectStoppedState: true,
               preResolved: resolved,
+              transport: budgetedTransport,
             });
 
             if (deployRes.skippedStopped) {
@@ -993,6 +1064,9 @@ export class ImageUpdateService {
               message: deployRes.reason,
             });
           } catch (deployErr) {
+            if (deployErr instanceof ImageCheckSubrequestBudgetError || (deployErr instanceof AppError && deployErr.code === 'BUDGET_EXCEEDED')) {
+              throw deployErr;
+            }
             if (deployErr instanceof AppError && deployErr.code === 'CONFLICT') {
               skippedCount++;
               items.push({
@@ -1114,6 +1188,11 @@ export class ImageUpdateService {
           });
         }
       } catch (err) {
+        if (err instanceof ImageCheckSubrequestBudgetError || (err instanceof AppError && err.code === 'BUDGET_EXCEEDED')) {
+          appBudgetExceeded = true;
+          budgetExhausted = true;
+          break;
+        }
         const errMsg = redactSensitiveText(err instanceof Error ? err.message : String(err));
         if (err instanceof AppError && err.code === 'UNSUPPORTED_CAPABILITY') {
           unsupportedCount++;
@@ -1140,6 +1219,11 @@ export class ImageUpdateService {
             message: errMsg,
           });
         }
+      } finally {
+        if (!appBudgetExceeded) {
+          processedApps++;
+          lastProcessedAppId = app.id;
+        }
       }
     }
 
@@ -1148,7 +1232,7 @@ export class ImageUpdateService {
     const status: ImageCheckRuleRunSummary['status'] =
       totalErrors === 0
         ? 'succeeded'
-        : targetApps.length > 0 && failedCount === targetApps.length
+        : processedApps > 0 && failedCount === processedApps
           ? 'failed'
           : 'partial_error';
 
@@ -1158,7 +1242,7 @@ export class ImageUpdateService {
       mode: rule.mode,
       effectiveMode,
       checkedAt,
-      checkedCount: targetApps.length,
+      checkedCount: processedApps,
       updatesFound,
       updatedCount,
       notifiedCount,
@@ -1171,6 +1255,10 @@ export class ImageUpdateService {
       items,
     };
 
+    const nextAppId = budgetExhausted
+      ? (lastProcessedAppId ?? (cursor || undefined))
+      : (apps.length > maxApps ? targetApps.at(-1)?.id : undefined);
+
     await this.runtime.db.execute(
       `UPDATE automation_rules
        SET last_run_at = ?, last_status = ?, last_result = ?, updated_at = ?
@@ -1178,7 +1266,7 @@ export class ImageUpdateService {
       [checkedAt, status, JSON.stringify({
         ...summary,
         scanScope: scope,
-        nextAppId: apps.length > maxApps ? targetApps.at(-1)?.id : undefined,
+        nextAppId,
       }), checkedAt, rule.id],
     );
 

@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useMemo, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AlertCircle, AlertTriangle, CheckCircle2, Info, X } from 'lucide-react';
 
@@ -82,6 +82,26 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
       window.clearTimeout(existing);
       timers.current.delete(id);
     }
+  }, []);
+
+  useEffect(() => {
+    const liveIds = new Set(items.map((item) => item.id));
+    for (const [id, timer] of timers.current.entries()) {
+      if (!liveIds.has(id)) {
+        window.clearTimeout(timer);
+        timers.current.delete(id);
+      }
+    }
+  }, [items]);
+
+  useEffect(() => {
+    const activeTimers = timers.current;
+    return () => {
+      for (const timer of activeTimers.values()) {
+        window.clearTimeout(timer);
+      }
+      activeTimers.clear();
+    };
   }, []);
 
   const show = useCallback(

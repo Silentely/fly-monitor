@@ -420,6 +420,7 @@ async function lookupFlyImage(
     };
   } catch (err) {
     if (options.signal?.aborted) throw err;
+    if (err instanceof AppError && err.code === 'BUDGET_EXCEEDED') throw err;
     return null;
   }
 }
@@ -459,6 +460,7 @@ async function lookupDockerHubTag(
     });
   } catch (err) {
     if (options.signal?.aborted) throw err;
+    if (err instanceof AppError && err.code === 'BUDGET_EXCEEDED') throw err;
     return { status: null, outcome: 'transport_error' };
   }
   if (res.status !== 200) return { status: res.status, outcome: 'http_error' };

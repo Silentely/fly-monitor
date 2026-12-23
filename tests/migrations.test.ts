@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
-import { getCurrentSchemaVersion, MIGRATIONS, runMigrations } from '../packages/database/src/index.js';
+import { getCurrentSchemaVersion, LATEST_SCHEMA_VERSION, MIGRATIONS, runMigrations } from '../packages/database/src/index.js';
 import { NodeSqliteProvider } from '../packages/runtime/node/src/index.js';
 
 describe('Metrics scheduling index migration', () => {
@@ -14,12 +14,24 @@ describe('Metrics scheduling index migration', () => {
         "INSERT INTO metrics_aggregates (id, account_id, org_slug, app_name, bucket_start) VALUES ('metric', 'acc', 'org', 'app', '2026-11-01')",
       );
 
-      expect(await runMigrations(db)).toEqual({ applied: ['0002', '0003', '0004', '0005', '0006', '0007', '0008'], currentVersion: '0008' });
-      expect(await getCurrentSchemaVersion(db)).toBe('0008');
+      expect(await runMigrations(db)).toEqual({
+        applied: ['0002', '0003', '0004', '0005', '0006', '0007', '0008', '0009'],
+        currentVersion: '0009',
+      });
+      expect(LATEST_SCHEMA_VERSION).toBe('0009');
+      expect(await getCurrentSchemaVersion(db)).toBe('0009');
       expect(await db.query('SELECT id FROM metrics_aggregates')).toEqual([{ id: 'metric' }]);
       expect(await db.query<{ name: string }>('PRAGMA index_info(idx_metrics_org_created)'))
         .toMatchObject([{ name: 'org_slug' }, { name: 'created_at' }]);
-      expect(await runMigrations(db)).toEqual({ applied: [], currentVersion: '0008' });
+      expect(await db.query<{ name: string }>('PRAGMA index_info(idx_apps_app_name)'))
+        .toMatchObject([{ name: 'app_name' }]);
+      expect(await db.query<{ name: string }>('PRAGMA index_info(idx_billing_org_synced)'))
+        .toMatchObject([{ name: 'organization_id' }, { name: 'synced_at' }]);
+      expect(await db.query<{ name: string }>('PRAGMA index_info(idx_notification_logs_cooldown)'))
+        .toMatchObject([{ name: 'channel_id' }, { name: 'dedup_key' }, { name: 'status' }, { name: 'created_at' }]);
+      expect(await db.query<{ name: string }>('PRAGMA index_info(idx_jobs_status_updated)'))
+        .toMatchObject([{ name: 'status' }, { name: 'updated_at' }]);
+      expect(await runMigrations(db)).toEqual({ applied: [], currentVersion: '0009' });
     } finally {
       await db.close();
     }
@@ -30,9 +42,18 @@ describe('Metrics scheduling index migration', () => {
     try {
       await db.execRaw(await readFile(new URL('../migrations/0001_initial.sql', import.meta.url), 'utf8'));
       await db.execRaw(await readFile(new URL('../migrations/0002_metrics_org_created.sql', import.meta.url), 'utf8'));
+      await db.execRaw(await readFile(new URL('../migrations/0009_hot_query_indexes.sql', import.meta.url), 'utf8'));
 
       expect(await db.query('PRAGMA index_info(idx_metrics_org_created)'))
         .toMatchObject([{ name: 'org_slug' }, { name: 'created_at' }]);
+      expect(await db.query('PRAGMA index_info(idx_apps_app_name)'))
+        .toMatchObject([{ name: 'app_name' }]);
+      expect(await db.query('PRAGMA index_info(idx_billing_org_synced)'))
+        .toMatchObject([{ name: 'organization_id' }, { name: 'synced_at' }]);
+      expect(await db.query('PRAGMA index_info(idx_notification_logs_cooldown)'))
+        .toMatchObject([{ name: 'channel_id' }, { name: 'dedup_key' }, { name: 'status' }, { name: 'created_at' }]);
+      expect(await db.query('PRAGMA index_info(idx_jobs_status_updated)'))
+        .toMatchObject([{ name: 'status' }, { name: 'updated_at' }]);
       expect(await db.query(
         'EXPLAIN QUERY PLAN SELECT MAX(created_at) FROM metrics_aggregates WHERE org_slug = ?',
         ['org'],

@@ -1,9 +1,59 @@
 import { t, type Locale } from './i18n';
 
+interface InFlightEntry {
+  controller: AbortController;
+  promise: Promise<unknown>;
+  subscribers: number;
+  epoch: number;
+}
+
 const MAX_CACHE_ENTRIES = 80;
 const DEFAULT_CACHE_MAX_AGE_MS = 120_000;
 const responseCache = new Map<string, { data: unknown; storedAt: number }>();
-const inFlightGets = new Map<string, Promise<unknown>>();
+const inFlightGets = new Map<string, InFlightEntry>();
+const cacheKeyListeners = new Map<string, Set<() => void>>();
+let cacheEpoch = 0;
+
+function notifyCacheKey(path: string): void {
+  const listeners = cacheKeyListeners.get(path);
+  if (!listeners) return;
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
+function notifyAllCacheListeners(prefix?: string): void {
+  for (const [key, listeners] of cacheKeyListeners.entries()) {
+    if (prefix && !key.startsWith(prefix)) continue;
+    for (const listener of listeners) {
+      listener();
+    }
+  }
+}
+
+export function subscribeApiCacheKey(path: string, listener: () => void): () => void {
+  let set = cacheKeyListeners.get(path);
+  if (!set) {
+    set = new Set();
+    cacheKeyListeners.set(path, set);
+  }
+  set.add(listener);
+  return () => {
+    set?.delete(listener);
+    if (set && set.size === 0) {
+      cacheKeyListeners.delete(path);
+    }
+  };
+}
+
+function createAbortError(): Error {
+  if (typeof DOMException !== 'undefined') {
+    return new DOMException('The operation was aborted.', 'AbortError');
+  }
+  const err = new Error('The operation was aborted.');
+  err.name = 'AbortError';
+  return err;
+}
 
 export class ApiError extends Error {
   readonly status: number;
@@ -46,19 +96,71 @@ export function getCachedResponse<T>(path: string, maxAgeMs = DEFAULT_CACHE_MAX_
 export function setCachedResponse<T>(path: string, data: T): void {
   if (responseCache.size >= MAX_CACHE_ENTRIES && !responseCache.has(path)) {
     const oldestKey = responseCache.keys().next().value;
-    if (oldestKey !== undefined) responseCache.delete(oldestKey);
+    if (oldestKey !== undefined) {
+      responseCache.delete(oldestKey);
+      notifyCacheKey(oldestKey);
+    }
   }
   responseCache.set(path, { data, storedAt: Date.now() });
+  notifyCacheKey(path);
 }
 
 export function clearApiCache(prefix?: string): void {
+  cacheEpoch += 1;
   if (!prefix) {
     responseCache.clear();
+    inFlightGets.clear();
+    notifyAllCacheListeners();
     return;
   }
   for (const key of responseCache.keys()) {
     if (key.startsWith(prefix)) responseCache.delete(key);
   }
+  for (const key of inFlightGets.keys()) {
+    if (key.startsWith(prefix)) inFlightGets.delete(key);
+  }
+  notifyAllCacheListeners(prefix);
+}
+
+async function performFetch<T>(
+  path: string,
+  method: string,
+  options?: { body?: unknown; signal?: AbortSignal; skipCache?: boolean; expectedEpoch?: number },
+): Promise<T> {
+  const isGet = method === 'GET';
+  const res = await fetch(path, {
+    method,
+    headers: options?.body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    body: options?.body !== undefined ? JSON.stringify(options.body) : undefined,
+    credentials: 'include',
+    signal: options?.signal,
+  });
+
+  const text = await res.text();
+  let json: Record<string, unknown> = {};
+  try {
+    json = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  } catch {
+    // Non-JSON response
+  }
+
+  if (!res.ok) {
+    if (res.status === 401) {
+      notifyUnauthorized(path);
+    }
+    const errObj = json.error as { message?: string; code?: string } | undefined;
+    throw new ApiError(errObj?.message ?? `Request failed (${res.status})`, res.status, errObj?.code);
+  }
+
+  if (isGet && !options?.skipCache) {
+    if (options?.expectedEpoch === undefined || options.expectedEpoch === cacheEpoch) {
+      setCachedResponse(path, json);
+    }
+  } else if (!isGet) {
+    clearApiCache();
+  }
+
+  return json as T;
 }
 
 export async function apiRequest<T = unknown>(
@@ -68,54 +170,88 @@ export async function apiRequest<T = unknown>(
   const method = (options?.method ?? 'GET').toUpperCase();
   const isGet = method === 'GET';
 
-  if (isGet && !options?.signal && !options?.skipCache) {
-    const existing = inFlightGets.get(path);
-    if (existing) return existing as Promise<T>;
+  if (options?.signal?.aborted) {
+    throw createAbortError();
   }
 
-  const exec = (async () => {
-    const res = await fetch(path, {
-      method,
-      headers: options?.body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
-      body: options?.body !== undefined ? JSON.stringify(options.body) : undefined,
-      credentials: 'include',
-      signal: options?.signal,
-    });
+  if (!isGet || options?.skipCache) {
+    return performFetch<T>(path, method, options);
+  }
 
-    const text = await res.text();
-    let json: Record<string, unknown> = {};
-    try {
-      json = text ? (JSON.parse(text) as Record<string, unknown>) : {};
-    } catch {
-      // Non-JSON response
-    }
-
-    if (!res.ok) {
-      if (res.status === 401) {
-        notifyUnauthorized(path);
+  // Reference-counted in-flight GET deduplication scoped by cacheEpoch.
+  const requestEpoch = cacheEpoch;
+  let entry = inFlightGets.get(path);
+  if (entry && entry.epoch !== requestEpoch) {
+    entry = undefined;
+  }
+  if (!entry) {
+    const controller = new AbortController();
+    const promise = performFetch<T>(path, method, {
+      body: options?.body,
+      signal: controller.signal,
+      skipCache: false,
+      expectedEpoch: requestEpoch,
+    }).finally(() => {
+      if (inFlightGets.get(path) === entry) {
+        inFlightGets.delete(path);
       }
-      const errObj = json.error as { message?: string; code?: string } | undefined;
-      throw new ApiError(errObj?.message ?? `Request failed (${res.status})`, res.status, errObj?.code);
-    }
-
-    if (isGet && !options?.skipCache) {
-      setCachedResponse(path, json);
-    } else if (!isGet) {
-      clearApiCache();
-    }
-
-    return json as T;
-  })();
-
-  if (isGet && !options?.signal && !options?.skipCache) {
-    inFlightGets.set(path, exec);
-    const cleanup = () => {
-      inFlightGets.delete(path);
-    };
-    exec.then(cleanup, cleanup);
+    });
+    entry = { controller, promise, subscribers: 0, epoch: requestEpoch };
+    inFlightGets.set(path, entry);
   }
 
-  return exec;
+  entry.subscribers += 1;
+  const activeEntry = entry;
+  const callerSignal = options?.signal;
+
+  if (!callerSignal) {
+    try {
+      return (await activeEntry.promise) as T;
+    } finally {
+      activeEntry.subscribers = Math.max(0, activeEntry.subscribers - 1);
+    }
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+
+    const releaseSubscriber = (shouldAbortShared: boolean) => {
+      if (settled) return;
+      settled = true;
+      callerSignal.removeEventListener('abort', onAbort);
+      activeEntry.subscribers = Math.max(0, activeEntry.subscribers - 1);
+      if (shouldAbortShared && activeEntry.subscribers === 0) {
+        if (inFlightGets.get(path) === activeEntry) {
+          inFlightGets.delete(path);
+        }
+        activeEntry.controller.abort();
+      }
+    };
+
+    const onAbort = () => {
+      releaseSubscriber(true);
+      reject(createAbortError());
+    };
+
+    callerSignal.addEventListener('abort', onAbort, { once: true });
+    if (callerSignal.aborted) {
+      onAbort();
+      return;
+    }
+
+    activeEntry.promise.then(
+      (value) => {
+        if (settled) return;
+        releaseSubscriber(false);
+        resolve(value as T);
+      },
+      (err) => {
+        if (settled) return;
+        releaseSubscriber(false);
+        reject(err);
+      },
+    );
+  });
 }
 
 export async function apiUploadPart(

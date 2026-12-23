@@ -41,14 +41,18 @@ export function Modal({
   const panelRef = useRef<HTMLDivElement | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
 
+  const latestRef = useRef({ busy, dirty, confirmDiscard, onClose, initialFocusRef });
+  latestRef.current = { busy, dirty, confirmDiscard, onClose, initialFocusRef };
+
   const attemptClose = () => {
-    if (busy) return;
-    if (dirty && !confirmDiscard) {
+    const { busy: curBusy, dirty: curDirty, confirmDiscard: curConfirm, onClose: curClose } = latestRef.current;
+    if (curBusy) return;
+    if (curDirty && !curConfirm) {
       setConfirmDiscard(true);
       return;
     }
     setConfirmDiscard(false);
-    onClose();
+    curClose();
   };
 
   useEffect(() => {
@@ -59,23 +63,25 @@ export function Modal({
     const prevActive = document.activeElement as HTMLElement | null;
     const unlock = acquireBodyScrollLock();
     const raf = window.requestAnimationFrame(() => {
-      focusInitialElement(panelRef.current, initialFocusRef);
+      focusInitialElement(panelRef.current, latestRef.current.initialFocusRef);
     });
 
     const onKeyDown = (e: KeyboardEvent) => {
+      const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
+      const lastDialog = dialogs[dialogs.length - 1];
+      if (lastDialog && lastDialog !== panelRef.current) return;
+
       if (e.key === 'Escape') {
         if (document.querySelector('[role="menu"]')) return;
-        const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
-        const lastDialog = dialogs[dialogs.length - 1];
-        if (lastDialog && lastDialog !== panelRef.current) return;
         e.stopPropagation();
-        if (busy) return;
-        if (dirty && !confirmDiscard) {
+        const { busy: curBusy, dirty: curDirty, confirmDiscard: curConfirm, onClose: curClose } = latestRef.current;
+        if (curBusy) return;
+        if (curDirty && !curConfirm) {
           setConfirmDiscard(true);
           return;
         }
         setConfirmDiscard(false);
-        onClose();
+        curClose();
         return;
       }
       trapFocusOnTab(e, panelRef.current);
@@ -90,7 +96,7 @@ export function Modal({
         prevActive.focus();
       }
     };
-  }, [open, busy, dirty, confirmDiscard, onClose, initialFocusRef]);
+  }, [open]);
 
   if (!open || typeof document === 'undefined') return null;
 

@@ -4,7 +4,7 @@ import { Search, ArrowRight, RefreshCw, Sun, Moon, Languages, Play } from 'lucid
 import { apiRequest, getCachedResponse } from '../../lib/api';
 import { t, type Locale } from '../../lib/i18n';
 import type { Theme } from '../../lib/theme';
-import { acquireBodyScrollLock } from './overlayUtils';
+import { acquireBodyScrollLock, trapFocusOnTab } from './overlayUtils';
 
 export interface CommandNavItem {
   key: string;
@@ -51,6 +51,9 @@ export function CommandPalette({
     () => getCachedResponse<{ items: Array<{ id: string; name: string; status: string }> }>('/api/v1/accounts')?.items ?? [],
   );
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) {
@@ -58,8 +61,23 @@ export function CommandPalette({
       setActiveIdx(0);
       return;
     }
+    const prevActive = document.activeElement as HTMLElement | null;
     const unlock = acquireBodyScrollLock();
     const raf = window.requestAnimationFrame(() => inputRef.current?.focus());
+
+    const onDocKeyDown = (e: KeyboardEvent) => {
+      const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
+      const lastDialog = dialogs[dialogs.length - 1];
+      if (lastDialog && lastDialog !== panelRef.current) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onCloseRef.current();
+        return;
+      }
+      trapFocusOnTab(e, panelRef.current);
+    };
+    document.addEventListener('keydown', onDocKeyDown, true);
 
     const controller = new AbortController();
     void Promise.all([
@@ -70,7 +88,11 @@ export function CommandPalette({
     return () => {
       controller.abort();
       window.cancelAnimationFrame(raf);
+      document.removeEventListener('keydown', onDocKeyDown, true);
       unlock();
+      if (prevActive && typeof prevActive.focus === 'function') {
+        prevActive.focus();
+      }
     };
   }, [open]);
 
@@ -173,10 +195,12 @@ export function CommandPalette({
       }}
     >
       <div
+        ref={panelRef}
         className="cmdk-panel"
         role="dialog"
         aria-modal="true"
         aria-label={t(locale, 'cmdkTitle')}
+        tabIndex={-1}
         onKeyDown={(e) => {
           if (e.key === 'Escape') {
             e.preventDefault();

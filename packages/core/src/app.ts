@@ -1118,6 +1118,47 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
       return c.json(result, result.updated ? 201 : 200);
     }
 
+    const idempotencyKey = body.idempotencyKey?.trim() || null;
+    const resolveIdempotentReplay = async (key: string) => {
+      const existingDep = await runtime.db.queryOne<{
+        id: string;
+        account_id: string;
+        app_name: string;
+        deploy_type: string;
+        status: string;
+        image_ref: string | null;
+        image_digest: string | null;
+        remote_deployment_id: string | null;
+      }>(
+        'SELECT id, account_id, app_name, deploy_type, status, image_ref, image_digest, remote_deployment_id FROM deployments WHERE idempotency_key = ? LIMIT 1',
+        [key],
+      );
+      if (!existingDep) return null;
+      if (
+        existingDep.account_id !== accountId ||
+        existingDep.app_name !== appName ||
+        existingDep.deploy_type !== body.deployType
+      ) {
+        throw new AppError('CONFLICT', 'The idempotency key belongs to a different deployment', 409);
+      }
+      return c.json({
+        id: existingDep.id,
+        idempotentReplay: true,
+        status: existingDep.status,
+        mode: existingDep.deploy_type === 'image' || existingDep.deploy_type === 'rollback'
+          ? 'machines_rolling_image'
+          : 'fly_deployments_api',
+        image: existingDep.image_ref,
+        digest: existingDep.image_digest,
+        remoteDeploymentId: existingDep.remote_deployment_id,
+      }, 200);
+    };
+
+    if (idempotencyKey) {
+      const replay = await resolveIdempotentReplay(idempotencyKey);
+      if (replay) return replay;
+    }
+
     const { client } = await accounts.createFlyClient(accountId);
     await assertNoActiveDeployment(runtime.db, client, accountId, appName, body.replace);
     const prevApp = await runtime.db.queryOne<{ current_image: string | null; current_digest: string | null }>(
@@ -1158,11 +1199,12 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
         throw new AppError('BAD_REQUEST', `App "${appName}" has no existing machines to roll out image "${targetImage}".`, 400);
       }
 
-      await runtime.db.execute(
+      const insertRes = await runtime.db.execute(
         `INSERT INTO deployments (
            id, account_id, app_name, remote_deployment_id, deploy_type, status, source_ref,
            image_ref, image_digest, previous_image_ref, previous_image_digest, triggered_by, idempotency_key, started_at, updated_at
-         ) VALUES (?, ?, ?, NULL, ?, 'running', NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, NULL, ?, 'running', NULL, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(idempotency_key) DO NOTHING`,
         [
           depId,
           accountId,
@@ -1173,11 +1215,16 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
           prevApp?.current_image ?? null,
           prevApp?.current_digest ?? null,
           user.username,
-          body.idempotencyKey ?? null,
+          idempotencyKey,
           now,
           now,
         ],
       );
+      if (idempotencyKey && insertRes.changes === 0) {
+        const replay = await resolveIdempotentReplay(idempotencyKey);
+        if (replay) return replay;
+        throw new AppError('CONFLICT', 'A deployment with this idempotency key already exists', 409);
+      }
 
       const updatedMachines: string[] = [];
       try {
@@ -1205,13 +1252,25 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
             }
           }
         }
+
+        const finishedAt = nowIso();
+        await runtime.db.batch([
+          {
+            sql: `UPDATE deployments SET status = 'succeeded', remote_deployment_id = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
+            params: [`machines:${updatedMachines.join(',')}`, finishedAt, finishedAt, depId],
+          },
+          {
+            sql: 'UPDATE apps_snapshot SET current_image = ?, current_digest = COALESCE(?, current_digest), updated_at = ? WHERE account_id = ? AND app_name = ?',
+            params: [targetImage, explicitDigest, finishedAt, accountId, appName],
+          },
+        ]);
       } catch (err) {
         const errMsg = redactSensitiveText(err instanceof Error ? err.message : String(err));
         const failedAt = nowIso();
         await runtime.db.execute(
           `UPDATE deployments SET status = 'failed', remote_deployment_id = ?, error_message = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
           [updatedMachines.length > 0 ? `machines:${updatedMachines.join(',')}` : null, errMsg, failedAt, failedAt, depId],
-        );
+        ).catch(() => {});
         await auth.writeAudit({
           actor: user,
           action: `deployment.${body.deployType}`,
@@ -1224,15 +1283,6 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
         throw err;
       }
 
-      const finishedAt = nowIso();
-      await runtime.db.execute(
-        `UPDATE deployments SET status = 'succeeded', remote_deployment_id = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
-        [`machines:${updatedMachines.join(',')}`, finishedAt, finishedAt, depId],
-      );
-      await runtime.db.execute(
-        'UPDATE apps_snapshot SET current_image = ?, current_digest = COALESCE(?, current_digest), updated_at = ? WHERE account_id = ? AND app_name = ?',
-        [targetImage, explicitDigest, finishedAt, accountId, appName],
-      );
       await runtime.cache.delete('overview:summary');
 
       await auth.writeAudit({
@@ -1248,35 +1298,62 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     }
 
     // GitHub / Fly Launch source deployment via api.fly.io Deployments API
-    const remote = await client.createDeployment(appName, {
-      ref: body.ref?.trim() || undefined,
-      config: body.config,
-      replace: body.replace,
-    });
-    const remoteDeployment = remoteDeploymentFields(remote.data);
-    const observedAt = nowIso();
-
-    await runtime.db.execute(
+    const trimmedRef = body.ref?.trim() || null;
+    const sourceClaim = await runtime.db.execute(
       `INSERT INTO deployments (
          id, account_id, app_name, remote_deployment_id, deploy_type, status, source_ref,
          image_ref, previous_image_ref, previous_image_digest, triggered_by, idempotency_key, started_at, updated_at, finished_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, NULL, ?, 'running', ?, NULL, ?, ?, ?, ?, ?, ?, NULL)
+       ON CONFLICT(idempotency_key) DO NOTHING`,
       [
         depId,
         accountId,
         appName,
-        remoteDeployment.id || null,
         body.deployType,
-        remoteDeployment.status ?? 'running',
-        body.ref?.trim() || null,
-        null,
+        trimmedRef,
         prevApp?.current_image ?? null,
         prevApp?.current_digest ?? null,
         user.username,
-        body.idempotencyKey ?? null,
+        idempotencyKey,
         now,
+        now,
+      ],
+    );
+    if (idempotencyKey && sourceClaim.changes === 0) {
+      const replay = await resolveIdempotentReplay(idempotencyKey);
+      if (replay) return replay;
+      throw new AppError('CONFLICT', 'A deployment with this idempotency key already exists', 409);
+    }
+
+    let remote: Awaited<ReturnType<typeof client.createDeployment>>;
+    try {
+      remote = await client.createDeployment(appName, {
+        ref: trimmedRef || undefined,
+        config: body.config,
+        replace: body.replace,
+      });
+    } catch (err) {
+      const errMsg = redactSensitiveText(err instanceof Error ? err.message : String(err));
+      const failedAt = nowIso();
+      await runtime.db.execute(
+        `UPDATE deployments SET status = 'failed', error_message = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
+        [errMsg, failedAt, failedAt, depId],
+      ).catch(() => {});
+      throw err;
+    }
+    const remoteDeployment = remoteDeploymentFields(remote.data);
+    const observedAt = nowIso();
+
+    await runtime.db.execute(
+      `UPDATE deployments
+       SET remote_deployment_id = ?, status = ?, updated_at = ?, finished_at = ?
+       WHERE id = ?`,
+      [
+        remoteDeployment.id || null,
+        remoteDeployment.status ?? 'running',
         observedAt,
         remoteDeployment.status ? observedAt : null,
+        depId,
       ],
     );
 

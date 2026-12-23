@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { RefreshCw, Search } from 'lucide-react';
 import { t, type Locale } from '../../lib/i18n';
+import { useVisibilityPolling } from '../../lib/useVisibilityPolling';
 import { CopyButton } from '../ui';
 import type { LogEntry } from './types';
 
@@ -15,19 +16,17 @@ export function AppLogsTab({
   logs: LogEntry[];
   logsNextToken: string | null;
   busy: boolean;
-  onLoadLogs: (append: boolean) => void;
+  onLoadLogs: (append: boolean, signal?: AbortSignal) => Promise<void>;
 }) {
   const [filterText, setFilterText] = useState('');
   const [levelFilter, setLevelFilter] = useState('all');
   const [autoPoll, setAutoPoll] = useState(false);
 
-  useEffect(() => {
-    if (!autoPoll) return;
-    const timer = window.setInterval(() => {
-      onLoadLogs(false);
-    }, 5000);
-    return () => window.clearInterval(timer);
-  }, [autoPoll, onLoadLogs]);
+  useVisibilityPolling(
+    (signal) => onLoadLogs(false, signal),
+    5000,
+    autoPoll,
+  );
 
   const filteredLogs = useMemo(() => {
     const q = filterText.trim().toLowerCase();

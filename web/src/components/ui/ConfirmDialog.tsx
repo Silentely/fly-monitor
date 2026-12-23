@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, ShieldAlert } from 'lucide-react';
 import { Modal } from './Modal';
 
@@ -52,12 +52,24 @@ export function ConfirmProvider({ children }: { children: React.ReactNode }) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const confirmBtnRef = useRef<HTMLButtonElement | null>(null);
 
+  const pendingRef = useRef<PendingRequest | null>(null);
+  pendingRef.current = pending;
+
+  useEffect(() => {
+    return () => {
+      pendingRef.current?.resolve(false);
+    };
+  }, []);
+
   const confirm = useCallback<ConfirmFn>((options) => {
     return new Promise<boolean>((resolve) => {
       setTypedText('');
       setSubmitting(false);
       setSubmitError(null);
-      setPending({ options, resolve });
+      setPending((prev) => {
+        prev?.resolve(false);
+        return { options, resolve };
+      });
     });
   }, []);
 
@@ -72,7 +84,8 @@ export function ConfirmProvider({ children }: { children: React.ReactNode }) {
 
   const handleConfirm = async () => {
     if (!pending || submitting) return;
-    const { options, resolve } = pending;
+    const currentPending = pending;
+    const { options, resolve } = currentPending;
     if (options.requireTypedText && typedText !== options.requireTypedText) {
       return;
     }
@@ -86,11 +99,13 @@ export function ConfirmProvider({ children }: { children: React.ReactNode }) {
     setSubmitError(null);
     try {
       await options.onConfirm();
+      if (pendingRef.current !== currentPending) return;
       setPending(null);
       setTypedText('');
       setSubmitting(false);
       resolve(true);
     } catch (err) {
+      if (pendingRef.current !== currentPending) return;
       setSubmitting(false);
       setSubmitError(err instanceof Error ? err.message : String(err));
     }

@@ -72,6 +72,19 @@ export function AppsPage({ locale }: { locale: Locale }) {
   const orgListId = useId();
   const toast = useToast();
   const confirm = useConfirm();
+  const subTabControllers = useRef<{
+    logs: AbortController | null;
+    secrets: AbortController | null;
+    networking: AbortController | null;
+    deployments: AbortController | null;
+  }>({ logs: null, secrets: null, networking: null, deployments: null });
+
+  const abortSubTabRequests = useCallback(() => {
+    for (const key of ['logs', 'secrets', 'networking', 'deployments'] as const) {
+      subTabControllers.current[key]?.abort();
+      subTabControllers.current[key] = null;
+    }
+  }, []);
 
   // Debounce search input
   useEffect(() => {
@@ -137,11 +150,19 @@ export function AppsPage({ locale }: { locale: Locale }) {
       selection.current = current;
       setSelectedApp(appName);
       if (!keepSubTab) {
+        abortSubTabRequests();
         setDetail(null);
         setSubTab('machines');
         setLogs([]);
         setLogsNextToken(null);
+        setSecrets([]);
+        setSecretKey('');
+        setSecretVal('');
+        setNetworking({ ips: [], certificates: [] });
         setRemoteDeployments(null);
+        setDeployImage('');
+        setDeployRef('');
+        setBusyAction((prev) => (prev === 'logs' ? null : prev));
         if (!isTestHarnessPath()) {
           updateSearchParams({ app: appName, accountId }, true);
         }
@@ -177,14 +198,25 @@ export function AppsPage({ locale }: { locale: Locale }) {
   }, [apps, openApp]);
 
   const closeDrawer = useCallback(() => {
+    abortSubTabRequests();
     selection.current?.controller.abort();
     selection.current = null;
     setSelectedApp(null);
     setDetail(null);
+    setLogs([]);
+    setLogsNextToken(null);
+    setSecrets([]);
+    setSecretKey('');
+    setSecretVal('');
+    setNetworking({ ips: [], certificates: [] });
+    setRemoteDeployments(null);
+    setDeployImage('');
+    setDeployRef('');
+    setBusyAction((prev) => (prev === 'logs' ? null : prev));
     if (!isTestHarnessPath()) {
       updateSearchParams({ app: null, accountId: null }, true);
     }
-  }, []);
+  }, [abortSubTabRequests]);
 
   const handleCreateApp = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -341,35 +373,68 @@ export function AppsPage({ locale }: { locale: Locale }) {
   };
 
   const loadLogs = useCallback(
-    async (append = false) => {
-      if (!detail || busyAction === 'logs') return;
+    async (append = false, externalSignal?: AbortSignal): Promise<void> => {
+      const current = selection.current;
+      if (!detail || !current || detail.app.app_name !== current.name || detail.app.account_id !== current.accountId) return;
+      if (externalSignal?.aborted || current.controller.signal.aborted) return;
+
+      subTabControllers.current.logs?.abort();
+      const controller = new AbortController();
+      subTabControllers.current.logs = controller;
+
+      const onAbort = () => controller.abort();
+      current.controller.signal.addEventListener('abort', onAbort, { once: true });
+      externalSignal?.addEventListener('abort', onAbort, { once: true });
+
       setBusyAction('logs');
       try {
-        const qs = new URLSearchParams({ accountId: detail.app.account_id });
+        const qs = new URLSearchParams({ accountId: current.accountId });
         if (append && logsNextToken) qs.set('nextToken', logsNextToken);
         const res = await apiRequest<{ entries: LogEntry[]; nextToken: string | null }>(
-          `/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/logs?${qs.toString()}`,
+          `/api/v1/apps/${encodeURIComponent(current.name)}/logs?${qs.toString()}`,
+          { signal: controller.signal },
         );
+        if (selection.current !== current || subTabControllers.current.logs !== controller || controller.signal.aborted) return;
         setLogs((prev) => (append ? [...prev, ...res.entries].slice(-200) : res.entries));
         setLogsNextToken(res.nextToken ?? null);
       } catch (err) {
+        if (selection.current !== current || subTabControllers.current.logs !== controller || controller.signal.aborted || isAbortError(err)) return;
         toast.error(err instanceof Error ? err.message : String(err));
       } finally {
-        setBusyAction((prev) => (prev === 'logs' ? null : prev));
+        current.controller.signal.removeEventListener('abort', onAbort);
+        externalSignal?.removeEventListener('abort', onAbort);
+        if (subTabControllers.current.logs === controller) {
+          subTabControllers.current.logs = null;
+          setBusyAction((prev) => (prev === 'logs' ? null : prev));
+        }
       }
     },
-    [detail, busyAction, logsNextToken, toast],
+    [detail, logsNextToken, toast],
   );
 
   const loadSecrets = async () => {
-    if (!detail) return;
+    const current = selection.current;
+    if (!detail || !current || detail.app.app_name !== current.name || detail.app.account_id !== current.accountId) return;
+    subTabControllers.current.secrets?.abort();
+    const controller = new AbortController();
+    subTabControllers.current.secrets = controller;
+    const onSelectionAbort = () => controller.abort();
+    current.controller.signal.addEventListener('abort', onSelectionAbort, { once: true });
     try {
       const res = await apiRequest<{ secrets: typeof secrets }>(
-        `/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/secrets?accountId=${encodeURIComponent(detail.app.account_id)}`,
+        `/api/v1/apps/${encodeURIComponent(current.name)}/secrets?accountId=${encodeURIComponent(current.accountId)}`,
+        { signal: controller.signal },
       );
+      if (selection.current !== current || subTabControllers.current.secrets !== controller || controller.signal.aborted) return;
       setSecrets(res.secrets);
     } catch (err) {
+      if (selection.current !== current || subTabControllers.current.secrets !== controller || controller.signal.aborted || isAbortError(err)) return;
       toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      current.controller.signal.removeEventListener('abort', onSelectionAbort);
+      if (subTabControllers.current.secrets === controller) {
+        subTabControllers.current.secrets = null;
+      }
     }
   };
 
@@ -424,20 +489,39 @@ export function AppsPage({ locale }: { locale: Locale }) {
   };
 
   const loadNetworking = async () => {
-    if (!detail) return;
+    const current = selection.current;
+    if (!detail || !current || detail.app.app_name !== current.name || detail.app.account_id !== current.accountId) return;
+    subTabControllers.current.networking?.abort();
+    const controller = new AbortController();
+    subTabControllers.current.networking = controller;
+    const onSelectionAbort = () => controller.abort();
+    current.controller.signal.addEventListener('abort', onSelectionAbort, { once: true });
     try {
       const res = await apiRequest<typeof networking>(
-        `/api/v1/apps/${encodeURIComponent(detail.app.app_name)}/networking?accountId=${encodeURIComponent(detail.app.account_id)}`,
+        `/api/v1/apps/${encodeURIComponent(current.name)}/networking?accountId=${encodeURIComponent(current.accountId)}`,
+        { signal: controller.signal },
       );
+      if (selection.current !== current || subTabControllers.current.networking !== controller || controller.signal.aborted) return;
       setNetworking(res);
     } catch (err) {
+      if (selection.current !== current || subTabControllers.current.networking !== controller || controller.signal.aborted || isAbortError(err)) return;
       toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      current.controller.signal.removeEventListener('abort', onSelectionAbort);
+      if (subTabControllers.current.networking === controller) {
+        subTabControllers.current.networking = null;
+      }
     }
   };
 
   const loadDeployments = async () => {
     const current = selection.current;
     if (!detail || !current || detail.app.app_name !== current.name || detail.app.account_id !== current.accountId) return;
+    subTabControllers.current.deployments?.abort();
+    const controller = new AbortController();
+    subTabControllers.current.deployments = controller;
+    const onSelectionAbort = () => controller.abort();
+    current.controller.signal.addEventListener('abort', onSelectionAbort, { once: true });
     try {
       const res = await apiRequest<{
         local: AppDetailData['deployments'];
@@ -446,9 +530,9 @@ export function AppsPage({ locale }: { locale: Locale }) {
         remoteNote: string | null;
       }>(
         `/api/v1/apps/${encodeURIComponent(current.name)}/deployments?accountId=${encodeURIComponent(current.accountId)}`,
-        { signal: current.controller.signal },
+        { signal: controller.signal },
       );
-      if (selection.current !== current) return;
+      if (selection.current !== current || subTabControllers.current.deployments !== controller || controller.signal.aborted) return;
       setRemoteDeployments({
         remote: res.remote,
         remoteAvailable: res.remoteAvailable,
@@ -456,8 +540,13 @@ export function AppsPage({ locale }: { locale: Locale }) {
       });
       setDetail((prev) => (prev ? { ...prev, deployments: res.local } : prev));
     } catch (err) {
-      if (selection.current !== current || current.controller.signal.aborted) return;
+      if (selection.current !== current || subTabControllers.current.deployments !== controller || controller.signal.aborted || isAbortError(err)) return;
       toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      current.controller.signal.removeEventListener('abort', onSelectionAbort);
+      if (subTabControllers.current.deployments === controller) {
+        subTabControllers.current.deployments = null;
+      }
     }
   };
 
@@ -915,7 +1004,7 @@ export function AppsPage({ locale }: { locale: Locale }) {
         onDeleteSecret={(k) => void handleDeleteSecret(k)}
         logs={logs}
         logsNextToken={logsNextToken}
-        onLoadLogs={(append) => void loadLogs(append)}
+        onLoadLogs={loadLogs}
         deployImage={deployImage}
         deployRef={deployRef}
         onChangeDeployImage={setDeployImage}

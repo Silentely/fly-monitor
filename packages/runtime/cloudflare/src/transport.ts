@@ -92,14 +92,51 @@ function stripHeaders(
   return next;
 }
 
+const DOH_CACHE_TTL_MS = 30_000;
+const DOH_CACHE_MAX_ENTRIES = 64;
+// Restrict first-hop DoH caching strictly to well-known public container registries;
+// arbitrary user-supplied hosts always run fresh DoH validation on every request.
+const DOH_CACHEABLE_REGISTRY_HOSTS = new Set([
+  'registry-1.docker.io',
+  'auth.docker.io',
+  'hub.docker.com',
+  'docker.io',
+  'index.docker.io',
+  'ghcr.io',
+  'gcr.io',
+  'quay.io',
+  'registry.k8s.io',
+]);
+
 export class CloudflareAccountTransport implements AccountTransport {
   readonly supportedProtocols = ['direct'] as const;
   private readonly dnsResolver: CloudflareDnsResolver;
   private readonly hasCustomDnsResolver: boolean;
+  private readonly dohCache = new Map<string, { ips: string[]; expiresAt: number }>();
 
   constructor(opts: CloudflareAccountTransportOptions = {}) {
     this.hasCustomDnsResolver = Boolean(opts.dnsResolver);
     this.dnsResolver = opts.dnsResolver ?? createDohResolver(opts.dohEndpoint ?? DEFAULT_DOH_ENDPOINT);
+  }
+
+  private getCachedSafeHostIps(hostname: string): string[] | null {
+    const key = hostname.trim().replace(/^\[|\]$/g, '').toLowerCase();
+    const entry = this.dohCache.get(key);
+    if (!entry) return null;
+    if (entry.expiresAt <= Date.now()) {
+      this.dohCache.delete(key);
+      return null;
+    }
+    return entry.ips;
+  }
+
+  private cacheSafeHostIps(hostname: string, ips: string[]): void {
+    const key = hostname.trim().replace(/^\[|\]$/g, '').toLowerCase();
+    if (this.dohCache.size >= DOH_CACHE_MAX_ENTRIES) {
+      const oldestKey = this.dohCache.keys().next().value;
+      if (oldestKey !== undefined) this.dohCache.delete(oldestKey);
+    }
+    this.dohCache.set(key, { ips, expiresAt: Date.now() + DOH_CACHE_TTL_MS });
   }
 
   private shouldSkipDohForTrustedHost(parsed: URL): boolean {
@@ -109,11 +146,18 @@ export class CloudflareAccountTransport implements AccountTransport {
     return TRUSTED_FIRST_PARTY_HOSTS.has(parsed.hostname.trim().toLowerCase());
   }
 
-  private async resolveAndAssertSafeHost(hostname: string, signal?: AbortSignal): Promise<void> {
+  private async resolveAndAssertSafeHost(hostname: string, signal?: AbortSignal, allowCache = true): Promise<void> {
     const clean = hostname.trim().replace(/^\[|\]$/g, '');
     if (isIpLiteral(clean)) {
       assertSafeIpAddress(clean, 'external');
       return;
+    }
+
+    if (allowCache) {
+      const cached = this.getCachedSafeHostIps(clean);
+      if (cached) {
+        return;
+      }
     }
 
     let ips: string[];
@@ -136,6 +180,7 @@ export class CloudflareAccountTransport implements AccountTransport {
     for (const ip of ips) {
       assertSafeIpAddress(ip, 'external');
     }
+    this.cacheSafeHostIps(clean, ips);
   }
 
   async request(req: TransportRequest): Promise<TransportResponse> {
@@ -182,10 +227,18 @@ export class CloudflareAccountTransport implements AccountTransport {
         }
 
         const skipDoh = this.shouldSkipDohForTrustedHost(currentParsed);
-        // Built-in Fly.io API origins bypass redundant DoH queries (1 subrequest); arbitrary hosts require A + AAAA + fetch (3 subrequests).
-        req.reserveSubrequests?.(skipDoh || isIpLiteral(currentParsed.hostname) ? 1 : 3);
+        const normalizedHost = currentParsed.hostname.trim().replace(/^\[|\]$/g, '').toLowerCase();
+        const allowDohCache = hop === 0 && DOH_CACHEABLE_REGISTRY_HOSTS.has(normalizedHost);
+        const dohCached =
+          allowDohCache &&
+          !skipDoh &&
+          !isIpLiteral(currentParsed.hostname) &&
+          Boolean(this.getCachedSafeHostIps(currentParsed.hostname));
+        // Built-in Fly.io API origins, IP literals, and cached allowlisted registry hosts bypass redundant DoH queries (1 subrequest);
+        // arbitrary hosts and redirect hops always run fresh A + AAAA DoH + fetch (3 subrequests).
+        req.reserveSubrequests?.(skipDoh || dohCached || isIpLiteral(currentParsed.hostname) ? 1 : 3);
         if (!skipDoh) {
-          await this.resolveAndAssertSafeHost(currentParsed.hostname, controller.signal);
+          await this.resolveAndAssertSafeHost(currentParsed.hostname, controller.signal, allowDohCache);
         }
 
         if (Date.now() >= deadline) {

@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import {
   LayoutDashboard,
   Users,
@@ -24,6 +24,7 @@ import {
   clearApiCache,
   getCachedResponse,
   setUnauthorizedHandler,
+  subscribeApiCacheKey,
 } from './lib/api';
 import { formatBuildTime, resolveDisplayBuildInfo } from './lib/buildInfo';
 import { GITHUB_REPO_URL } from './lib/constants';
@@ -228,6 +229,16 @@ export function App() {
 
   const allNavItems: CommandNavItem[] = useMemo(() => [...infraNav, ...opsNav], [infraNav, opsNav]);
   const activeNavLabel = allNavItems.find((n) => n.key === tab)?.label ?? t(locale, 'overview');
+  const subscribeOverviewCache = useCallback(
+    (onStoreChange: () => void) => subscribeApiCacheKey('/api/v1/overview', onStoreChange),
+    [],
+  );
+  const cachedOverview = useSyncExternalStore(
+    subscribeOverviewCache,
+    () => getCachedResponse<{ jobs?: { running?: number } }>('/api/v1/overview'),
+    () => null,
+  );
+  const runningJobsCount = cachedOverview?.jobs?.running ?? 0;
 
   if (authState.loading) {
     return (
@@ -254,8 +265,6 @@ export function App() {
   }
 
   const buildInfo = resolveDisplayBuildInfo(capabilities);
-  const cachedOverview = getCachedResponse<{ jobs?: { running?: number } }>('/api/v1/overview');
-  const runningJobsCount = cachedOverview?.jobs?.running ?? 0;
 
   return (
     <div className="app-shell">

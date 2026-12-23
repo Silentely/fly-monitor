@@ -165,16 +165,29 @@ export class ResourceSyncEngine {
               'SELECT id, app_name FROM apps_snapshot WHERE org_slug = ?',
               [org.fly_org_slug],
             );
-            for (const staleApp of localApps) {
-              if (!remoteAppNames.has(staleApp.app_name)) {
-                await this.runtime.db.execute(
-                  'DELETE FROM machines_snapshot WHERE app_snapshot_id = ? OR app_name = ?',
-                  [staleApp.id, staleApp.app_name],
+            const staleApps = localApps.filter((staleApp) => !remoteAppNames.has(staleApp.app_name));
+            if (staleApps.length > 0) {
+              const staleWrites: BatchStatement[] = [];
+              for (const staleApp of staleApps) {
+                staleWrites.push(
+                  {
+                    sql: 'DELETE FROM machines_snapshot WHERE app_snapshot_id = ? OR app_name = ?',
+                    params: [staleApp.id, staleApp.app_name],
+                  },
+                  {
+                    sql: 'DELETE FROM volumes_snapshot WHERE app_name = ?',
+                    params: [staleApp.app_name],
+                  },
+                  {
+                    sql: 'DELETE FROM apps_snapshot WHERE id = ?',
+                    params: [staleApp.id],
+                  },
                 );
-                await this.runtime.db.execute('DELETE FROM volumes_snapshot WHERE app_name = ?', [staleApp.app_name]);
-                await this.runtime.db.execute('DELETE FROM apps_snapshot WHERE id = ?', [staleApp.id]);
-                this.budget.recordDbWrite(1);
-                result.appsDeleted++;
+              }
+              await this.runtime.db.batch(staleWrites);
+              this.budget.recordDbWrite(staleWrites.length);
+              result.appsDeleted += staleApps.length;
+              for (const staleApp of staleApps) {
                 await this.systemLogs?.info('sync', `Removed deleted app "${staleApp.app_name}" from local snapshot`, {
                   accountId,
                   orgSlug: org.fly_org_slug,
@@ -192,36 +205,30 @@ export class ResourceSyncEngine {
               let volumes: Array<Record<string, unknown>> = [];
               let machinesFetched = false;
               let volumesFetched = false;
-              try {
-                apiCalls++;
-                machines = (await client.listMachines(app.name)).data ?? [];
+              apiCalls += 2;
+              const [machinesRes, volumesRes] = await Promise.allSettled([
+                client.listMachines(app.name),
+                client.listVolumes(app.name),
+              ]);
+
+              if (machinesRes.status === 'fulfilled') {
+                machines = machinesRes.value.data ?? [];
                 machinesFetched = true;
-              } catch (err) {
-                if (err instanceof SyncSubrequestBudgetError) throw err;
-                result.errors.push(`machines(${app.name}): ${err instanceof Error ? err.message : String(err)}`);
+              } else {
+                if (machinesRes.reason instanceof SyncSubrequestBudgetError) throw machinesRes.reason;
+                result.errors.push(
+                  `machines(${app.name}): ${machinesRes.reason instanceof Error ? machinesRes.reason.message : String(machinesRes.reason)}`,
+                );
               }
 
-              try {
-                apiCalls++;
-                volumes = (await client.listVolumes(app.name)).data ?? [];
+              if (volumesRes.status === 'fulfilled') {
+                volumes = volumesRes.value.data ?? [];
                 volumesFetched = true;
-              } catch (err) {
-                if (err instanceof SyncSubrequestBudgetError) throw err;
+              } else {
+                if (volumesRes.reason instanceof SyncSubrequestBudgetError) throw volumesRes.reason;
                 // Volumes may not be accessible for this token.
               }
 
-              const runningCount = machines.filter((m) => m.state === 'started').length;
-              const regions = Array.from(new Set(machines.map((m) => String(m.region ?? '')).filter(Boolean)));
-              const processGroups = Array.from(
-                new Set(
-                  machines
-                    .map((m) => {
-                      const cfg = m.config as { metadata?: Record<string, string> } | undefined;
-                      return cfg?.metadata?.fly_process_group ?? 'app';
-                    })
-                    .filter(Boolean),
-                ),
-              );
               const existingApp = await this.runtime.db.queryOne<{
                 id: string;
                 account_id: string;
@@ -232,95 +239,111 @@ export class ResourceSyncEngine {
                 'SELECT id, account_id, snapshot_hash, current_image, current_digest FROM apps_snapshot WHERE org_slug = ? AND app_name = ?',
                 [org.fly_org_slug, app.name],
               );
-              const firstMachine = machines[0] as
-                | { image_ref?: MachineImageReference; config?: { image?: string } }
-                | undefined;
-              const savedApp = existingApp?.account_id === accountId ? existingApp : null;
-              const machineImage = firstMachine?.config?.image;
-              const currentImage = machineImage
-                ? recoverImageTag(machineImage, firstMachine?.image_ref, savedApp?.current_image, savedApp?.current_digest)
-                : null;
-              const currentDigest = firstMachine?.image_ref?.digest ?? null;
-              const failedCount = machines.filter((m) => m.state === 'failed').length;
-              const deployingCount = machines.filter((m) =>
-                ['starting', 'replacing', 'created'].includes(String(m.state ?? '')),
-              ).length;
-              const suspendedCount = machines.filter((m) => m.state === 'suspended').length;
-              const appStatus =
-                runningCount > 0
-                  ? 'running'
-                  : failedCount > 0
-                    ? 'unhealthy'
-                    : deployingCount > 0
-                      ? 'deploying'
-                      : machines.length > 0 && suspendedCount === machines.length
-                        ? 'suspended'
-                        : machines.length > 0
-                          ? 'stopped'
-                          : 'deployed';
-
-              const hashPayload = JSON.stringify({
-                name: app.name,
-                status: appStatus,
-                machineCount: machines.length,
-                runningCount,
-                currentImage,
-                currentDigest,
-                regions,
-                processGroups,
-              });
-              const snapshotHash = await sha256Hex(hashPayload);
-
               const writes: BatchStatement[] = [];
               const now = nowIso();
+              let pendingMachinesDeleted = 0;
+              let pendingVolumesDeleted = 0;
 
-              if (existingApp && existingApp.snapshot_hash === snapshotHash) {
-                result.dbWritesSkipped++;
-              } else {
-                writes.push({
-                  sql: `INSERT INTO apps_snapshot (
-                     id, account_id, organization_id, org_slug, app_name, fly_app_id, status, hostname,
-                     machine_count, running_machine_count, current_image, current_digest, regions,
-                     process_groups, snapshot_hash, sync_state, last_synced_at, updated_at
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'synced', ?, ?)
-                   ON CONFLICT(org_slug, app_name) DO UPDATE SET
-                     status = excluded.status,
-                     machine_count = excluded.machine_count,
-                     running_machine_count = excluded.running_machine_count,
-                     current_image = excluded.current_image,
-                     current_digest = excluded.current_digest,
-                     regions = excluded.regions,
-                     process_groups = excluded.process_groups,
-                     snapshot_hash = excluded.snapshot_hash,
-                     sync_state = 'synced',
-                     last_synced_at = excluded.last_synced_at,
-                     updated_at = excluded.updated_at`,
-                  params: [
-                    existingApp?.id ?? generateId('app'),
-                    accountId,
-                    org.id,
-                    org.fly_org_slug,
-                    app.name,
-                    app.id,
-                    appStatus,
-                    `${app.name}.fly.dev`,
-                    machines.length,
-                    runningCount,
-                    currentImage,
-                    currentDigest,
-                    JSON.stringify(regions),
-                    JSON.stringify(processGroups),
-                    snapshotHash,
-                    now,
-                    now,
-                  ],
+              if (machinesFetched) {
+                const runningCount = machines.filter((m) => m.state === 'started').length;
+                const regions = Array.from(new Set(machines.map((m) => String(m.region ?? '')).filter(Boolean)));
+                const processGroups = Array.from(
+                  new Set(
+                    machines
+                      .map((m) => {
+                        const cfg = m.config as { metadata?: Record<string, string> } | undefined;
+                        return cfg?.metadata?.fly_process_group ?? 'app';
+                      })
+                      .filter(Boolean),
+                  ),
+                );
+                const firstMachine = machines[0] as
+                  | { image_ref?: MachineImageReference; config?: { image?: string } }
+                  | undefined;
+                const savedApp = existingApp?.account_id === accountId ? existingApp : null;
+                const machineImage = firstMachine?.config?.image;
+                const currentImage = machineImage
+                  ? recoverImageTag(machineImage, firstMachine?.image_ref, savedApp?.current_image, savedApp?.current_digest)
+                  : null;
+                const currentDigest = firstMachine?.image_ref?.digest ?? null;
+                const failedCount = machines.filter((m) => m.state === 'failed').length;
+                const deployingCount = machines.filter((m) =>
+                  ['starting', 'replacing', 'created'].includes(String(m.state ?? '')),
+                ).length;
+                const suspendedCount = machines.filter((m) => m.state === 'suspended').length;
+                const appStatus =
+                  runningCount > 0
+                    ? 'running'
+                    : failedCount > 0
+                      ? 'unhealthy'
+                      : deployingCount > 0
+                        ? 'deploying'
+                        : machines.length > 0 && suspendedCount === machines.length
+                          ? 'suspended'
+                          : machines.length > 0
+                            ? 'stopped'
+                            : 'deployed';
+
+                const hashPayload = JSON.stringify({
+                  name: app.name,
+                  status: appStatus,
+                  machineCount: machines.length,
+                  runningCount,
+                  currentImage,
+                  currentDigest,
+                  regions,
+                  processGroups,
                 });
+                const snapshotHash = await sha256Hex(hashPayload);
+
+                if (existingApp && existingApp.snapshot_hash === snapshotHash) {
+                  result.dbWritesSkipped++;
+                } else {
+                  writes.push({
+                    sql: `INSERT INTO apps_snapshot (
+                       id, account_id, organization_id, org_slug, app_name, fly_app_id, status, hostname,
+                       machine_count, running_machine_count, current_image, current_digest, regions,
+                       process_groups, snapshot_hash, sync_state, last_synced_at, updated_at
+                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'synced', ?, ?)
+                     ON CONFLICT(org_slug, app_name) DO UPDATE SET
+                       status = excluded.status,
+                       machine_count = excluded.machine_count,
+                       running_machine_count = excluded.running_machine_count,
+                       current_image = excluded.current_image,
+                       current_digest = excluded.current_digest,
+                       regions = excluded.regions,
+                       process_groups = excluded.process_groups,
+                       snapshot_hash = excluded.snapshot_hash,
+                       sync_state = 'synced',
+                       last_synced_at = excluded.last_synced_at,
+                       updated_at = excluded.updated_at`,
+                    params: [
+                      existingApp?.id ?? generateId('app'),
+                      accountId,
+                      org.id,
+                      org.fly_org_slug,
+                      app.name,
+                      app.id,
+                      appStatus,
+                      `${app.name}.fly.dev`,
+                      machines.length,
+                      runningCount,
+                      currentImage,
+                      currentDigest,
+                      JSON.stringify(regions),
+                      JSON.stringify(processGroups),
+                      snapshotHash,
+                      now,
+                      now,
+                    ],
+                  });
+                }
               }
 
-              // Sync machines incrementally
-              const existingMachines = new Map(machines.length
-                ? (await this.runtime.db.query<{ machine_id: string; snapshot_hash: string | null }>(
-                    'SELECT machine_id, snapshot_hash FROM machines_snapshot WHERE app_name = ?', [app.name],
+              // Sync machines incrementally (single query reused for upsert diff + stale deletion)
+              const existingMachines = new Map(machinesFetched || machines.length > 0
+                ? (await this.runtime.db.query<{ id: string; machine_id: string; snapshot_hash: string | null }>(
+                    'SELECT id, machine_id, snapshot_hash FROM machines_snapshot WHERE app_name = ?', [app.name],
                   )).map((row) => [row.machine_id, row])
                 : []);
               for (const m of machines) {
@@ -408,32 +431,28 @@ export class ResourceSyncEngine {
                 });
               }
 
-              // Reconcile deleted machines when listMachines succeeded
+              // Reconcile deleted machines atomically within the same batch
               if (machinesFetched) {
                 const remoteMachineIds = new Set(machines.map((m) => String(m.id ?? '')).filter(Boolean));
-                const localMachines = await this.runtime.db.query<{ id: string; machine_id: string }>(
-                  'SELECT id, machine_id FROM machines_snapshot WHERE app_name = ?',
-                  [app.name],
-                );
-                for (const staleM of localMachines) {
+                for (const staleM of existingMachines.values()) {
                   if (!remoteMachineIds.has(staleM.machine_id)) {
-                    await this.runtime.db.execute('DELETE FROM machines_snapshot WHERE id = ?', [staleM.id]);
-                    this.budget.recordDbWrite(1);
-                    result.machinesDeleted++;
+                    writes.push({ sql: 'DELETE FROM machines_snapshot WHERE id = ?', params: [staleM.id] });
+                    pendingMachinesDeleted++;
                   }
                 }
               }
 
-              // Sync volumes incrementally
-              const existingVolumes = new Map(volumes.length
+              // Sync volumes incrementally (single query reused for upsert diff + stale deletion)
+              const existingVolumes = new Map(volumesFetched || volumes.length > 0
                 ? (await this.runtime.db.query<{
+                    id: string;
                     volume_id: string;
                     state: string | null;
                     size_gb: number;
                     attached_machine_id: string | null;
                     snapshot_retention: number | null;
                   }>(
-                    'SELECT volume_id, state, size_gb, attached_machine_id, snapshot_retention FROM volumes_snapshot WHERE app_name = ?',
+                    'SELECT id, volume_id, state, size_gb, attached_machine_id, snapshot_retention FROM volumes_snapshot WHERE app_name = ?',
                     [app.name],
                   )).map((row) => [row.volume_id, row])
                 : []);
@@ -485,28 +504,27 @@ export class ResourceSyncEngine {
                   ],
                 });
               }
-              if (writes.length) {
-                await this.runtime.db.batch(writes);
-                this.budget.recordDbWrite(writes.length);
-              }
-
-              // Reconcile deleted volumes when listVolumes succeeded
+              // Reconcile deleted volumes atomically within the same batch
               if (volumesFetched) {
                 const remoteVolumeIds = new Set(volumes.map((v) => String(v.id ?? '')).filter(Boolean));
-                const localVolumes = await this.runtime.db.query<{ id: string; volume_id: string }>(
-                  'SELECT id, volume_id FROM volumes_snapshot WHERE app_name = ?',
-                  [app.name],
-                );
-                for (const staleV of localVolumes) {
+                for (const staleV of existingVolumes.values()) {
                   if (!remoteVolumeIds.has(staleV.volume_id)) {
-                    await this.runtime.db.execute('DELETE FROM volumes_snapshot WHERE id = ?', [staleV.id]);
-                    this.budget.recordDbWrite(1);
-                    result.volumesDeleted++;
+                    writes.push({ sql: 'DELETE FROM volumes_snapshot WHERE id = ?', params: [staleV.id] });
+                    pendingVolumesDeleted++;
                   }
                 }
               }
 
-              result.appsSynced++;
+              if (writes.length) {
+                await this.runtime.db.batch(writes);
+                this.budget.recordDbWrite(writes.length);
+              }
+              result.machinesDeleted += pendingMachinesDeleted;
+              result.volumesDeleted += pendingVolumesDeleted;
+
+              if (machinesFetched) {
+                result.appsSynced++;
+              }
               result.machinesSynced += machines.length;
               result.volumesSynced += volumes.length;
             }

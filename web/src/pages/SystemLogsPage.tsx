@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Download, RefreshCw, Trash2, Search, ChevronDown, ChevronRight } from 'lucide-react';
 import { apiRequest, formatRelativeTime, getCachedResponse } from '../lib/api';
+import { useVisibilityPolling } from '../lib/useVisibilityPolling';
 import { t, type Locale } from '../lib/i18n';
 import { getSearchParam, updateSearchParams } from '../lib/router';
 import { CopyButton, StatusBadge, TableSkeletonRows, useConfirm, useToast } from '../components/ui';
@@ -53,25 +54,46 @@ export function SystemLogsPage({ locale }: { locale: Locale }) {
 
   const toast = useToast();
   const confirm = useConfirm();
+  const activeControllerRef = useRef<AbortController | null>(null);
 
   const load = useCallback(
-    async (signal?: AbortSignal) => {
-      setLoading(true);
+    async (externalSignal?: AbortSignal, silent = false) => {
+      activeControllerRef.current?.abort();
+      const controller = new AbortController();
+      activeControllerRef.current = controller;
+
+      const onExternalAbort = () => controller.abort();
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          controller.abort();
+          return;
+        }
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+
+      if (!silent) setLoading(true);
       try {
         const params = new URLSearchParams();
         params.set('limit', String(limit));
         if (level !== 'all') params.set('level', level);
         if (category !== 'all') params.set('category', category);
         if (query.trim()) params.set('q', query.trim());
-        const res = await apiRequest<SystemLogsResponse>(`/api/v1/system/logs?${params.toString()}`, { signal });
+        const res = await apiRequest<SystemLogsResponse>(`/api/v1/system/logs?${params.toString()}`, {
+          signal: controller.signal,
+        });
+        if (activeControllerRef.current !== controller || controller.signal.aborted) return;
         setItems(res.items);
         setTotal(res.total);
         setCounts(res.countsByLevel);
       } catch (err) {
-        if (isAbortError(err)) return;
+        if (activeControllerRef.current !== controller || controller.signal.aborted || isAbortError(err)) return;
         toast.error(err instanceof Error ? err.message : String(err));
       } finally {
-        setLoading(false);
+        externalSignal?.removeEventListener('abort', onExternalAbort);
+        if (activeControllerRef.current === controller) {
+          activeControllerRef.current = null;
+          setLoading(false);
+        }
       }
     },
     [level, category, query, limit, toast],
@@ -80,21 +102,21 @@ export function SystemLogsPage({ locale }: { locale: Locale }) {
   useEffect(() => {
     const controller = new AbortController();
     void load(controller.signal);
-    const onRefresh = () => void load();
+    const onRefresh = () => void load(undefined, false);
     window.addEventListener('flymonitor:refresh', onRefresh);
     return () => {
       window.removeEventListener('flymonitor:refresh', onRefresh);
       controller.abort();
+      activeControllerRef.current?.abort();
+      activeControllerRef.current = null;
     };
   }, [load]);
 
-  useEffect(() => {
-    if (!autoRefresh) return;
-    const timer = window.setInterval(() => {
-      void load();
-    }, 5000);
-    return () => window.clearInterval(timer);
-  }, [autoRefresh, load]);
+  useVisibilityPolling(
+    (signal) => load(signal, true),
+    5000,
+    autoRefresh,
+  );
 
   const applyLevel = (next: string) => {
     setLevel(next);

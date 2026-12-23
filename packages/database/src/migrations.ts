@@ -7,7 +7,7 @@ export interface Migration {
   singleStatement?: boolean;
 }
 
-export const LATEST_SCHEMA_VERSION = '0008';
+export const LATEST_SCHEMA_VERSION = '0009';
 
 export const MIGRATIONS: Migration[] = [
   {
@@ -462,6 +462,14 @@ WHERE app_name NOT IN (SELECT app_name FROM apps_snapshot);`,
     name: 'app_image_update_tag',
     sql: 'ALTER TABLE apps_snapshot ADD COLUMN image_update_tag TEXT;',
     singleStatement: true,
+  },
+  {
+    version: '0009',
+    name: 'hot_query_indexes',
+    sql: `CREATE INDEX IF NOT EXISTS idx_apps_app_name ON apps_snapshot(app_name);
+CREATE INDEX IF NOT EXISTS idx_billing_org_synced ON billing_snapshots(organization_id, synced_at DESC);
+CREATE INDEX IF NOT EXISTS idx_notification_logs_cooldown ON notification_logs(channel_id, dedup_key, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_jobs_status_updated ON jobs(status, updated_at);`,
   },
 ];
 

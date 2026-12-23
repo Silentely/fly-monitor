@@ -28,6 +28,8 @@ export function Drawer({
 }: DrawerProps) {
   const titleId = useId();
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const latestRef = useRef({ busy, onClose });
+  latestRef.current = { busy, onClose };
 
   useEffect(() => {
     if (!open) return;
@@ -38,21 +40,19 @@ export function Drawer({
     });
 
     const onKeyDown = (e: KeyboardEvent) => {
+      const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
+      const lastDialog = dialogs[dialogs.length - 1];
+      if (lastDialog && lastDialog !== panelRef.current) return;
+
       if (e.key === 'Escape') {
         // Ignore Esc if an open menu or higher-z dialog is currently active on top of the drawer
         if (document.querySelector('[role="menu"]')) return;
-        const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
-        const lastDialog = dialogs[dialogs.length - 1];
-        if (lastDialog && lastDialog !== panelRef.current) return;
         e.stopPropagation();
-        if (!busy) onClose();
+        const { busy: curBusy, onClose: curClose } = latestRef.current;
+        if (!curBusy) curClose();
         return;
       }
-      const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
-      const lastDialog = dialogs[dialogs.length - 1];
-      if (!lastDialog || lastDialog === panelRef.current) {
-        trapFocusOnTab(e, panelRef.current);
-      }
+      trapFocusOnTab(e, panelRef.current);
     };
 
     document.addEventListener('keydown', onKeyDown);
@@ -64,7 +64,7 @@ export function Drawer({
         prevActive.focus();
       }
     };
-  }, [open, busy, onClose]);
+  }, [open]);
 
   if (!open || typeof document === 'undefined') return null;
 

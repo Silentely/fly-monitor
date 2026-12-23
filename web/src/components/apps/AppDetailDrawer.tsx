@@ -69,7 +69,7 @@ export function AppDetailDrawer({
   onDeleteSecret: (key: string) => void;
   logs: LogEntry[];
   logsNextToken: string | null;
-  onLoadLogs: (append: boolean) => void;
+  onLoadLogs: (append: boolean, signal?: AbortSignal) => Promise<void>;
   deployImage: string;
   deployRef: string;
   onChangeDeployImage: (v: string) => void;
