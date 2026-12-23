@@ -7,6 +7,7 @@ import {
   formatImageRefLabel,
   formatImageTagLabel,
   shortDigestLabel,
+  shortenDigestsInText,
 } from '../web/src/components/apps/types.js';
 
 describe('Web router helpers', () => {
@@ -94,5 +95,17 @@ describe('Web deployment and image label helpers', () => {
     );
     expect(formatDeploymentRefLabel('0123456789abcdef0123456789abcdef01234567', 'zh')).toBe('0123456…');
     expect(formatDeploymentRefLabel('main', 'zh')).toBe('main');
+  });
+
+  it('shortens inline sha256 digests in alert bodies while leaving already-shortened or non-digest values intact', () => {
+    const body =
+      `Image: docker-hub-mirror.fly.io/debug502/comm2api:latest@${digest}\n` +
+      `Previous: sha256:051e25cc08b3... Latest: ${digest} Machines updated: 1`;
+    expect(shortenDigestsInText(body)).toBe(
+      'Image: docker-hub-mirror.fly.io/debug502/comm2api:latest@sha256:…068258e3\n' +
+        'Previous: sha256:051e25cc08b3... Latest: sha256:…068258e3 Machines updated: 1',
+    );
+    expect(shortenDigestsInText('my-app:0123456789abcdef0123')).toBe('my-app:0123456789abcdef0123');
+    expect(shortenDigestsInText(null)).toBe('');
   });
 });

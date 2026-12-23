@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { apiRequest, formatRelativeTime, formatUsd, getCachedResponse, setCachedResponse } from '../lib/api';
 import { t, type Locale } from '../lib/i18n';
+import { shortenDigestsInText } from '../components/apps/types';
 import { KpiSkeleton, StatusBadge, useToast } from '../components/ui';
 
 interface OverviewData {
@@ -295,14 +296,38 @@ export function OverviewPage({
                     gap: 10,
                   }}
                 >
-                  <div>
-                    <div style={{ fontWeight: 500, fontSize: 13, display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <AlertTriangle size={13} color={a.severity === 'critical' ? 'var(--status-err)' : 'var(--status-warn)'} />
-                      {a.title}
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div
+                      style={{
+                        fontWeight: 500,
+                        fontSize: 13,
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        overflowWrap: 'anywhere',
+                      }}
+                    >
+                      <AlertTriangle
+                        size={13}
+                        color={a.severity === 'critical' ? 'var(--status-err)' : 'var(--status-warn)'}
+                        style={{ flexShrink: 0 }}
+                      />
+                      <span>{shortenDigestsInText(a.title)}</span>
                     </div>
-                    <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>{a.body}</div>
+                    <div
+                      title={a.body}
+                      style={{
+                        fontSize: 12,
+                        color: 'var(--text-secondary)',
+                        marginTop: 2,
+                        overflowWrap: 'anywhere',
+                        wordBreak: 'break-word',
+                      }}
+                    >
+                      {shortenDigestsInText(a.body)}
+                    </div>
                   </div>
-                  <span style={{ fontSize: 11, color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+                  <span style={{ fontSize: 11, color: 'var(--text-muted)', whiteSpace: 'nowrap', flexShrink: 0 }}>
                     {formatRelativeTime(a.created_at, locale)}
                   </span>
                 </div>

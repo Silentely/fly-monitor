@@ -62,6 +62,7 @@ export interface LogEntry {
 export type AppSubTab = 'machines' | 'volumes' | 'networking' | 'logs' | 'deploy' | 'secrets';
 
 const DIGEST_RE = /^([a-z0-9_+.-]+):([a-f0-9]{16,})$/i;
+const INLINE_DIGEST_RE = /(^|[^a-z0-9_+.-])(sha256|sha384|sha512|blake2b|blake3):([a-f0-9]{16,})(?![a-f0-9])/gi;
 const SHORT_DIGEST_LENGTH = 8;
 
 export function shortDigestLabel(digest: string | null | undefined): string {
@@ -70,6 +71,14 @@ export function shortDigestLabel(digest: string | null | undefined): string {
   const match = DIGEST_RE.exec(value);
   if (match) return `${match[1]}:…${match[2]!.slice(-SHORT_DIGEST_LENGTH)}`;
   return value;
+}
+
+export function shortenDigestsInText(text: string | null | undefined): string {
+  if (!text) return '';
+  return text.replace(
+    INLINE_DIGEST_RE,
+    (_full, prefix: string, alg: string, hex: string) => `${prefix}${alg}:…${hex.slice(-SHORT_DIGEST_LENGTH)}`,
+  );
 }
 
 export function formatImageTagLabel(image: string | null | undefined, locale: Locale, updateTag?: string | null): string {

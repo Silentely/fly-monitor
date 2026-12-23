@@ -676,6 +676,18 @@ describe('Automated image update detection, Telegram notification & rolling auto
     expect(dep?.status).toBe('succeeded');
     expect(dep?.previous_image_digest).toBe(DIGEST_OLD);
     expect(dep?.image_digest).toBe(DIGEST_NEW);
+
+    const logRow = await db.queryOne<{ body: string }>(
+      `SELECT body FROM notification_logs WHERE event_type = 'image.auto_updated' ORDER BY created_at DESC LIMIT 1`,
+    );
+    expect(logRow?.body).toBe(
+      [
+        `Image: registry.fly.io/app-new:latest@sha256:…${DIGEST_NEW.slice(-8)}`,
+        `Previous: sha256:…${DIGEST_OLD.slice(-8)}`,
+        `Latest: sha256:…${DIGEST_NEW.slice(-8)}`,
+        'Machines updated: 1',
+      ].join('\n'),
+    );
   });
 
   it('respects stopped/auto-stop machines, single-app deployment mutex, and preserves snapshot on failure', async () => {

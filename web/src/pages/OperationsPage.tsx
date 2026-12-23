@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Play, Plus, Bell, Trash2, RefreshCw, Power, Send, Pencil } from 'lucide-react';
 import { apiRequest, formatRelativeTime, getCachedResponse } from '../lib/api';
 import { t, translateChannelType, translateRuleType, translateStatus, type Locale } from '../lib/i18n';
+import { shortenDigestsInText } from '../components/apps/types';
 import { getSearchParam, updateSearchParams } from '../lib/router';
 import { StatusBadge, TableSkeletonRows, useConfirm, useToast } from '../components/ui';
 import { AddChannelModal, QuickTelegramModal } from '../components/operations/ChannelModals';
@@ -797,11 +798,23 @@ export function OperationsPage({ locale }: { locale: Locale }) {
                             {nl.severity}
                           </StatusBadge>
                         </td>
-                        <td>
-                          <div style={{ fontWeight: 500, fontSize: 13 }}>{nl.title}</div>
-                          <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{nl.body}</div>
+                        <td style={{ maxWidth: 460 }}>
+                          <div style={{ fontWeight: 500, fontSize: 13, overflowWrap: 'anywhere' }}>
+                            {shortenDigestsInText(nl.title)}
+                          </div>
+                          <div
+                            title={nl.body}
+                            style={{
+                              fontSize: 12,
+                              color: 'var(--text-secondary)',
+                              overflowWrap: 'anywhere',
+                              wordBreak: 'break-word',
+                            }}
+                          >
+                            {shortenDigestsInText(nl.body)}
+                          </div>
                           {nl.error_message && (
-                            <div style={{ fontSize: 11, color: 'var(--status-err)', marginTop: 2 }}>
+                            <div style={{ fontSize: 11, color: 'var(--status-err)', marginTop: 2, overflowWrap: 'anywhere' }}>
                               {nl.error_message}
                             </div>
                           )}

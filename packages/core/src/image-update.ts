@@ -301,12 +301,27 @@ export function validateAndNormalizeImageCheckRuleInput(input: {
   };
 }
 
+const DIGEST_RE = /^([a-z0-9_+.-]+):([a-f0-9]{16,})$/i;
+const SHORT_DIGEST_TAIL_LENGTH = 8;
+
 function shortDigest(digest: string | null | undefined): string {
-  if (!digest) return 'unknown';
-  if (digest.startsWith('sha256:') && digest.length > 19) {
-    return `${digest.slice(0, 19)}...`;
+  const trimmed = digest?.trim();
+  if (!trimmed) return 'unknown';
+  const match = DIGEST_RE.exec(trimmed);
+  if (match) {
+    return `${match[1]}:…${match[2]!.slice(-SHORT_DIGEST_TAIL_LENGTH)}`;
   }
-  return digest;
+  return trimmed;
+}
+
+function shortenImageDigest(image: string): string {
+  const trimmed = image.trim();
+  const atIdx = trimmed.indexOf('@');
+  if (atIdx <= 0) return trimmed;
+  const base = trimmed.slice(0, atIdx);
+  const digest = trimmed.slice(atIdx + 1);
+  if (!DIGEST_RE.test(digest)) return trimmed;
+  return `${base}@${shortDigest(digest)}`;
 }
 
 function shortDigestHex(digest: string | null | undefined): string | null {
@@ -972,7 +987,7 @@ export class ImageUpdateService {
                 eventType: 'image.update_available',
                 severity: 'info',
                 title: `New image detected for ${app.app_name} (auto-update skipped: app stopped)`,
-                body: `Image: ${currentImage}\nCurrent: ${currentDigestText}\nLatest: ${latestDigestText}\nSkipped auto-update to respect stopped/auto-stop state.`,
+                body: `Image: ${shortenImageDigest(currentImage)}\nCurrent: ${currentDigestText}\nLatest: ${latestDigestText}\nSkipped auto-update to respect stopped/auto-stop state.`,
                 telegram: {
                   icon: '⏭️',
                   heading: '已跳过自动更新',
@@ -1021,7 +1036,7 @@ export class ImageUpdateService {
                 eventType: 'image.auto_updated',
                 severity: 'info',
                 title: `Auto-updated ${app.app_name} to latest image`,
-                body: `Image: ${deployRes.image}\nPrevious: ${currentDigestText}\nLatest: ${latestDigestText}\nMachines updated: ${deployRes.updatedMachines.length}`,
+                body: `Image: ${shortenImageDigest(deployRes.image || currentImage)}\nPrevious: ${currentDigestText}\nLatest: ${latestDigestText}\nMachines updated: ${deployRes.updatedMachines.length}`,
                 telegram: {
                   icon: '✅',
                   heading: '自动更新完成',
@@ -1089,7 +1104,7 @@ export class ImageUpdateService {
               eventType: 'image.auto_update_failed',
               severity: 'warning',
               title: `Auto-update failed for ${app.app_name}`,
-              body: `Image: ${currentImage}\nTarget digest: ${latestDigestText}\nError: ${errMsg}`,
+              body: `Image: ${shortenImageDigest(currentImage)}\nTarget digest: ${latestDigestText}\nError: ${errMsg}`,
               telegram: {
                 icon: '⚠️',
                 heading: '自动更新失败',
@@ -1133,7 +1148,7 @@ export class ImageUpdateService {
             eventType: 'image.update_available',
             severity: 'info',
             title: `Image update available for ${app.app_name}`,
-            body: `Image: ${currentImage}\nCurrent: ${currentDigestText}\nLatest: ${latestDigestText}\nRule: ${rule.name}`,
+            body: `Image: ${shortenImageDigest(currentImage)}\nCurrent: ${currentDigestText}\nLatest: ${latestDigestText}\nRule: ${rule.name}`,
             telegram: {
               icon: '🔔',
               heading: '发现镜像更新',
