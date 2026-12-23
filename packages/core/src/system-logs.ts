@@ -140,12 +140,37 @@ export class SystemLogService {
     limit: number;
     offset: number;
     countsByLevel: Record<SystemLogLevel, number>;
+    filteredCountsByLevel: Record<SystemLogLevel, number>;
   }> {
     const limit = Math.max(1, Math.min(500, Math.trunc(options?.limit ?? 100)));
     const offset = Math.max(0, Math.trunc(options?.offset ?? 0));
 
-    const where: string[] = [];
-    const params: unknown[] = [];
+    const facetWhere: string[] = [];
+    const facetParams: unknown[] = [];
+
+    const category = options?.category?.trim().toLowerCase();
+    if (category && category !== 'all') {
+      facetWhere.push('category = ?');
+      facetParams.push(category);
+    }
+
+    const accountId = options?.accountId?.trim();
+    if (accountId) {
+      facetWhere.push('account_id = ?');
+      facetParams.push(accountId);
+    }
+
+    const q = options?.q?.trim().toLowerCase();
+    if (q) {
+      facetWhere.push(
+        '(LOWER(message) LIKE ? OR LOWER(details_json) LIKE ? OR LOWER(COALESCE(org_slug, \'\')) LIKE ? OR LOWER(COALESCE(app_name, \'\')) LIKE ?)',
+      );
+      const pattern = `%${q}%`;
+      facetParams.push(pattern, pattern, pattern, pattern);
+    }
+
+    const where: string[] = [...facetWhere];
+    const params: unknown[] = [...facetParams];
 
     const level = options?.level?.trim().toLowerCase();
     if (level && level !== 'all' && VALID_LEVELS.has(level as SystemLogLevel)) {
@@ -153,30 +178,10 @@ export class SystemLogService {
       params.push(level);
     }
 
-    const category = options?.category?.trim().toLowerCase();
-    if (category && category !== 'all') {
-      where.push('category = ?');
-      params.push(category);
-    }
-
-    const accountId = options?.accountId?.trim();
-    if (accountId) {
-      where.push('account_id = ?');
-      params.push(accountId);
-    }
-
-    const q = options?.q?.trim().toLowerCase();
-    if (q) {
-      where.push(
-        '(LOWER(message) LIKE ? OR LOWER(details_json) LIKE ? OR LOWER(COALESCE(org_slug, \'\')) LIKE ? OR LOWER(COALESCE(app_name, \'\')) LIKE ?)',
-      );
-      const pattern = `%${q}%`;
-      params.push(pattern, pattern, pattern, pattern);
-    }
-
+    const facetWhereClause = facetWhere.length > 0 ? `WHERE ${facetWhere.join(' AND ')}` : '';
     const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
 
-    const [rows, countRow, levelRows] = await Promise.all([
+    const [rows, countRow, levelRows, filteredLevelRows] = await Promise.all([
       this.db.query<{
         id: string;
         level: SystemLogLevel;
@@ -201,19 +206,31 @@ export class SystemLogService {
       this.db.query<{ level: SystemLogLevel; cnt: number }>(
         `SELECT level, COUNT(*) AS cnt FROM system_logs GROUP BY level`,
       ),
+      facetWhere.length > 0
+        ? this.db.query<{ level: SystemLogLevel; cnt: number }>(
+            `SELECT level, COUNT(*) AS cnt FROM system_logs ${facetWhereClause} GROUP BY level`,
+            facetParams,
+          )
+        : Promise.resolve(null),
     ]);
 
-    const countsByLevel: Record<SystemLogLevel, number> = {
-      debug: 0,
-      info: 0,
-      warn: 0,
-      error: 0,
-    };
-    for (const r of levelRows) {
-      if (VALID_LEVELS.has(r.level)) {
-        countsByLevel[r.level] = Number(r.cnt ?? 0);
+    const buildCounts = (source: Array<{ level: SystemLogLevel; cnt: number }>): Record<SystemLogLevel, number> => {
+      const result: Record<SystemLogLevel, number> = {
+        debug: 0,
+        info: 0,
+        warn: 0,
+        error: 0,
+      };
+      for (const r of source) {
+        if (VALID_LEVELS.has(r.level)) {
+          result[r.level] = Number(r.cnt ?? 0);
+        }
       }
-    }
+      return result;
+    };
+
+    const countsByLevel = buildCounts(levelRows);
+    const filteredCountsByLevel = filteredLevelRows ? buildCounts(filteredLevelRows) : countsByLevel;
 
     return {
       items: rows.map((r) => ({
@@ -231,6 +248,7 @@ export class SystemLogService {
       limit,
       offset,
       countsByLevel,
+      filteredCountsByLevel,
     };
   }
 

@@ -8,7 +8,6 @@ import {
   CreditCard,
   Layers,
   Cpu,
-  ArrowUpRight,
 } from 'lucide-react';
 import { apiRequest, formatRelativeTime, formatUsd, getCachedResponse, setCachedResponse } from '../lib/api';
 import { t, type Locale } from '../lib/i18n';
@@ -109,10 +108,7 @@ export function OverviewPage({
   return (
     <div>
       <div className="page-header">
-        <div>
-          <h1 className="page-title">{t(locale, 'overviewTitle')}</h1>
-          <p className="page-subtitle">{t(locale, 'overviewSubtitle')}</p>
-        </div>
+        <h1 className="page-title">{t(locale, 'overviewTitle')}</h1>
         <div className="page-actions">
           <button type="button" className="btn" onClick={() => void load(true)} disabled={loading}>
             <RefreshCw size={14} className={loading ? 'icon-spin' : ''} /> {t(locale, 'refresh')}
@@ -137,10 +133,7 @@ export function OverviewPage({
           <button type="button" className="card card-interactive" onClick={() => onNavigate('accounts')}>
             <div className="kpi-label">
               <span>{t(locale, 'overviewManagedAccounts')}</span>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                <Layers size={15} color="var(--accent)" />
-                <ArrowUpRight size={13} color="var(--text-muted)" />
-              </span>
+              <Layers size={15} color="var(--accent)" />
             </div>
             <div className="kpi-value num">{data?.accounts.total ?? '—'}</div>
             <div className="kpi-meta">
@@ -151,10 +144,7 @@ export function OverviewPage({
           <button type="button" className="card card-interactive" onClick={() => onNavigate('apps')}>
             <div className="kpi-label">
               <span>{t(locale, 'overviewApplications')}</span>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                <Server size={15} color="var(--status-ok)" />
-                <ArrowUpRight size={13} color="var(--text-muted)" />
-              </span>
+              <Server size={15} color="var(--status-ok)" />
             </div>
             <div className="kpi-value num">{data?.apps.total ?? '—'}</div>
             <div className="kpi-meta">
@@ -165,10 +155,7 @@ export function OverviewPage({
           <button type="button" className="card card-interactive" onClick={() => onNavigate('apps')}>
             <div className="kpi-label">
               <span>{t(locale, 'overviewMachines')}</span>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                <Cpu size={15} color="var(--status-info)" />
-                <ArrowUpRight size={13} color="var(--text-muted)" />
-              </span>
+              <Cpu size={15} color="var(--status-info)" />
             </div>
             <div className="kpi-value num">{data?.machines.total ?? '—'}</div>
             <div className="kpi-meta">
@@ -185,10 +172,7 @@ export function OverviewPage({
           <button type="button" className="card card-interactive" onClick={() => onNavigate('billing')}>
             <div className="kpi-label">
               <span>{t(locale, 'overviewMtdUsage')}</span>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                <CreditCard size={15} color="var(--status-warn)" />
-                <ArrowUpRight size={13} color="var(--text-muted)" />
-              </span>
+              <CreditCard size={15} color="var(--status-warn)" />
             </div>
             <div className="kpi-value mono">{data ? formatUsd(data.billing.usageCents) : '—'}</div>
             <div className="kpi-meta">

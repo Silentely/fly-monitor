@@ -273,10 +273,7 @@ export function AccountsPage({ locale }: { locale: Locale }) {
   return (
     <div>
       <div className="page-header">
-        <div>
-          <h1 className="page-title">{t(locale, 'accountsTitle')}</h1>
-          <p className="page-subtitle">{t(locale, 'accountsSubtitle')}</p>
-        </div>
+        <h1 className="page-title">{t(locale, 'accountsTitle')}</h1>
         <div className="page-actions">
           <button
             type="button"
@@ -552,14 +549,16 @@ export function AccountsPage({ locale }: { locale: Locale }) {
           </div>
 
           <div className="field">
-            <label>{t(locale, 'accountsTokenRotateLabel')}</label>
+            <label htmlFor={`${editFormId}-token`}>{t(locale, 'accountsTokenRotateLabel')}</label>
             <div className="input-with-addon">
               <input
+                id={`${editFormId}-token`}
                 className="input mono"
                 type={showEditToken ? 'text' : 'password'}
                 value={editToken}
                 onChange={(e) => setEditToken(e.target.value)}
                 placeholder={t(locale, 'accountsTokenPlaceholder')}
+                aria-describedby={`${editFormId}-token-hint`}
               />
               <button
                 type="button"
@@ -570,7 +569,9 @@ export function AccountsPage({ locale }: { locale: Locale }) {
                 {showEditToken ? <EyeOff size={14} /> : <Eye size={14} />}
               </button>
             </div>
-            <span className="field-hint">{t(locale, 'accountsTokenRotateHint')}</span>
+            <span id={`${editFormId}-token-hint`} className="field-hint">
+              {t(locale, 'accountsTokenRotateHint')}
+            </span>
           </div>
 
           <div className="form-grid">

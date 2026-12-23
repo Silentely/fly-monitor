@@ -83,10 +83,11 @@ export function AppDeployTab({
               {savingTag ? t(locale, 'submitting') : t(locale, 'save')}
             </button>
           </div>
-          <small id={`${tagInputId}-hint`}>{t(locale, 'appsImageUpdateTagHint')}</small>
+          <small id={`${tagInputId}-hint`} className="field-hint">
+            {t(locale, 'appsImageUpdateTagHint')}
+          </small>
         </div>
       </form>
-      <p style={{ fontSize: 12, color: 'var(--text-secondary)', margin: 0 }}>{t(locale, 'appsDeployModeHint')}</p>
       <form onSubmit={onTriggerDeploy} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
         <div className="form-grid">
           <div className="field">

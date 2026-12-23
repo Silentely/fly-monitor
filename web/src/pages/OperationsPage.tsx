@@ -360,11 +360,13 @@ export function OperationsPage({ locale }: { locale: Locale }) {
   return (
     <div>
       <div className="page-header">
-        <div>
-          <h1 className="page-title">{t(locale, 'opsTitle')}</h1>
-          <p className="page-subtitle">{t(locale, 'opsSubtitle')}</p>
-        </div>
+        <h1 className="page-title">{t(locale, 'opsTitle')}</h1>
         <div className="page-actions">
+          {tab === 'rules' && telegramChannels.length === 0 && (
+            <button type="button" className="btn" onClick={() => setQuickTgOpen(true)}>
+              <Plus size={14} /> {t(locale, 'opsQuickTgOpenBtn')}
+            </button>
+          )}
           <button
             type="button"
             className="btn"
@@ -480,19 +482,9 @@ export function OperationsPage({ locale }: { locale: Locale }) {
 
       {tab === 'rules' && (
         <div>
-          <div className="alert-banner alert-info" style={{ marginBottom: 14 }}>
-            <span>{t(locale, 'opsRulesEngineNote')}</span>
-            {telegramChannels.length === 0 && (
-              <button
-                type="button"
-                className="btn btn-sm btn-primary"
-                onClick={() => setQuickTgOpen(true)}
-              >
-                <Plus size={12} /> {t(locale, 'opsQuickTgOpenBtn')}
-              </button>
-            )}
-          </div>
-
+          <p style={{ fontSize: 12, color: 'var(--text-secondary)', margin: '0 0 12px' }}>
+            {t(locale, 'opsRulesEngineNote')}
+          </p>
           <div className="table-wrap" style={{ marginBottom: 16 }}>
             <table>
               <thead>

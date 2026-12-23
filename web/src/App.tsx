@@ -228,7 +228,6 @@ export function App() {
   );
 
   const allNavItems: CommandNavItem[] = useMemo(() => [...infraNav, ...opsNav], [infraNav, opsNav]);
-  const activeNavLabel = allNavItems.find((n) => n.key === tab)?.label ?? t(locale, 'overview');
   const subscribeOverviewCache = useCallback(
     (onStoreChange: () => void) => subscribeApiCacheKey('/api/v1/overview', onStoreChange),
     [],
@@ -281,7 +280,6 @@ export function App() {
           <img className="brand-mark" src="/fly-monitor.png" alt="" width="28" height="28" />
           <div style={{ flex: 1, minWidth: 0 }}>
             <div className="brand-title">Fly Monitor</div>
-            <div className="brand-sub">{t(locale, 'brandSub')}</div>
           </div>
           <button
             type="button"
@@ -326,25 +324,33 @@ export function App() {
         <div
           style={{
             marginTop: 'auto',
-            paddingTop: 14,
+            paddingTop: 12,
             borderTop: '1px solid var(--border-subtle)',
             fontSize: 11,
-            color: 'var(--text-muted)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 2,
+            color: 'var(--text-secondary)',
           }}
         >
-          <div className="mono">
+          <div
+            className="mono"
+            title={[
+              `v${buildInfo.version}`,
+              buildInfo.gitCommit && buildInfo.gitCommit !== 'local' ? buildInfo.gitCommit.slice(0, 7) : null,
+              buildInfo.buildTime ? t(locale, 'builtAt', { time: formatBuildTime(buildInfo.buildTime) }) : null,
+              t(locale, 'schemaVersion', { version: String(capabilities?.schemaVersion ?? '0004') }),
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+            aria-label={[
+              `v${buildInfo.version}`,
+              buildInfo.gitCommit && buildInfo.gitCommit !== 'local' ? buildInfo.gitCommit.slice(0, 7) : null,
+              t(locale, 'schemaVersion', { version: String(capabilities?.schemaVersion ?? '0004') }),
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+          >
             v{buildInfo.version}
-            {buildInfo.gitCommit && buildInfo.gitCommit !== 'local' ? ` (${buildInfo.gitCommit.slice(0, 7)})` : ''}
+            {buildInfo.gitCommit && buildInfo.gitCommit !== 'local' ? ` · ${buildInfo.gitCommit.slice(0, 7)}` : ''}
           </div>
-          {buildInfo.buildTime && (
-            <div className="mono" title={buildInfo.buildTime}>
-              {t(locale, 'builtAt', { time: formatBuildTime(buildInfo.buildTime) })}
-            </div>
-          )}
-          <div>{t(locale, 'schemaVersion', { version: String(capabilities?.schemaVersion ?? '0004') })}</div>
         </div>
       </aside>
 
@@ -364,7 +370,6 @@ export function App() {
             <StatusBadge tone={authState.runtime === 'cloudflare' ? 'info' : 'ok'}>
               {authState.runtime === 'cloudflare' ? t(locale, 'runtimeCf') : t(locale, 'runtimeDocker')}
             </StatusBadge>
-            <span className="topbar-breadcrumb">/ {activeNavLabel}</span>
           </div>
 
           <div className="topbar-right">

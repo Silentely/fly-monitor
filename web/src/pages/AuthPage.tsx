@@ -100,12 +100,14 @@ export function AuthPage({
           </div>
         </div>
 
-        <h1 style={{ fontSize: 18, margin: '0 0 6px' }}>
+        <h1 style={{ fontSize: 18, margin: initialized ? '0 0 18px' : '0 0 6px' }}>
           {initialized ? t(locale, 'loginTitle') : t(locale, 'setupTitle')}
         </h1>
-        <p style={{ fontSize: 13, color: 'var(--text-secondary)', margin: '0 0 18px' }}>
-          {initialized ? t(locale, 'loginDesc') : t(locale, 'setupDesc')}
-        </p>
+        {!initialized && (
+          <p style={{ fontSize: 13, color: 'var(--text-secondary)', margin: '0 0 18px' }}>
+            {t(locale, 'setupDesc')}
+          </p>
+        )}
 
         {error && <div className="alert-banner alert-err" role="alert">{error}</div>}
 

@@ -306,11 +306,14 @@ describe('App sync reconciliation, multi-account billing visibility, and system 
         items: Array<{ message: string; details: Record<string, unknown> }>;
         total: number;
         countsByLevel: { error: number; info: number };
+        filteredCountsByLevel: { error: number; info: number };
       };
 
       expect(errLogs.total).toBe(1);
       expect(errLogs.countsByLevel.error).toBe(1);
       expect(errLogs.countsByLevel.info).toBe(1);
+      expect(errLogs.filteredCountsByLevel.error).toBe(1);
+      expect(errLogs.filteredCountsByLevel.info).toBe(0);
       expect(errLogs.items[0]?.message).not.toContain('fo1_super_secret_token_999');
       expect(errLogs.items[0]?.details.authorization).toBe('[REDACTED]');
       expect(String(errLogs.items[0]?.details.note)).not.toContain('fo1_super_secret_token_999');

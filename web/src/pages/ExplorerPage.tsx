@@ -170,10 +170,7 @@ export function ExplorerPage({ locale }: { locale: Locale }) {
   return (
     <div>
       <div className="page-header">
-        <div>
-          <h1 className="page-title">{t(locale, 'explorerTitle')}</h1>
-          <p className="page-subtitle">{t(locale, 'explorerSubtitle')}</p>
-        </div>
+        <h1 className="page-title">{t(locale, 'explorerTitle')}</h1>
       </div>
 
       <datalist id={appSuggestId}>
@@ -237,19 +234,16 @@ export function ExplorerPage({ locale }: { locale: Locale }) {
             </div>
 
             {spec && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{spec.summary}</div>
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  <StatusBadge tone="info" dot={false}>
-                    {translateStatus(locale, spec.stability)}
-                  </StatusBadge>
-                  <StatusBadge tone="ok" dot={false}>
-                    {translateStatus(locale, spec.verification)}
-                  </StatusBadge>
-                  <StatusBadge tone={spec.readOnly ? 'neutral' : 'warn'}>
-                    {spec.readOnly ? t(locale, 'explorerReadOnly') : t(locale, 'explorerWriteConfirmed')}
-                  </StatusBadge>
-                </div>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <StatusBadge tone="info" dot={false}>
+                  {translateStatus(locale, spec.stability)}
+                </StatusBadge>
+                <StatusBadge tone="ok" dot={false}>
+                  {translateStatus(locale, spec.verification)}
+                </StatusBadge>
+                <StatusBadge tone={spec.readOnly ? 'neutral' : 'warn'}>
+                  {spec.readOnly ? t(locale, 'explorerReadOnly') : t(locale, 'explorerWriteConfirmed')}
+                </StatusBadge>
               </div>
             )}
 
@@ -257,7 +251,7 @@ export function ExplorerPage({ locale }: { locale: Locale }) {
               <div className="form-grid">
                 {pathParamNames.map((param) => (
                   <div key={param} className="field">
-                    <label>{t(locale, 'explorerParamLabel', { name: param })}</label>
+                    <label className="mono">{param}</label>
                     <input
                       className="input mono"
                       list={param.includes('app') ? appSuggestId : param.includes('org') ? orgSuggestId : undefined}
@@ -307,6 +301,9 @@ export function ExplorerPage({ locale }: { locale: Locale }) {
               {executing ? <Loader2 size={14} className="icon-spin" /> : <Send size={14} />}
               {executing ? t(locale, 'submitting') : t(locale, 'explorerExecuteBtn')}
             </button>
+            <p style={{ fontSize: 12, color: 'var(--text-secondary)', margin: 0 }}>
+              {t(locale, 'explorerSubtitle')}
+            </p>
           </div>
         </div>
 

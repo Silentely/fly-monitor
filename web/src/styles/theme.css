@@ -226,9 +226,9 @@ textarea:focus-visible,
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 4px 8px 16px;
+  padding: 6px 8px 14px;
   border-bottom: 1px solid var(--border-subtle);
-  margin-bottom: 14px;
+  margin-bottom: 10px;
 }
 
 .brand-mark {
@@ -240,11 +240,6 @@ textarea:focus-visible,
   font-weight: 600;
   font-size: 15px;
   letter-spacing: -0.01em;
-}
-
-.brand-sub {
-  font-size: 11px;
-  color: var(--text-muted);
 }
 
 .nav-section {
@@ -312,15 +307,6 @@ textarea:focus-visible,
   min-width: 0;
 }
 
-.topbar-breadcrumb {
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 .cmdk-trigger {
   display: inline-flex;
   align-items: center;
@@ -366,7 +352,8 @@ textarea:focus-visible,
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  margin-bottom: 20px;
+  min-height: 34px;
+  margin-bottom: 16px;
   flex-wrap: wrap;
 }
 
@@ -382,12 +369,6 @@ textarea:focus-visible,
   font-size: 20px;
   font-weight: 600;
   letter-spacing: -0.02em;
-}
-
-.page-subtitle {
-  margin: 2px 0 0;
-  font-size: 13px;
-  color: var(--text-secondary);
 }
 
 .kpi-grid {
@@ -467,6 +448,51 @@ textarea:focus-visible,
   font-size: 12px;
   color: var(--text-muted);
   margin-top: 6px;
+}
+
+.segmented-filters {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+
+.segmented-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.segmented-btn:hover {
+  color: var(--text-primary);
+}
+
+.segmented-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: rgba(124, 92, 255, 0.35);
+}
+
+.segmented-count {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.segmented-btn.active .segmented-count {
+  color: var(--accent);
 }
 
 /* Controls */
@@ -1280,9 +1306,6 @@ tr:hover td {
   }
   .topbar {
     padding: 0 14px;
-  }
-  .topbar-breadcrumb {
-    display: none;
   }
   .content {
     padding: 16px;

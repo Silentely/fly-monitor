@@ -763,10 +763,7 @@ export function AppsPage({ locale }: { locale: Locale }) {
   return (
     <div>
       <div className="page-header">
-        <div>
-          <h1 className="page-title">{t(locale, 'appsTitle')}</h1>
-          <p className="page-subtitle">{t(locale, 'appsSubtitle')}</p>
-        </div>
+        <h1 className="page-title">{t(locale, 'appsTitle')}</h1>
         <div className="page-actions">
           <div style={{ position: 'relative', width: 220 }}>
             <Search size={14} style={{ position: 'absolute', left: 10, top: 10, color: 'var(--text-muted)' }} />

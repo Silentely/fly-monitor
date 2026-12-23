@@ -29,7 +29,7 @@ export function AppSecretsTab({
 
   return (
     <div>
-      <p style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 0 }}>{t(locale, 'appsSecretsHint')}</p>
+      <p style={{ fontSize: 12, color: 'var(--text-secondary)', margin: '0 0 10px' }}>{t(locale, 'appsSecretsHint')}</p>
       <form onSubmit={onSubmit} style={{ display: 'flex', gap: 8, marginBottom: 14, flexWrap: 'wrap' }}>
         <input
           className="input mono"

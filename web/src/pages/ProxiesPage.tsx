@@ -141,10 +141,7 @@ export function ProxiesPage({ locale, runtime }: { locale: Locale; runtime: stri
   return (
     <div>
       <div className="page-header">
-        <div>
-          <h1 className="page-title">{t(locale, 'proxiesTitle')}</h1>
-          <p className="page-subtitle">{t(locale, 'proxiesSubtitle')}</p>
-        </div>
+        <h1 className="page-title">{t(locale, 'proxiesTitle')}</h1>
         <div className="page-actions">
           <button
             type="button"
@@ -236,6 +233,9 @@ export function ProxiesPage({ locale, runtime }: { locale: Locale; runtime: stri
           </tbody>
         </table>
       </div>
+      <p style={{ fontSize: 12, color: 'var(--text-secondary)', margin: '10px 0 0' }}>
+        {t(locale, 'proxiesSubtitle')}
+      </p>
 
       <Modal
         open={showAdd}

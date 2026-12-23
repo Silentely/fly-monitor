@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Download, Key, RefreshCw, Trash2, UploadCloud } from 'lucide-react';
+import { Download, ExternalLink, Key, RefreshCw, Trash2, UploadCloud } from 'lucide-react';
 import { apiRequest, formatBytes, formatRelativeTime, getCachedResponse } from '../lib/api';
 import { formatBuildTime, resolveDisplayBuildInfo } from '../lib/buildInfo';
 import { t, translateCapabilityFeature, translateKnownBackendText, translateStatus, type Locale } from '../lib/i18n';
@@ -165,10 +165,7 @@ export function DiagnosticsPage({ locale, capabilities }: { locale: Locale; capa
   return (
     <div>
       <div className="page-header">
-        <div>
-          <h1 className="page-title">{t(locale, 'diagTitle')}</h1>
-          <p className="page-subtitle">{t(locale, 'diagSubtitle')}</p>
-        </div>
+        <h1 className="page-title">{t(locale, 'diagTitle')}</h1>
         <div className="page-actions">
           <button type="button" className="btn" onClick={() => void load()} disabled={loading}>
             <RefreshCw size={14} className={loading ? 'icon-spin' : ''} /> {t(locale, 'refresh')}
@@ -293,11 +290,8 @@ export function DiagnosticsPage({ locale, capabilities }: { locale: Locale; capa
               <tbody>
                 {Object.entries(features).map(([k, v]) => (
                   <tr key={k}>
-                    <td>
-                      <div style={{ fontWeight: 500 }}>{translateCapabilityFeature(locale, k)}</div>
-                      <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                        {k}
-                      </div>
+                    <td style={{ fontWeight: 500 }} title={k}>
+                      {translateCapabilityFeature(locale, k)}
                     </td>
                     <td>
                       <StatusBadge
@@ -320,17 +314,31 @@ export function DiagnosticsPage({ locale, capabilities }: { locale: Locale; capa
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           <div className="card">
-            <div className="card-header">
-              <h2 className="card-title">{t(locale, 'diagTokensTitle')}</h2>
-              <button type="button" className="btn btn-sm btn-primary" onClick={() => setIssueTokenOpen(true)}>
-                <Key size={12} /> {t(locale, 'diagIssueTokenBtn')}
-              </button>
-            </div>
-            <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: tokens.length > 0 ? 10 : 0 }}>
-              {t(locale, 'diagActiveTokensPrefix', { count: activeTokensCount })}
-              <a href="/api/v1/openapi.json" target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>
-                /api/v1/openapi.json
-              </a>
+            <div className="card-header" style={tokens.length === 0 ? { marginBottom: 0 } : undefined}>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                <h2 className="card-title">{t(locale, 'diagTokensTitle')}</h2>
+                <span
+                  className="badge badge-neutral mono"
+                  title={t(locale, 'diagActiveTokensPrefix', { count: activeTokensCount }).replace(/[·\s]+$/, '')}
+                  aria-label={t(locale, 'diagActiveTokensPrefix', { count: activeTokensCount }).replace(/[·\s]+$/, '')}
+                >
+                  {tokens.length > activeTokensCount ? `${activeTokensCount}/${tokens.length}` : activeTokensCount}
+                </span>
+              </div>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <a
+                  className="btn btn-sm"
+                  href="/api/v1/openapi.json"
+                  target="_blank"
+                  rel="noreferrer"
+                  aria-label="OpenAPI JSON"
+                >
+                  OpenAPI <ExternalLink size={12} aria-hidden="true" />
+                </a>
+                <button type="button" className="btn btn-sm btn-primary" onClick={() => setIssueTokenOpen(true)}>
+                  <Key size={12} /> {t(locale, 'diagIssueTokenBtn')}
+                </button>
+              </div>
             </div>
             {tokens.length > 0 && (
               <div className="table-wrap">

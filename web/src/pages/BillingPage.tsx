@@ -216,11 +216,11 @@ export function BillingPage({ locale }: { locale: Locale }) {
   return (
     <div>
       <div className="page-header">
-        <div>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
           <h1 className="page-title">{t(locale, 'billingTitle')}</h1>
-          <p className="page-subtitle">
-            {t(locale, 'billingSubtitle', { version: data?.policyVersion ?? '2026-12' })}
-          </p>
+          {data?.policyVersion && (
+            <span className="badge badge-neutral mono">v{data.policyVersion}</span>
+          )}
         </div>
         <div className="page-actions">
           <button type="button" className="btn" onClick={() => void syncAll()} disabled={busyKey === 'sync:all'}>
@@ -236,19 +236,16 @@ export function BillingPage({ locale }: { locale: Locale }) {
         <div className="card">
           <div className="kpi-label">{t(locale, 'billingTotalUsage')}</div>
           <div className="kpi-value mono">{formatUsd(data?.totals.usageCents)}</div>
-          <div className="kpi-meta">{t(locale, 'billingTotalUsageMeta')}</div>
         </div>
         <div className="card">
           <div className="kpi-label">{t(locale, 'billingCurrentDue')}</div>
           <div className="kpi-value mono">{formatUsd(data?.totals.dueCents)}</div>
-          <div className="kpi-meta">{t(locale, 'billingCurrentDueMeta')}</div>
         </div>
         <div className="card">
           <div className="kpi-label">{t(locale, 'billingAvailableCredits')}</div>
           <div className="kpi-value mono" style={{ color: 'var(--status-ok)' }}>
             {formatUsd(data?.totals.creditBalanceCents)}
           </div>
-          <div className="kpi-meta">{t(locale, 'billingAvailableCreditsMeta')}</div>
         </div>
       </div>
 
@@ -284,17 +281,15 @@ export function BillingPage({ locale }: { locale: Locale }) {
                       <div className="mono" style={{ fontWeight: 600 }}>
                         {org.orgSlug}
                       </div>
-                      {(org.accountNames && org.accountNames.length > 0 ? org.accountNames.join(', ') : org.accountName) && (
-                        <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                          {t(locale, 'billingAccountLabel', {
-                            name: org.accountNames && org.accountNames.length > 0 ? org.accountNames.join(', ') : (org.accountName ?? ''),
-                          })}
-                        </div>
-                      )}
-                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                        {org.syncedAt
-                          ? t(locale, 'billingSyncedTime', { time: formatRelativeTime(org.syncedAt, locale) })
-                          : t(locale, 'billingNotSyncedYet')}
+                      <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
+                        {[
+                          org.accountNames && org.accountNames.length > 0 ? org.accountNames.join(', ') : org.accountName,
+                          org.syncedAt
+                            ? t(locale, 'billingSyncedTime', { time: formatRelativeTime(org.syncedAt, locale) })
+                            : t(locale, 'billingNotSyncedYet'),
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
                         {org.lastAttemptAt && (!org.syncedAt || org.lastAttemptAt > org.syncedAt) && (
                           <div>{t(locale, 'billingAttemptTime', { time: formatRelativeTime(org.lastAttemptAt, locale) })}</div>
                         )}
@@ -406,9 +401,6 @@ export function BillingPage({ locale }: { locale: Locale }) {
           <div className="card-header">
             <h2 className="card-title">{t(locale, 'billingUnlinkedTitle', { count: data.unlinkedAccounts.length })}</h2>
           </div>
-          <p style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 12 }}>
-            {t(locale, 'billingUnlinkedHint')}
-          </p>
           <div className="table-wrap">
             <table>
               <thead>

@@ -24,6 +24,7 @@ interface SystemLogsResponse {
   limit: number;
   offset: number;
   countsByLevel: { debug: number; info: number; warn: number; error: number };
+  filteredCountsByLevel?: { debug: number; info: number; warn: number; error: number };
 }
 
 function isAbortError(err: unknown): boolean {
@@ -41,7 +42,9 @@ export function SystemLogsPage({ locale }: { locale: Locale }) {
   const initialCached = getCachedResponse<SystemLogsResponse>('/api/v1/system/logs?limit=100');
   const [items, setItems] = useState<SystemLogItem[]>(() => initialCached?.items ?? []);
   const [total, setTotal] = useState(() => initialCached?.total ?? 0);
-  const [counts, setCounts] = useState(() => initialCached?.countsByLevel ?? { debug: 0, info: 0, warn: 0, error: 0 });
+  const [counts, setCounts] = useState(
+    () => initialCached?.filteredCountsByLevel ?? initialCached?.countsByLevel ?? { debug: 0, info: 0, warn: 0, error: 0 },
+  );
   const [level, setLevel] = useState(() => getSearchParam('level') ?? 'all');
   const [category, setCategory] = useState(() => getSearchParam('category') ?? 'all');
   const [searchInput, setSearchInput] = useState(() => getSearchParam('q') ?? '');
@@ -84,7 +87,7 @@ export function SystemLogsPage({ locale }: { locale: Locale }) {
         if (activeControllerRef.current !== controller || controller.signal.aborted) return;
         setItems(res.items);
         setTotal(res.total);
-        setCounts(res.countsByLevel);
+        setCounts(res.filteredCountsByLevel ?? res.countsByLevel);
       } catch (err) {
         if (activeControllerRef.current !== controller || controller.signal.aborted || isAbortError(err)) return;
         toast.error(err instanceof Error ? err.message : String(err));
@@ -181,10 +184,7 @@ export function SystemLogsPage({ locale }: { locale: Locale }) {
   return (
     <div>
       <div className="page-header">
-        <div>
-          <h1 className="page-title">{t(locale, 'logsTitle')}</h1>
-          <p className="page-subtitle">{t(locale, 'logsSubtitle')}</p>
-        </div>
+        <h1 className="page-title">{t(locale, 'logsTitle')}</h1>
         <div className="page-actions">
           <label
             style={{
@@ -211,69 +211,38 @@ export function SystemLogsPage({ locale }: { locale: Locale }) {
         </div>
       </div>
 
-      <div className="kpi-grid" style={{ marginBottom: 16 }}>
-        <button
-          type="button"
-          className="card card-interactive"
-          style={{ borderColor: level === 'error' ? 'var(--status-err)' : undefined }}
-          onClick={() => applyLevel(level === 'error' ? 'all' : 'error')}
-        >
-          <div className="kpi-label">{t(locale, 'logsLevelError')}</div>
-          <div className="kpi-value mono" style={{ color: counts.error > 0 ? 'var(--status-err)' : undefined }}>
-            {counts.error}
-          </div>
-        </button>
-        <button
-          type="button"
-          className="card card-interactive"
-          style={{ borderColor: level === 'warn' ? 'var(--status-warn)' : undefined }}
-          onClick={() => applyLevel(level === 'warn' ? 'all' : 'warn')}
-        >
-          <div className="kpi-label">{t(locale, 'logsLevelWarn')}</div>
-          <div className="kpi-value mono" style={{ color: counts.warn > 0 ? 'var(--status-warn)' : undefined }}>
-            {counts.warn}
-          </div>
-        </button>
-        <button
-          type="button"
-          className="card card-interactive"
-          style={{ borderColor: level === 'info' ? 'var(--accent)' : undefined }}
-          onClick={() => applyLevel(level === 'info' ? 'all' : 'info')}
-        >
-          <div className="kpi-label">{t(locale, 'logsLevelInfo')}</div>
-          <div className="kpi-value mono">{counts.info}</div>
-        </button>
-        <button
-          type="button"
-          className="card card-interactive"
-          style={{ borderColor: level === 'debug' ? 'var(--accent)' : undefined }}
-          onClick={() => applyLevel(level === 'debug' ? 'all' : 'debug')}
-        >
-          <div className="kpi-label">{t(locale, 'logsLevelDebug')}</div>
-          <div className="kpi-value mono">{counts.debug}</div>
-        </button>
-      </div>
-
-      <form className="card" style={{ marginBottom: 16 }} onSubmit={handleSearchSubmit}>
+      <form className="card" style={{ marginBottom: 16, padding: '12px 14px' }} onSubmit={handleSearchSubmit}>
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+          <div className="segmented-filters" role="group" aria-label={t(locale, 'logsColLevel')}>
+            {(
+              [
+                { key: 'all', label: t(locale, 'logsLevelAll'), count: counts.error + counts.warn + counts.info + counts.debug, dotColor: undefined },
+                { key: 'error', label: t(locale, 'logsLevelError'), count: counts.error, dotColor: counts.error > 0 ? 'var(--status-err)' : undefined },
+                { key: 'warn', label: t(locale, 'logsLevelWarn'), count: counts.warn, dotColor: counts.warn > 0 ? 'var(--status-warn)' : undefined },
+                { key: 'info', label: t(locale, 'logsLevelInfo'), count: counts.info, dotColor: undefined },
+                { key: 'debug', label: t(locale, 'logsLevelDebug'), count: counts.debug, dotColor: undefined },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.key}
+                type="button"
+                className={`segmented-btn ${level === opt.key ? 'active' : ''}`}
+                aria-pressed={level === opt.key}
+                onClick={() => applyLevel(opt.key)}
+              >
+                {opt.dotColor && <span className="status-dot" style={{ color: opt.dotColor }} aria-hidden="true" />}
+                <span>{opt.label}</span>
+                <span className="segmented-count mono">{opt.count}</span>
+              </button>
+            ))}
+          </div>
+
           <select
             className="select"
             style={{ width: 'auto', minWidth: 140 }}
-            value={level}
-            onChange={(e) => applyLevel(e.target.value)}
-          >
-            <option value="all">{t(locale, 'logsLevelAll')}</option>
-            <option value="error">{t(locale, 'logsLevelError')}</option>
-            <option value="warn">{t(locale, 'logsLevelWarn')}</option>
-            <option value="info">{t(locale, 'logsLevelInfo')}</option>
-            <option value="debug">{t(locale, 'logsLevelDebug')}</option>
-          </select>
-
-          <select
-            className="select"
-            style={{ width: 'auto', minWidth: 150 }}
             value={category}
             onChange={(e) => applyCategory(e.target.value)}
+            aria-label={t(locale, 'logsColCategory')}
           >
             <option value="all">{t(locale, 'logsCategoryAll')}</option>
             <option value="sync">{t(locale, 'logsCategorySync')}</option>
@@ -285,20 +254,25 @@ export function SystemLogsPage({ locale }: { locale: Locale }) {
             <option value="system">{t(locale, 'logsCategorySystem')}</option>
           </select>
 
-          <div style={{ display: 'flex', gap: 6, flex: 1, minWidth: 220 }}>
+          <div style={{ display: 'flex', gap: 6, flex: 1, minWidth: 200 }}>
             <input
               className="input"
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
               placeholder={t(locale, 'logsSearchPlaceholder')}
             />
-            <button className="btn btn-primary" type="submit" style={{ whiteSpace: 'nowrap' }}>
+            <button className="btn btn-primary" type="submit" style={{ whiteSpace: 'nowrap' }} aria-label={t(locale, 'logsSearchPlaceholder')}>
               <Search size={14} />
             </button>
           </div>
 
-          <span style={{ fontSize: 12, color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
-            {t(locale, 'logsTotalMeta', { shown: items.length, total })}
+          <span
+            className="mono"
+            style={{ fontSize: 12, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}
+            title={t(locale, 'logsTotalMeta', { shown: items.length, total })}
+            aria-label={t(locale, 'logsTotalMeta', { shown: items.length, total })}
+          >
+            {items.length} / {total}
           </span>
         </div>
       </form>

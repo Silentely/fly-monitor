@@ -124,10 +124,7 @@ export function MonitoringPage({ locale }: { locale: Locale }) {
   return (
     <div>
       <div className="page-header">
-        <div>
-          <h1 className="page-title">{t(locale, 'monitoringTitle')}</h1>
-          <p className="page-subtitle">{t(locale, 'monitoringSubtitle')}</p>
-        </div>
+        <h1 className="page-title">{t(locale, 'monitoringTitle')}</h1>
       </div>
 
       <div className="card" style={{ marginBottom: 18 }}>
@@ -221,11 +218,6 @@ export function MonitoringPage({ locale }: { locale: Locale }) {
             })}
           </span>
         </div>
-        {traffic?.disclaimer && (
-          <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 0 }}>
-            {translateKnownBackendText(locale, traffic.disclaimer)}
-          </p>
-        )}
         <div className="table-wrap">
           <table>
             <thead>
@@ -256,6 +248,11 @@ export function MonitoringPage({ locale }: { locale: Locale }) {
             </tbody>
           </table>
         </div>
+        {traffic?.disclaimer && (
+          <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 10 }}>
+            {translateKnownBackendText(locale, traffic.disclaimer)}
+          </div>
+        )}
       </div>
     </div>
   );
