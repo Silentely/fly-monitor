@@ -7,21 +7,87 @@ import { BoundedMemoryCache, createNodeCapabilities, NodeSqliteProvider } from '
 import { DOCKER_DEFAULT_BUDGET, type RuntimeContext } from '../packages/shared/src/index.js';
 
 describe('Billing Policy Engine & Forecast', () => {
-  it('resolves verified Dec 2026 Free Plan rules accurately', () => {
+  it('resolves Free Plan honestly without inferring card status unless verified evidence is provided', () => {
+    // No independent card evidence -> cardStatus is unknown, never guessed
+    const freeUnknown = resolvePlanPolicy('Free');
+    expect(freeUnknown.planCode).toBe('free');
+    expect(freeUnknown.cardStatus).toBe('unknown');
+    expect(freeUnknown.rawPlanName).toBe('Free');
+    expect(freeUnknown.monthlyAllowanceCents).toBe(0);
+    expect(freeUnknown.spritesCreditCents).toBe(0);
+
+    // Verified no card on file
     const freeNoCard = resolvePlanPolicy('Free', false);
+    expect(freeNoCard.planCode).toBe('free_no_card');
+    expect(freeNoCard.cardStatus).toBe('none');
     expect(freeNoCard.oneTimeCreditCents).toBe(100);
     expect(freeNoCard.monthlyAllowanceCents).toBe(0);
+    expect(freeNoCard.exhaustionBehavior).toBe('no_new_resources');
 
-    const freeWithCard = resolvePlanPolicy('Free', true);
+    // Verified card on file: $5/mo recurring, moves to Developer and bills whole month upon exhaustion
+    const freeWithCard = resolvePlanPolicy('Free Plan', { cardOnFile: true });
+    expect(freeWithCard.planCode).toBe('free_with_card');
+    expect(freeWithCard.cardStatus).toBe('on_file');
+    expect(freeWithCard.rawPlanName).toBe('Free Plan');
     expect(freeWithCard.monthlyAllowanceCents).toBe(500);
-    expect(freeWithCard.spritesCreditCents).toBe(3000);
-    expect(freeWithCard.autoUpgradeToPaid).toBe(false);
-
-    const payg = resolvePlanPolicy('Pay As You Go', true);
-    expect(payg.planCode).toBe('pay_as_you_go');
+    expect(freeWithCard.spritesCreditCents).toBe(0);
+    expect(freeWithCard.autoUpgradeToPaid).toBe(true);
+    expect(freeWithCard.exhaustionBehavior).toBe('whole_month_billing_upgrade');
+    expect(freeWithCard.notes.toLowerCase()).toContain('first cent');
   });
 
-  it('computes integer-cents month-end forecast and credit exhaustion date', () => {
+  it('maps legacy Pay As You Go to Developer compatibly and supports explicit Team, Agent, Legacy, Enterprise, and unknown fallback', () => {
+    const payg = resolvePlanPolicy('Pay As You Go');
+    expect(payg.planCode).toBe('developer');
+    expect(payg.displayName).toBe('Developer Plan');
+    expect(payg.rawPlanName).toBe('Pay As You Go');
+    expect(payg.cardStatus).toBe('unknown');
+    expect(payg.exhaustionBehavior).toBe('postpaid_overage');
+
+    const dev = resolvePlanPolicy('Developer Plan', { cardOnFile: true });
+    expect(dev.planCode).toBe('developer');
+    expect(dev.rawPlanName).toBe('Developer Plan');
+    expect(dev.cardStatus).toBe('on_file');
+
+    const team = resolvePlanPolicy('Team Plan');
+    expect(team.planCode).toBe('team');
+    expect(team.displayName).toBe('Team Plan');
+    expect(team.rawPlanName).toBe('Team Plan');
+    expect(team.monthlyBaseFeeCents).toBe(25000);
+    expect(team.monthlyAllowanceCents).toBe(15000);
+    expect(team.exhaustionBehavior).toBe('postpaid_overage');
+
+    const agent = resolvePlanPolicy('Agent Plan');
+    expect(agent.planCode).toBe('agent');
+    expect(agent.displayName).toBe('Agent Plan');
+    expect(agent.rawPlanName).toBe('Agent Plan');
+    expect(agent.autoUpgradeToPaid).toBe(false);
+    expect(agent.exhaustionBehavior).toBe('reserve_machine_stop');
+    expect(agent.reservePolicy).toContain('$1');
+    expect(agent.reservePolicy).toContain('3 hours');
+    expect(agent.reservePolicy).toContain('7 days');
+
+    const legacyHobby = resolvePlanPolicy('Legacy Hobby');
+    expect(legacyHobby.planCode).toBe('legacy_waiver');
+    expect(legacyHobby.rawPlanName).toBe('Legacy Hobby');
+
+    const enterprise = resolvePlanPolicy('Enterprise');
+    expect(enterprise.planCode).toBe('enterprise');
+    expect(enterprise.rawPlanName).toBe('Enterprise');
+
+    const unknownCustom = resolvePlanPolicy('Custom Partner Tier');
+    expect(unknownCustom.planCode).toBe('unknown');
+    expect(unknownCustom.displayName).toBe('Custom Partner Tier');
+    expect(unknownCustom.rawPlanName).toBe('Custom Partner Tier');
+    expect(unknownCustom.exhaustionBehavior).toBe('unknown');
+
+    const missingPlan = resolvePlanPolicy(null);
+    expect(missingPlan.planCode).toBe('unknown');
+    expect(missingPlan.displayName).toBe('Unknown Plan');
+    expect(missingPlan.rawPlanName).toBeNull();
+  });
+
+  it('computes integer-cents month-end forecast and never treats zero-balance date as a guaranteed stop time', () => {
     const forecast = computeBillingForecast({
       periodStart: '2026-12-01T00:00:00.000Z',
       periodEnd: '2027-01-01T00:00:00.000Z',
@@ -34,6 +100,7 @@ describe('Billing Policy Engine & Forecast', () => {
     expect(forecast.dailyAvgCents).toBe(25);
     expect(forecast.projectedMonthEndCents).toBe(775); // 31 * 25 cents
     expect(forecast.estimatedExhaustionDate).toBe('2026-12-21');
+    expect(forecast.isGuaranteedStopTime).toBe(false);
     expect(forecast.confidence).toBe('forecast');
   });
 
@@ -47,6 +114,7 @@ describe('Billing Policy Engine & Forecast', () => {
       dataSource: 'unavailable',
     });
     expect(forecast.confidence).toBe('unavailable');
+    expect(forecast.isGuaranteedStopTime).toBe(false);
   });
 });
 
@@ -197,6 +265,181 @@ describe('Billing usage sync', () => {
 
       const updatedOverview = await billing.getBillingOverview();
       expect(updatedOverview.organizations[0]?.billingStatus).toBe('DELINQUENT');
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('handles regression fixtures for legacy/new plans, missing fields, and positive/zero/unknown balances without inferring card status', async () => {
+    const db = new NodeSqliteProvider(':memory:');
+    try {
+      await runMigrations(db);
+      const fixtures: Record<string, { status: number; body: Record<string, unknown> }> = {
+        'free-positive': {
+          status: 200,
+          body: {
+            plan: 'Free',
+            billed_by_parent: false,
+            period: { start: '2026-12-01T00:00:00.000Z', end: '2027-01-01T00:00:00.000Z', usage_cents: 120, credit_used_cents: 120, total_cents: 0 },
+            credits: [{ kind: 'starter', name: 'Welcome credit', remaining_cents: 380 }],
+          },
+        },
+        'free-zero': {
+          status: 200,
+          body: {
+            plan: 'Free Plan',
+            billed_by_parent: false,
+            period: { start: '2026-12-01T00:00:00.000Z', end: '2027-01-01T00:00:00.000Z', usage_cents: 500, credit_used_cents: 500, total_cents: 0 },
+            credits: [],
+          },
+        },
+        'legacy-payg': {
+          status: 200,
+          body: {
+            plan: 'Pay As You Go',
+            billed_by_parent: false,
+            period: { start: '2026-12-01T00:00:00.000Z', end: '2027-01-01T00:00:00.000Z', usage_cents: 1240, credit_used_cents: 1000, total_cents: 240 },
+            credits: [{ kind: 'purchased', name: 'Purchased credit', remaining_cents: 0 }],
+          },
+        },
+        'new-team': {
+          status: 200,
+          body: {
+            plan: 'Team Plan',
+            billed_by_parent: false,
+            period: { start: '2026-12-01T00:00:00.000Z', end: '2027-01-01T00:00:00.000Z', usage_cents: 18000, credit_used_cents: 15000, total_cents: 28000 },
+            credits: [{ kind: 'other', name: 'Monthly included credit', remaining_cents: 0 }],
+          },
+        },
+        'new-agent': {
+          status: 200,
+          body: {
+            plan: 'Agent Plan',
+            billed_by_parent: false,
+            period: { start: '2026-12-01T00:00:00.000Z', end: '2027-01-01T00:00:00.000Z', usage_cents: 350, credit_used_cents: 350, total_cents: 0 },
+            credits: [{ kind: 'purchased', name: 'MPP prepaid credit', remaining_cents: 650 }],
+          },
+        },
+        'missing-fields': {
+          status: 200,
+          body: {
+            organization: 'missing-fields',
+            billed_by_parent: false,
+            plan: null,
+            credits: [],
+            period: null,
+            unavailable: ['period', 'credits'],
+          },
+        },
+        'unknown-balance': {
+          status: 403,
+          body: { error: 'forbidden' },
+        },
+      };
+
+      const runtime: RuntimeContext = {
+        db,
+        transport: {
+          supportedProtocols: ['direct'],
+          async request(req) {
+            const u = new URL(req.url);
+            if (u.pathname.endsWith('/usage')) {
+              return { status: 200, statusText: 'OK', headers: {}, bodyText: JSON.stringify({ usage: [] }), latencyMs: 1 };
+            }
+            const m = u.pathname.match(/\/organizations\/([^/]+)\/billing$/);
+            const slug = m ? decodeURIComponent(m[1]!) : '';
+            const fx = fixtures[slug] ?? { status: 404, body: { error: 'not found' } };
+            return {
+              status: fx.status,
+              statusText: fx.status === 200 ? 'OK' : 'Error',
+              headers: {},
+              bodyText: JSON.stringify(fx.body),
+              latencyMs: 1,
+            };
+          },
+          async testProxy() {
+            return { ok: true, latencyMs: 1 };
+          },
+        },
+        cache: new BoundedMemoryCache(10, 4096),
+        capabilities: createNodeCapabilities({ version: 'test', gitCommit: 'test', buildTime: 'now', flyctlVersion: null }),
+        budget: DOCKER_DEFAULT_BUDGET,
+        masterEncryptionKey: 'test-billing-master-key-32-chars!',
+        sessionSecret: 'test-billing-session-key-32-chars!',
+        async getDiagnostics() {
+          throw new Error('Diagnostics are unused by billing sync');
+        },
+      };
+
+      const accounts = new AccountService(runtime);
+      const billing = new BillingService(runtime, accounts, new ResourceBudgetManager(runtime.budget));
+
+      for (const slug of Object.keys(fixtures)) {
+        const { id } = await accounts.createAccount({ name: `Acc ${slug}`, token: `tok-${slug}`, orgSlug: slug });
+        await billing.syncOrganizationBilling(id, slug);
+      }
+
+      const overview = await billing.getBillingOverview();
+      const bySlug = new Map(overview.organizations.map((o) => [o.orgSlug, o]));
+
+      // Positive balance on Free must NOT infer card on file
+      const freePos = bySlug.get('free-positive')!;
+      expect(freePos.policy.planCode).toBe('free');
+      expect(freePos.policy.cardStatus).toBe('unknown');
+      expect(freePos.policy.rawPlanName).toBe('Free');
+      expect(freePos.creditBalanceCents).toBe(380);
+      expect(freePos.forecast.isGuaranteedStopTime).toBe(false);
+
+      // Zero balance on Free must NOT infer no card
+      const freeZero = bySlug.get('free-zero')!;
+      expect(freeZero.policy.planCode).toBe('free');
+      expect(freeZero.policy.cardStatus).toBe('unknown');
+      expect(freeZero.policy.rawPlanName).toBe('Free Plan');
+      expect(freeZero.creditBalanceCents).toBe(0);
+
+      // Legacy Pay As You Go maps to Developer compatibly with raw name preserved
+      const legacyPayg = bySlug.get('legacy-payg')!;
+      expect(legacyPayg.policy.planCode).toBe('developer');
+      expect(legacyPayg.policy.displayName).toBe('Developer Plan');
+      expect(legacyPayg.policy.rawPlanName).toBe('Pay As You Go');
+      expect(legacyPayg.usageCents).toBe(1240);
+      expect(legacyPayg.creditUsedCents).toBe(1000);
+      expect(legacyPayg.totalDueCents).toBe(240);
+
+      // Team plan explicit policy
+      const team = bySlug.get('new-team')!;
+      expect(team.policy.planCode).toBe('team');
+      expect(team.policy.monthlyBaseFeeCents).toBe(25000);
+      expect(team.policy.monthlyAllowanceCents).toBe(15000);
+      expect(team.usageCents).toBe(18000);
+      expect(team.totalDueCents).toBe(28000);
+
+      // Agent plan explicit reserve/machine-stop policy
+      const agent = bySlug.get('new-agent')!;
+      expect(agent.policy.planCode).toBe('agent');
+      expect(agent.policy.exhaustionBehavior).toBe('reserve_machine_stop');
+      expect(agent.policy.reservePolicy).toBeTruthy();
+      expect(agent.creditBalanceCents).toBe(650);
+      expect(agent.forecast.isGuaranteedStopTime).toBe(false);
+
+      // Missing fields fallback safely without throwing or fabricating plan
+      const missing = bySlug.get('missing-fields')!;
+      expect(missing.policy.planCode).toBe('unknown');
+      expect(missing.policy.rawPlanName).toBeNull();
+      expect(missing.unavailableFields).toEqual(['period', 'credits']);
+
+      // Unknown/unavailable balance excluded from totals and marked unavailable
+      const unavailable = bySlug.get('unknown-balance')!;
+      expect(unavailable.dataSource).toBe('unavailable');
+      expect(unavailable.forecast.confidence).toBe('unavailable');
+      expect(unavailable.forecast.isGuaranteedStopTime).toBe(false);
+
+      // Upstream usage, credit balances, and amount-due totals preserved accurately
+      expect(overview.totals).toEqual({
+        usageCents: 120 + 500 + 1240 + 18000 + 350,
+        dueCents: 0 + 0 + 240 + 28000 + 0,
+        creditBalanceCents: 380 + 0 + 0 + 0 + 650,
+      });
     } finally {
       await db.close();
     }

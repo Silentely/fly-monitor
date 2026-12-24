@@ -9,89 +9,248 @@ import type { AccountService } from './accounts.js';
 import type { ResourceBudgetManager } from './budget.js';
 import type { SystemLogService } from './system-logs.js';
 
+export type BillingPlanCode =
+  | 'free'
+  | 'free_no_card'
+  | 'free_with_card'
+  | 'developer'
+  | 'team'
+  | 'agent'
+  | 'legacy_waiver'
+  | 'enterprise'
+  | 'unknown';
+
+export type BillingCardStatus = 'on_file' | 'none' | 'unknown';
+
+export type BillingExhaustionBehavior =
+  | 'whole_month_billing_upgrade'
+  | 'no_new_resources'
+  | 'reserve_machine_stop'
+  | 'postpaid_overage'
+  | 'unknown';
+
 export interface BillingPlanPolicy {
   version: string;
-  planCode: 'free_no_card' | 'free_with_card' | 'pay_as_you_go' | 'legacy_waiver' | 'enterprise' | 'unknown';
+  planCode: BillingPlanCode;
   displayName: string;
+  rawPlanName: string | null;
+  cardStatus: BillingCardStatus;
+  monthlyBaseFeeCents: number;
   monthlyAllowanceCents: number;
   oneTimeCreditCents: number;
   spritesCreditCents: number;
   autoUpgradeToPaid: boolean;
+  exhaustionBehavior: BillingExhaustionBehavior;
+  reservePolicy: string | null;
   notes: string;
 }
 
+export interface ResolvePlanPolicyOptions {
+  /** Independent verified evidence of whether a payment card is saved on file (never inferred from credit balance). */
+  cardOnFile?: boolean | null;
+}
+
 export const BILLING_POLICIES_2026_12: Record<string, BillingPlanPolicy> = {
+  free: {
+    version: '2026-12',
+    planCode: 'free',
+    displayName: 'Free Plan',
+    rawPlanName: null,
+    cardStatus: 'unknown',
+    monthlyBaseFeeCents: 0,
+    monthlyAllowanceCents: 0,
+    oneTimeCreditCents: 0,
+    spritesCreditCents: 0,
+    autoUpgradeToPaid: false,
+    exhaustionBehavior: 'unknown',
+    reservePolicy: null,
+    notes:
+      'Personal org only. Card status is unknown from billing summary alone: without a card, $1 one-time credit (7-day expiry, 5-minute Machine stop); with a card, $5/mo recurring usage credit (resets on the 1st; exhausting the $5 moves the org to Developer and bills the entire month from the first cent).',
+  },
   free_no_card: {
     version: '2026-12',
     planCode: 'free_no_card',
     displayName: 'Free Plan (No Card)',
+    rawPlanName: null,
+    cardStatus: 'none',
+    monthlyBaseFeeCents: 0,
     monthlyAllowanceCents: 0,
-    oneTimeCreditCents: 100, // $1 one-time credit, expires after 7 days (verified Dec 2026)
+    oneTimeCreditCents: 100, // $1 one-time credit, expires after 7 days
     spritesCreditCents: 0,
     autoUpgradeToPaid: false,
-    notes: 'Includes $1 one-time credit expiring after 7 days; add a card for $5/mo recurring usage credit.',
+    exhaustionBehavior: 'no_new_resources',
+    reservePolicy: null,
+    notes:
+      'Personal org without a card: $1 one-time credit expiring after 7 days; Machines stop after 5 minutes of continuous runtime, and new resources cannot be created once the $1 is exhausted or expires.',
   },
   free_with_card: {
     version: '2026-12',
     planCode: 'free_with_card',
     displayName: 'Free Plan ($5/mo)',
-    monthlyAllowanceCents: 500, // $5/month recurring usage credit on personal org (verified Dec 2026)
+    rawPlanName: null,
+    cardStatus: 'on_file',
+    monthlyBaseFeeCents: 0,
+    monthlyAllowanceCents: 500, // $5/month recurring usage credit on personal org
     oneTimeCreditCents: 100,
-    spritesCreditCents: 3000, // $30 Sprites credit for new Free orgs with card
-    autoUpgradeToPaid: false,
-    notes: 'Resets on 1st of month. Adding a card does not auto-upgrade to Pay As You Go.',
+    spritesCreditCents: 0,
+    autoUpgradeToPaid: true,
+    exhaustionBehavior: 'whole_month_billing_upgrade',
+    reservePolicy: null,
+    notes:
+      'Personal org with a card: $5/mo usage credit resetting on the 1st (adding a card does not upgrade the plan). When the $5 runs out, Fly.io automatically moves the org to Developer without stopping resources, removes the $5 credit, and bills the entire month from the first cent.',
   },
-  pay_as_you_go: {
+  developer: {
     version: '2026-12',
-    planCode: 'pay_as_you_go',
-    displayName: 'Pay As You Go',
+    planCode: 'developer',
+    displayName: 'Developer Plan',
+    rawPlanName: null,
+    cardStatus: 'unknown',
+    monthlyBaseFeeCents: 0,
     monthlyAllowanceCents: 0,
     oneTimeCreditCents: 0,
     spritesCreditCents: 0,
     autoUpgradeToPaid: false,
-    notes: 'Billed monthly per organization for actual resource usage (Machines, Volumes, Snapshots, Data Transfer, IPs, Postgres, Sprites).',
+    exhaustionBehavior: 'postpaid_overage',
+    reservePolicy: null,
+    notes:
+      'Formerly Pay As You Go. $0/mo base fee; billed monthly per organization for actual resource usage at standard rates with no hard spending cap.',
+  },
+  team: {
+    version: '2026-12',
+    planCode: 'team',
+    displayName: 'Team Plan',
+    rawPlanName: null,
+    cardStatus: 'unknown',
+    monthlyBaseFeeCents: 25000, // $250/month base fee
+    monthlyAllowanceCents: 15000, // $150/month included usage credit
+    oneTimeCreditCents: 0,
+    spritesCreditCents: 0,
+    autoUpgradeToPaid: false,
+    exhaustionBehavior: 'postpaid_overage',
+    reservePolicy: null,
+    notes:
+      '$250/mo plan including $150/mo usage credit (resets monthly, does not roll over; excludes plan fee, support, compliance, and Sprites subscriptions), Standard support, and higher limits (2,500 Machines / 2,500 active Sprites). Usage above $150 is billed at standard rates.',
+  },
+  agent: {
+    version: '2026-12',
+    planCode: 'agent',
+    displayName: 'Agent Plan',
+    rawPlanName: null,
+    cardStatus: 'unknown',
+    monthlyBaseFeeCents: 0,
+    monthlyAllowanceCents: 0,
+    oneTimeCreditCents: 0,
+    spritesCreditCents: 0,
+    autoUpgradeToPaid: false,
+    exhaustionBehavior: 'reserve_machine_stop',
+    reservePolicy:
+      'Stops Machines and Sprites before credit hits $0, reserving the greater of $1 or 3 hours of usage plus 7 days of Managed Postgres.',
+    notes:
+      'Prepaid credit plan funded via MPP (Link or USDC on Tempo) without a card on file; shares Free plan resource limits. Fly.io stops Machines and Sprites before balance hits $0 (reserving max($1, 3h usage) + 7 days of Managed Postgres), while Managed Postgres keeps running until topped up.',
   },
   legacy_waiver: {
     version: '2026-12',
     planCode: 'legacy_waiver',
     displayName: 'Legacy Plan',
-    monthlyAllowanceCents: 500,
+    rawPlanName: null,
+    cardStatus: 'unknown',
+    monthlyBaseFeeCents: 0,
+    monthlyAllowanceCents: 0,
     oneTimeCreditCents: 0,
     spritesCreditCents: 0,
     autoUpgradeToPaid: false,
-    notes: 'Legacy invoice waiver / allowance subject to Fly.io account terms.',
+    exhaustionBehavior: 'postpaid_overage',
+    reservePolicy: null,
+    notes:
+      'Discontinued legacy plan (e.g. Legacy Hobby, Launch, Scale) or grandfathered invoice waiver; terms follow existing Fly.io account allowances.',
   },
   enterprise: {
     version: '2026-12',
     planCode: 'enterprise',
     displayName: 'Enterprise',
+    rawPlanName: null,
+    cardStatus: 'unknown',
+    monthlyBaseFeeCents: 0,
     monthlyAllowanceCents: 0,
     oneTimeCreditCents: 0,
     spritesCreditCents: 0,
     autoUpgradeToPaid: false,
-    notes: 'Custom enterprise contract billing.',
+    exhaustionBehavior: 'postpaid_overage',
+    reservePolicy: null,
+    notes: 'Custom enterprise contract billing with custom limits, SSO, audit logs, and enterprise support.',
   },
 };
 
-export function resolvePlanPolicy(planName: string | null | undefined, hasCardOrCredits = true): BillingPlanPolicy {
-  const lower = (planName ?? '').toLowerCase();
-  if (lower.includes('enterprise')) return BILLING_POLICIES_2026_12.enterprise!;
-  if (lower.includes('pay') || lower.includes('launch') || lower.includes('scale')) {
-    return BILLING_POLICIES_2026_12.pay_as_you_go!;
+export function resolvePlanPolicy(
+  planName: string | null | undefined,
+  cardEvidence?: boolean | null | ResolvePlanPolicyOptions,
+): BillingPlanPolicy {
+  const cardOnFile =
+    typeof cardEvidence === 'boolean'
+      ? cardEvidence
+      : cardEvidence && typeof cardEvidence === 'object'
+        ? (cardEvidence.cardOnFile ?? null)
+        : null;
+  const cardStatus: BillingCardStatus =
+    cardOnFile === true ? 'on_file' : cardOnFile === false ? 'none' : 'unknown';
+
+  const rawPlanName = typeof planName === 'string' && planName.trim().length > 0 ? planName.trim() : null;
+  const lower = (rawPlanName ?? '').toLowerCase();
+
+  if (lower) {
+    if (lower.includes('enterprise')) {
+      return { ...BILLING_POLICIES_2026_12.enterprise!, rawPlanName, cardStatus };
+    }
+    if (/\bteam\b/.test(lower)) {
+      return { ...BILLING_POLICIES_2026_12.team!, rawPlanName, cardStatus };
+    }
+    if (/\bagent\b/.test(lower)) {
+      return { ...BILLING_POLICIES_2026_12.agent!, rawPlanName, cardStatus };
+    }
+    if (
+      lower.includes('developer') ||
+      lower.includes('pay as you go') ||
+      lower.includes('pay-as-you-go') ||
+      lower.includes('pay_as_you_go') ||
+      /\bpayg\b/.test(lower)
+    ) {
+      return { ...BILLING_POLICIES_2026_12.developer!, rawPlanName, cardStatus };
+    }
+    if (
+      lower.includes('legacy') ||
+      /\bhobby\b/.test(lower) ||
+      /\blaunch\b/.test(lower) ||
+      /\bscale\b/.test(lower)
+    ) {
+      return { ...BILLING_POLICIES_2026_12.legacy_waiver!, rawPlanName, cardStatus };
+    }
+    if (/\bfree\b/.test(lower)) {
+      if (cardOnFile === true) {
+        return { ...BILLING_POLICIES_2026_12.free_with_card!, rawPlanName, cardStatus };
+      }
+      if (cardOnFile === false) {
+        return { ...BILLING_POLICIES_2026_12.free_no_card!, rawPlanName, cardStatus };
+      }
+      return { ...BILLING_POLICIES_2026_12.free!, rawPlanName, cardStatus };
+    }
   }
-  if (lower.includes('legacy')) return BILLING_POLICIES_2026_12.legacy_waiver!;
-  if (lower.includes('free')) {
-    return hasCardOrCredits ? BILLING_POLICIES_2026_12.free_with_card! : BILLING_POLICIES_2026_12.free_no_card!;
-  }
+
   return {
     version: '2026-12',
     planCode: 'unknown',
-    displayName: planName || 'Unknown Plan',
+    displayName: rawPlanName || 'Unknown Plan',
+    rawPlanName,
+    cardStatus,
+    monthlyBaseFeeCents: 0,
     monthlyAllowanceCents: 0,
     oneTimeCreditCents: 0,
     spritesCreditCents: 0,
     autoUpgradeToPaid: false,
-    notes: 'Plan details not returned by upstream billing API.',
+    exhaustionBehavior: 'unknown',
+    reservePolicy: null,
+    notes: rawPlanName
+      ? `Unrecognized upstream plan "${rawPlanName}". Refer to the Fly.io billing dashboard for authoritative terms.`
+      : 'Plan details not returned by upstream billing API.',
   };
 }
 
@@ -104,7 +263,9 @@ export interface BillingForecast {
   dailyAvgCents: number;
   projectedMonthEndCents: number;
   remainingAllowanceCents: number;
+  /** Linear zero-balance estimate only — never a guaranteed resource stop time. */
   estimatedExhaustionDate: string | null;
+  isGuaranteedStopTime: false;
   confidence: DataConfidence;
 }
 
@@ -145,6 +306,7 @@ export function computeBillingForecast(input: {
     projectedMonthEndCents,
     remainingAllowanceCents: input.creditBalanceCents,
     estimatedExhaustionDate,
+    isGuaranteedStopTime: false,
     confidence: input.dataSource === 'unavailable' ? 'unavailable' : 'forecast',
   };
 }
@@ -649,7 +811,7 @@ export class BillingService {
         totalDueCents += r.total_due_cents;
         totalCreditBalanceCents += r.credit_balance_cents;
       }
-      const policy = resolvePlanPolicy(r.plan_name, r.credit_balance_cents > 0);
+      const policy = resolvePlanPolicy(r.plan_name);
       const forecast = computeBillingForecast({
         periodStart,
         periodEnd,

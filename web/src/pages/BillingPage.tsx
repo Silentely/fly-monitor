@@ -16,7 +16,17 @@ interface BillingOverview {
     orgSlug: string;
     planName: string | null;
     billingStatus?: string | null;
-    policy: { displayName: string; monthlyAllowanceCents: number; notes: string };
+    policy: {
+      planCode?: string;
+      displayName: string;
+      rawPlanName?: string | null;
+      cardStatus?: 'on_file' | 'none' | 'unknown';
+      monthlyBaseFeeCents?: number;
+      monthlyAllowanceCents: number;
+      exhaustionBehavior?: string;
+      reservePolicy?: string | null;
+      notes: string;
+    };
     billedByParent: boolean;
     usageCents: number;
     creditUsedCents: number;
@@ -29,6 +39,7 @@ interface BillingOverview {
       dailyAvgCents: number;
       projectedMonthEndCents: number;
       estimatedExhaustionDate: string | null;
+      isGuaranteedStopTime?: boolean;
       confidence: string;
     };
     syncedAt: string | null;
@@ -296,7 +307,23 @@ export function BillingPage({ locale }: { locale: Locale }) {
                       </div>
                     </td>
                     <td>
-                      <div>{org.policy.displayName}</div>
+                      <div title={org.policy.notes}>{org.policy.displayName}</div>
+                      {org.policy.rawPlanName &&
+                        org.policy.rawPlanName.toLowerCase() !== org.policy.displayName.toLowerCase() && (
+                          <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                            {t(locale, 'billingRawPlan', { plan: org.policy.rawPlanName })}
+                          </div>
+                        )}
+                      {(org.policy.planCode === 'free' || org.policy.planCode === 'free_with_card') && (
+                        <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }} title={org.policy.notes}>
+                          {t(locale, 'billingPolicyFreeHint')}
+                        </div>
+                      )}
+                      {org.policy.planCode === 'agent' && (
+                        <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }} title={org.policy.notes}>
+                          {t(locale, 'billingPolicyAgentHint')}
+                        </div>
+                      )}
                       {org.billedByParent && (
                         <span className="badge badge-neutral">{t(locale, 'billingBilledByParent')}</span>
                       )}
@@ -332,7 +359,10 @@ export function BillingPage({ locale }: { locale: Locale }) {
                     <td className="mono">
                       {org.forecast.confidence === 'unavailable' ? '—' : formatUsd(org.forecast.projectedMonthEndCents)}
                       {org.forecast.estimatedExhaustionDate && (
-                        <div style={{ fontSize: 11, color: 'var(--status-warn)' }}>
+                        <div
+                          style={{ fontSize: 11, color: 'var(--status-warn)' }}
+                          title={t(locale, 'billingForecastNotStopHint')}
+                        >
                           {t(locale, 'billingEstExhausted', { date: org.forecast.estimatedExhaustionDate })}
                         </div>
                       )}
