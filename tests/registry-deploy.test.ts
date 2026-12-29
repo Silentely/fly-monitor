@@ -316,6 +316,93 @@ describe('resolveLatestImageDigest (Registry HTTP v2)', () => {
       statusCode: 422,
     });
   });
+
+  it('prefers authoritative source registry over stale Fly GraphQL digest and falls back to Fly on transport error', async () => {
+    const flyLookups: string[] = [];
+    const okTransport: AccountTransport = {
+      supportedProtocols: ['direct'],
+      async request(req: TransportRequest): Promise<TransportResponse> {
+        const u = new URL(req.url);
+        if (u.host === 'ghcr.io' && u.pathname === '/token') {
+          return {
+            status: 200,
+            statusText: 'OK',
+            headers: { 'content-type': 'application/json' },
+            bodyText: JSON.stringify({ token: 'ghcr_pub_tok' }),
+            latencyMs: 1,
+          };
+        }
+        if (u.host === 'ghcr.io' && u.pathname === '/v2/acme/app/manifests/dev') {
+          if (req.headers?.Authorization !== 'Bearer ghcr_pub_tok') {
+            return {
+              status: 401,
+              statusText: 'Unauthorized',
+              headers: {
+                'www-authenticate': 'Bearer realm="https://ghcr.io/token",service="ghcr.io",scope="repository:acme/app:pull"',
+              },
+              bodyText: '',
+              latencyMs: 1,
+            };
+          }
+          return {
+            status: 200,
+            statusText: 'OK',
+            headers: {
+              'docker-content-digest': DIGEST_NEW,
+              'content-type': 'application/vnd.oci.image.index.v1+json',
+            },
+            bodyText: JSON.stringify({
+              schemaVersion: 2,
+              mediaType: 'application/vnd.oci.image.index.v1+json',
+              manifests: [{ digest: DIGEST_AMD64, platform: { architecture: 'amd64', os: 'linux' } }],
+            }),
+            latencyMs: 1,
+          };
+        }
+        return { status: 404, statusText: 'Not Found', headers: {}, bodyText: '', latencyMs: 1 };
+      },
+      async testProxy() { return { ok: true, latencyMs: 1 }; },
+    };
+
+    const res = await resolveLatestImageDigest({
+      image: 'ghcr.io/acme/app:dev',
+      transport: okTransport,
+      currentDigests: [DIGEST_OLD],
+      flyResolver: {
+        accountId: 'acc_1',
+        appName: 'my-app',
+        async resolve(taggedImage) {
+          flyLookups.push(taggedImage);
+          return { ref: taggedImage, digest: DIGEST_OLD, manifest: { mediaType: 'application/vnd.oci.image.manifest.v1+json' } };
+        },
+      },
+    });
+    expect(res.digest).toBe(DIGEST_NEW);
+    expect(res.platformDigests).toEqual([DIGEST_AMD64]);
+    expect(flyLookups).toEqual([]);
+
+    const brokenTransport: AccountTransport = {
+      supportedProtocols: ['direct'],
+      async request() {
+        throw new Error('ECONNRESET');
+      },
+      async testProxy() { return { ok: true, latencyMs: 1 }; },
+    };
+    const fallbackRes = await resolveLatestImageDigest({
+      image: 'ghcr.io/acme/app:dev',
+      transport: brokenTransport,
+      flyResolver: {
+        accountId: 'acc_1',
+        appName: 'my-app',
+        async resolve(taggedImage) {
+          flyLookups.push(taggedImage);
+          return { ref: taggedImage, digest: DIGEST_NEW, manifest: { mediaType: 'application/vnd.oci.image.manifest.v1+json' } };
+        },
+      },
+    });
+    expect(fallbackRes.digest).toBe(DIGEST_NEW);
+    expect(flyLookups).toEqual(['ghcr.io/acme/app:dev']);
+  });
 });
 
 describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () => {
@@ -620,25 +707,64 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
     const same = await deploy({ deployType: 'pull_latest' });
     expect(same.status).toBe(200);
     expect(await same.json()).toMatchObject({ updated: false });
-    expect(flyImageLookups).toEqual(['docker.io/org/relay:latest']);
+    expect(manifestPaths).toEqual(['registry-1.docker.io/v2/org/relay/manifests/latest']);
+    expect(flyImageLookups).toEqual([]);
     expect(machineUpdateCalls).toEqual([]);
 
     const cleared = await saveUpdateTag(null);
     expect(await cleared.json()).toEqual({ imageUpdateTag: null });
     expect((await deploy({ deployType: 'pull_latest' })).status).toBe(422);
-    expect(flyImageLookups).toEqual(['docker.io/org/relay:latest']);
+    expect(manifestPaths).toEqual(['registry-1.docker.io/v2/org/relay/manifests/latest']);
+    expect(flyImageLookups).toEqual([]);
   });
 
-  it.each(['latest', 'dev'])('uses Fly remote image resolution first for %s', async (tag) => {
+  it.each(['latest', 'dev'])('falls back to Fly remote image resolution when Docker Hub is rate limited for %s', async (tag) => {
     liveMachineImages.set('m_001', `docker-hub-mirror.fly.io/org/relay:${tag}@${DIGEST_OLD}`);
     flyResolvedDigest = DIGEST_NEW;
     dockerHubRateLimited = true;
 
     const res = await deploy({ deployType: 'pull_latest' });
     expect(res.status).toBe(201);
+    expect(manifestPaths).toEqual([`registry-1.docker.io/v2/org/relay/manifests/${tag}`]);
     expect(flyImageLookups).toEqual([`docker.io/org/relay:${tag}`]);
-    expect(manifestPaths).toEqual([]);
     expect(machineUpdateCalls).toEqual([{ machineId: 'm_001', image: `docker-hub-mirror.fly.io/org/relay:${tag}@${DIGEST_NEW}` }]);
+  });
+
+  it('ignores stale Fly GraphQL digest when GHCR has a newer multi-arch image and stays noop after rollout', async () => {
+    liveMachineImages.set('m_001', 'ghcr.io/org/relay:v1');
+    liveMachineDigest = DIGEST_OLD;
+    remoteDigest = DIGEST_NEW;
+    remoteIsMultiArch = true;
+    remotePlatformDigests = [DIGEST_AMD64];
+    flyResolvedDigest = DIGEST_OLD;
+
+    const updated = await deploy({ deployType: 'pull_latest' });
+    expect(updated.status).toBe(201);
+    expect(await updated.json()).toMatchObject({
+      updated: true,
+      digest: DIGEST_NEW,
+      image: `ghcr.io/org/relay:v1@${DIGEST_NEW}`,
+    });
+    expect(flyImageLookups).toEqual([]);
+    expect(machineUpdateCalls).toEqual([{ machineId: 'm_001', image: `ghcr.io/org/relay:v1@${DIGEST_NEW}` }]);
+
+    // After rollout, Fly reports the running linux/amd64 platform digest
+    liveMachineDigest = DIGEST_AMD64;
+    const noop = await deploy({ deployType: 'pull_latest' });
+    expect(noop.status).toBe(200);
+    expect(await noop.json()).toMatchObject({ updated: false, reason: 'already latest', digest: DIGEST_NEW });
+    expect(flyImageLookups).toEqual([]);
+    expect(machineUpdateCalls).toHaveLength(1);
+  });
+
+  it('falls back to Fly remote image resolution when a private registry returns 401/403', async () => {
+    registryUnauthorized = true;
+    flyResolvedDigest = DIGEST_NEW;
+
+    const res = await deploy({ deployType: 'pull_latest' });
+    expect(res.status).toBe(201);
+    expect(flyImageLookups).toEqual(['ghcr.io/org/relay:v1']);
+    expect(machineUpdateCalls).toEqual([{ machineId: 'm_001', image: `ghcr.io/org/relay:v1@${DIGEST_NEW}` }]);
   });
 
   it.each(['', `@${DIGEST_OLD}`])('rejects an untagged image %s before looking up a registry', async (suffix) => {
@@ -656,16 +782,17 @@ describe('POST /api/v1/apps/:appName/deployments pull_latest integration', () =>
     expect(machineUpdateCalls).toEqual([]);
   });
 
-  it('does not redeploy when Fly resolves to the running digest even if config pins an image index', async () => {
+  it('does not redeploy when Fly fallback resolves to the running digest even if config pins an image index', async () => {
     liveMachineImages.set('m_001', `docker.io/org/relay:latest@${DIGEST_OLD}`);
     liveMachineDigest = DIGEST_AMD64;
     flyResolvedDigest = DIGEST_AMD64;
+    dockerHubRateLimited = true;
 
     const res = await deploy({ deployType: 'pull_latest' });
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ updated: false, digest: DIGEST_AMD64 });
+    expect(manifestPaths).toEqual(['registry-1.docker.io/v2/org/relay/manifests/latest']);
     expect(flyImageLookups).toEqual(['docker.io/org/relay:latest']);
-    expect(manifestPaths).toEqual([]);
     expect(machineUpdateCalls).toEqual([]);
   });
 

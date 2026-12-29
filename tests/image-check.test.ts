@@ -833,7 +833,7 @@ describe('Automated image update detection, Telegram notification & rolling auto
     expect(scheduled.imageChecks).toBe(0);
   });
 
-  it('prefers Fly remote image resolution during scheduled image checks to avoid Docker Hub 429', async () => {
+  it('falls back to Fly remote image resolution during scheduled image checks when Docker Hub returns 429', async () => {
     state.registryByRepo['registry-1.docker.io/debug502/comm2api'] = { status: 429 };
     state.flyImageByAppRef = {
       'app-dockerhub:docker.io/debug502/comm2api:latest': {
@@ -880,8 +880,69 @@ describe('Automated image update detection, Telegram notification & rolling auto
     expect(summary.items).toMatchObject([
       { appName: 'app-dockerhub', status: 'notified', latestDigest: DIGEST_NEW },
     ]);
+    expect(state.registryRequests).toEqual(['registry-1.docker.io/v2/debug502/comm2api/manifests/latest']);
     expect(state.flyImageLookups).toEqual(['app-dockerhub:docker.io/debug502/comm2api:latest']);
-    expect(state.registryRequests).toEqual([]);
+  });
+
+  it('detects updates from GHCR directly even when Fly GraphQL returns a stale cached digest', async () => {
+    state.registryByRepo['ghcr.io/silentely/tg-signpulse'] = {
+      status: 200,
+      digest: DIGEST_NEW,
+      contentType: 'application/vnd.oci.image.index.v1+json',
+      bodyText: JSON.stringify({
+        manifests: [{ digest: DIGEST_AMD64, platform: { architecture: 'amd64', os: 'linux' } }],
+      }),
+    };
+    state.flyImageByAppRef = {
+      'app-ghcr-dev:ghcr.io/silentely/tg-signpulse:dev': {
+        ref: 'ghcr.io/silentely/tg-signpulse:dev',
+        digest: DIGEST_OLD,
+        manifest: { mediaType: 'application/vnd.oci.image.manifest.v1+json' },
+      },
+    };
+    state.flyImageLookups = [];
+    state.registryRequests = [];
+
+    await db.execute(
+      `INSERT INTO apps_snapshot (id, account_id, app_name, org_slug, status, current_image, current_digest, running_machine_count)
+       VALUES ('snap-ghcr-dev', ?, 'app-ghcr-dev', 'personal', 'deployed', 'ghcr.io/silentely/tg-signpulse:dev', ?, 1)`,
+      [accountId, DIGEST_OLD],
+    );
+
+    const ruleRes = await app.request('/api/v1/automation/rules', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        name: 'GHCR Direct Check',
+        ruleType: 'auto_image_update',
+        scopeType: 'app',
+        condition: { intervalSec: 3600, appNames: ['app-ghcr-dev'] },
+        action: { mode: 'notify_only' },
+      }),
+    });
+    const { id: ruleId } = (await ruleRes.json()) as { id: string };
+
+    const runRes = await app.request(`/api/v1/automation/rules/${ruleId}/run`, {
+      method: 'POST',
+      headers: { Cookie: cookie },
+    });
+    expect(runRes.status).toBe(200);
+    const summary = (await runRes.json()) as {
+      updatesFound: number;
+      failedCount: number;
+      items: Array<{ appName: string; status: string; latestDigest: string | null }>;
+    };
+
+    expect(summary.failedCount).toBe(0);
+    expect(summary.updatesFound).toBe(1);
+    expect(summary.items).toMatchObject([
+      { appName: 'app-ghcr-dev', status: 'notified', latestDigest: DIGEST_NEW },
+    ]);
+    expect(state.registryRequests).toEqual([
+      'ghcr.io/v2/silentely/tg-signpulse/manifests/dev',
+      'ghcr.io/v2/silentely/tg-signpulse/manifests/dev',
+    ]);
+    expect(state.flyImageLookups).toEqual([]);
   });
 
   it('escapes HTML special characters in Telegram notifications and formats generic events cleanly', async () => {

@@ -516,9 +516,10 @@ async function lookupDockerHubTag(
 }
 
 /**
- * Resolve an image tag through Fly when available, falling back to Registry HTTP API v2.
- * Supports registry.fly.io, ghcr.io, docker.io, and generic OCI registries, including
- * multi-architecture OCI indexes and Docker manifest lists.
+ * Resolve an image tag directly through Registry HTTP API v2 first, falling back to
+ * Fly's app-scoped image query when the source registry fails, requires credentials,
+ * or rate limits. Supports registry.fly.io, ghcr.io, docker.io, and generic OCI
+ * registries, including multi-architecture OCI indexes and Docker manifest lists.
  */
 export async function resolveLatestImageDigest(options: ResolveDigestOptions): Promise<ResolvedImageDigest> {
   const parsed = parseImageReference(options.image);
@@ -549,8 +550,13 @@ export async function resolveLatestImageDigest(options: ResolveDigestOptions): P
     return { ...result, cached: false };
   };
 
-  const flyManifest = await lookupFlyImage(options, parsed, tag);
-  if (flyManifest) return saveResult(flyManifest);
+  let flyFallbackAttempted = false;
+  const tryFlyFallback = async (): Promise<ResolvedImageDigest | null> => {
+    if (flyFallbackAttempted || !options.flyResolver) return null;
+    flyFallbackAttempted = true;
+    const flyManifest = await lookupFlyImage(options, parsed, tag);
+    return flyManifest ? saveResult(flyManifest) : null;
+  };
 
   const timeoutMs = Math.max(2_000, Math.min(30_000, options.timeoutMs ?? DEFAULT_TIMEOUT_MS));
   const maxResponseBytes = Math.min(
@@ -584,152 +590,172 @@ export async function resolveLatestImageDigest(options: ResolveDigestOptions): P
     });
   };
 
-  // Get an authenticated Docker Hub token before making any anonymous registry request.
-  const dockerHubAuth = parsed.registry === 'docker.io' && options.registryCredentials?.username && options.registryCredentials.password
-    ? await exchangeBearerToken({
-        apiHost: parsed.apiHost,
-        challenge: { realm: 'https://auth.docker.io/token', service: 'registry.docker.io', scope: `repository:${parsed.repository}:pull` },
-        transport: options.transport,
-        proxy: options.proxy,
-        authHeader: initialAuthHeader,
-        timeoutMs,
-        maxResponseBytes,
-        signal: options.signal,
-      })
-    : null;
-  if (dockerHubAuth && !dockerHubAuth.token && dockerHubAuth.status !== 429) {
-    throw unsupportedRegistryAuthError(parsed, dockerHubAuth.status);
-  }
+  try {
+    // Get an authenticated Docker Hub token before making any anonymous registry request.
+    const dockerHubAuth = parsed.registry === 'docker.io' && options.registryCredentials?.username && options.registryCredentials.password
+      ? await exchangeBearerToken({
+          apiHost: parsed.apiHost,
+          challenge: { realm: 'https://auth.docker.io/token', service: 'registry.docker.io', scope: `repository:${parsed.repository}:pull` },
+          transport: options.transport,
+          proxy: options.proxy,
+          authHeader: initialAuthHeader,
+          timeoutMs,
+          maxResponseBytes,
+          signal: options.signal,
+        })
+      : null;
+    if (dockerHubAuth && !dockerHubAuth.token && dockerHubAuth.status !== 429) {
+      throw unsupportedRegistryAuthError(parsed, dockerHubAuth.status);
+    }
 
-  let activeAuthHeader = dockerHubAuth?.token ? `Bearer ${dockerHubAuth.token}` : initialAuthHeader;
-  const authRateLimited = dockerHubAuth?.status === 429;
-  let registryHost = authRateLimited ? 'auth.docker.io' : parsed.apiHost;
-  let res = authRateLimited
-    ? { status: dockerHubAuth.status, headers: dockerHubAuth.headers, bodyText: '' }
-    : await doManifestRequest('HEAD', activeAuthHeader);
+    let activeAuthHeader = dockerHubAuth?.token ? `Bearer ${dockerHubAuth.token}` : initialAuthHeader;
+    const authRateLimited = dockerHubAuth?.status === 429;
+    let registryHost = authRateLimited ? 'auth.docker.io' : parsed.apiHost;
+    let res = authRateLimited
+      ? { status: dockerHubAuth.status, headers: dockerHubAuth.headers, bodyText: '' }
+      : await doManifestRequest('HEAD', activeAuthHeader);
 
-  // Step 2: Handle 401 WWW-Authenticate Bearer challenge
-  if (res.status === 401 && !dockerHubAuth) {
-    const wwwAuth = getHeaderCaseInsensitive(res.headers, 'www-authenticate');
-    const challenge = wwwAuth ? parseWwwAuthenticateBearer(wwwAuth) : null;
+    // Step 2: Handle 401 WWW-Authenticate Bearer challenge
+    if (res.status === 401 && !dockerHubAuth) {
+      const wwwAuth = getHeaderCaseInsensitive(res.headers, 'www-authenticate');
+      const challenge = wwwAuth ? parseWwwAuthenticateBearer(wwwAuth) : null;
 
-    if (challenge) {
-      const exchange = await exchangeBearerToken({
-        apiHost: parsed.apiHost,
-        challenge,
-        transport: options.transport,
-        proxy: options.proxy,
-        authHeader: initialAuthHeader,
-        timeoutMs,
-        maxResponseBytes,
-        signal: options.signal,
-      });
+      if (challenge) {
+        const exchange = await exchangeBearerToken({
+          apiHost: parsed.apiHost,
+          challenge,
+          transport: options.transport,
+          proxy: options.proxy,
+          authHeader: initialAuthHeader,
+          timeoutMs,
+          maxResponseBytes,
+          signal: options.signal,
+        });
 
-      if (exchange.token) {
-        activeAuthHeader = `Bearer ${exchange.token}`;
+        if (exchange.token) {
+          activeAuthHeader = `Bearer ${exchange.token}`;
+          res = await doManifestRequest('HEAD', activeAuthHeader);
+        } else if (parsed.registry === 'docker.io' && exchange.status === 429) {
+          registryHost = new URL(challenge.realm).hostname;
+          res = { status: exchange.status, headers: exchange.headers, bodyText: '' };
+        }
+      } else if (parsed.registry === 'registry.fly.io' && options.flyToken && !options.registryCredentials) {
+        // Fallback for Fly registry endpoints that accept direct Bearer token
+        activeAuthHeader = `Bearer ${options.flyToken}`;
         res = await doManifestRequest('HEAD', activeAuthHeader);
-      } else if (parsed.registry === 'docker.io' && exchange.status === 429) {
-        registryHost = new URL(challenge.realm).hostname;
-        res = { status: exchange.status, headers: exchange.headers, bodyText: '' };
-      }
-    } else if (parsed.registry === 'registry.fly.io' && options.flyToken && !options.registryCredentials) {
-      // Fallback for Fly registry endpoints that accept direct Bearer token
-      activeAuthHeader = `Bearer ${options.flyToken}`;
-      res = await doManifestRequest('HEAD', activeAuthHeader);
-    }
-  }
-
-  // Step 3: Fallback to GET if HEAD is unsupported (405) or missing Docker-Content-Digest
-  let usedGet = false;
-  if (
-    res.status === 405 ||
-    (res.status >= 200 && res.status < 300 && !getHeaderCaseInsensitive(res.headers, 'docker-content-digest'))
-  ) {
-    res = await doManifestRequest('GET', activeAuthHeader);
-    usedGet = true;
-  }
-
-  if (res.status === 401 || res.status === 403) {
-    throw unsupportedRegistryAuthError(parsed, res.status);
-  }
-  if (res.status === 404) {
-    throw new AppError(
-      'NOT_FOUND',
-      `Image tag "${parsed.registry}/${parsed.repository}:${tag}" not found in registry.`,
-      404,
-      { registry: parsed.registry, repository: parsed.repository, tag },
-    );
-  }
-  if (res.status === 429) {
-    let fallback: DockerHubFallbackDetails | undefined;
-    if (parsed.registry === 'docker.io') {
-      const lookup = await lookupDockerHubTag(options, parsed.repository, tag, timeoutMs, maxResponseBytes);
-      fallback = {
-        repository: parsed.repository, tag, registryHost, registryStatus: res.status,
-        fallbackHost: 'hub.docker.com', fallbackStatus: lookup.status, outcome: lookup.outcome,
-      };
-      await options.onDockerHubFallback?.(fallback);
-      if (lookup.outcome === 'resolved') return saveResult(lookup.manifest);
-    }
-    const retryAfter = getHeaderCaseInsensitive(res.headers, 'retry-after')?.trim();
-    const retryAfterSeconds = retryAfter && /^\d+$/.test(retryAfter) ? Number(retryAfter) : undefined;
-    const retryHint = retryAfterSeconds === undefined ? 'Try again later.' : `Try again in ${retryAfterSeconds} seconds.`;
-    throw new AppError(
-      'RATE_LIMITED',
-      `Registry ${parsed.registry} rate limited the check for ${parsed.repository}:${tag}. ${retryHint}`,
-      429,
-      { registry: parsed.registry, status: res.status, retryAfterSeconds, ...fallback },
-    );
-  }
-  if (res.status < 200 || res.status >= 300) {
-    throw new AppError(
-      'UPSTREAM_ERROR',
-      `Registry ${parsed.registry} returned HTTP ${res.status} while checking ${parsed.repository}:${tag}.`,
-      502,
-      { registry: parsed.registry, status: res.status },
-    );
-  }
-
-  const contentType = getHeaderCaseInsensitive(res.headers, 'content-type')?.split(';')[0]?.trim().toLowerCase() ?? null;
-  const isMultiArch = contentType ? MULTI_ARCH_MEDIA_TYPES.has(contentType) : false;
-
-  let digest = normalizeDigest(getHeaderCaseInsensitive(res.headers, 'docker-content-digest'));
-  if (!digest && usedGet && res.bodyText) {
-    digest = `sha256:${await sha256Hex(res.bodyText)}`;
-  }
-
-  if (!digest) {
-    throw new AppError(
-      'UPSTREAM_ERROR',
-      `Registry ${parsed.registry} did not return a valid Docker-Content-Digest header for ${parsed.repository}:${tag}.`,
-      502,
-      { registry: parsed.registry },
-    );
-  }
-
-  // If this is a multi-arch index and top-level digest does not match currentDigests,
-  // inspect the index manifests list so platform-specific machine digests (e.g. linux/amd64)
-  // are accurately recognized as already up-to-date.
-  let platformDigests: string[] = [];
-  const normalizedCurrent = (options.currentDigests ?? [])
-    .map((d) => normalizeDigest(d))
-    .filter((d): d is string => Boolean(d));
-  const needsPlatformCheck =
-    isMultiArch &&
-    (normalizedCurrent.length === 0 || !normalizedCurrent.every((d) => d === digest));
-
-  if (needsPlatformCheck) {
-    if (usedGet && res.bodyText) {
-      platformDigests = extractPlatformDigests(res.bodyText);
-    } else {
-      const getRes = await doManifestRequest('GET', activeAuthHeader);
-      if (getRes.status >= 200 && getRes.status < 300 && getRes.bodyText) {
-        platformDigests = extractPlatformDigests(getRes.bodyText);
       }
     }
-  }
 
-  return saveResult({ digest, mediaType: contentType, isMultiArch, platformDigests });
+    // Step 3: Fallback to GET if HEAD is unsupported (405) or missing Docker-Content-Digest
+    let usedGet = false;
+    if (
+      res.status === 405 ||
+      (res.status >= 200 && res.status < 300 && !getHeaderCaseInsensitive(res.headers, 'docker-content-digest'))
+    ) {
+      res = await doManifestRequest('GET', activeAuthHeader);
+      usedGet = true;
+    }
+
+    if (res.status === 401 || res.status === 403) {
+      const flyFallback = await tryFlyFallback();
+      if (flyFallback) return flyFallback;
+      throw unsupportedRegistryAuthError(parsed, res.status);
+    }
+    if (res.status === 404) {
+      const flyFallback = await tryFlyFallback();
+      if (flyFallback) return flyFallback;
+      throw new AppError(
+        'NOT_FOUND',
+        `Image tag "${parsed.registry}/${parsed.repository}:${tag}" not found in registry.`,
+        404,
+        { registry: parsed.registry, repository: parsed.repository, tag },
+      );
+    }
+    if (res.status === 429) {
+      const flyFallback = await tryFlyFallback();
+      if (flyFallback) return flyFallback;
+
+      let fallback: DockerHubFallbackDetails | undefined;
+      if (parsed.registry === 'docker.io') {
+        const lookup = await lookupDockerHubTag(options, parsed.repository, tag, timeoutMs, maxResponseBytes);
+        fallback = {
+          repository: parsed.repository, tag, registryHost, registryStatus: res.status,
+          fallbackHost: 'hub.docker.com', fallbackStatus: lookup.status, outcome: lookup.outcome,
+        };
+        await options.onDockerHubFallback?.(fallback);
+        if (lookup.outcome === 'resolved') return saveResult(lookup.manifest);
+      }
+      const retryAfter = getHeaderCaseInsensitive(res.headers, 'retry-after')?.trim();
+      const retryAfterSeconds = retryAfter && /^\d+$/.test(retryAfter) ? Number(retryAfter) : undefined;
+      const retryHint = retryAfterSeconds === undefined ? 'Try again later.' : `Try again in ${retryAfterSeconds} seconds.`;
+      throw new AppError(
+        'RATE_LIMITED',
+        `Registry ${parsed.registry} rate limited the check for ${parsed.repository}:${tag}. ${retryHint}`,
+        429,
+        { registry: parsed.registry, status: res.status, retryAfterSeconds, ...fallback },
+      );
+    }
+    if (res.status < 200 || res.status >= 300) {
+      const flyFallback = await tryFlyFallback();
+      if (flyFallback) return flyFallback;
+      throw new AppError(
+        'UPSTREAM_ERROR',
+        `Registry ${parsed.registry} returned HTTP ${res.status} while checking ${parsed.repository}:${tag}.`,
+        502,
+        { registry: parsed.registry, status: res.status },
+      );
+    }
+
+    const contentType = getHeaderCaseInsensitive(res.headers, 'content-type')?.split(';')[0]?.trim().toLowerCase() ?? null;
+    const isMultiArch = contentType ? MULTI_ARCH_MEDIA_TYPES.has(contentType) : false;
+
+    let digest = normalizeDigest(getHeaderCaseInsensitive(res.headers, 'docker-content-digest'));
+    if (!digest && usedGet && res.bodyText) {
+      digest = `sha256:${await sha256Hex(res.bodyText)}`;
+    }
+
+    if (!digest) {
+      const flyFallback = await tryFlyFallback();
+      if (flyFallback) return flyFallback;
+      throw new AppError(
+        'UPSTREAM_ERROR',
+        `Registry ${parsed.registry} did not return a valid Docker-Content-Digest header for ${parsed.repository}:${tag}.`,
+        502,
+        { registry: parsed.registry },
+      );
+    }
+
+    // If this is a multi-arch index and top-level digest does not match currentDigests,
+    // inspect the index manifests list so platform-specific machine digests (e.g. linux/amd64)
+    // are accurately recognized as already up-to-date.
+    let platformDigests: string[] = [];
+    const normalizedCurrent = (options.currentDigests ?? [])
+      .map((d) => normalizeDigest(d))
+      .filter((d): d is string => Boolean(d));
+    const needsPlatformCheck =
+      isMultiArch &&
+      (normalizedCurrent.length === 0 || !normalizedCurrent.every((d) => d === digest));
+
+    if (needsPlatformCheck) {
+      if (usedGet && res.bodyText) {
+        platformDigests = extractPlatformDigests(res.bodyText);
+      } else {
+        const getRes = await doManifestRequest('GET', activeAuthHeader);
+        if (getRes.status >= 200 && getRes.status < 300 && getRes.bodyText) {
+          platformDigests = extractPlatformDigests(getRes.bodyText);
+        }
+      }
+    }
+
+    return saveResult({ digest, mediaType: contentType, isMultiArch, platformDigests });
+  } catch (err) {
+    if (options.signal?.aborted || err instanceof AppError) {
+      throw err;
+    }
+    const flyFallback = await tryFlyFallback();
+    if (flyFallback) return flyFallback;
+    throw err;
+  }
 }
 
 /**
