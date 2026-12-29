@@ -7,7 +7,15 @@ import {
 } from '@fly-monitor/shared';
 import type { AccountService } from './accounts.js';
 import type { ResourceBudgetManager } from './budget.js';
+import type { NotificationService } from './jobs.js';
 import type { SystemLogService } from './system-logs.js';
+
+function normalizeIsoMillis(value: string | null | undefined, fallback: string): string {
+  if (!value || typeof value !== 'string') return fallback;
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) return fallback;
+  return new Date(parsed).toISOString();
+}
 
 export type BillingPlanCode =
   | 'free'
@@ -350,17 +358,20 @@ export class BillingService {
   private readonly accounts: AccountService;
   private readonly budget: ResourceBudgetManager;
   private readonly systemLogs?: SystemLogService;
+  private readonly notifications?: NotificationService;
 
   constructor(
     runtime: RuntimeContext,
     accounts: AccountService,
     budget: ResourceBudgetManager,
     systemLogs?: SystemLogService,
+    notifications?: NotificationService,
   ) {
     this.runtime = runtime;
     this.accounts = accounts;
     this.budget = budget;
     this.systemLogs = systemLogs;
+    this.notifications = notifications;
   }
 
   async syncOrganizationBilling(accountId: string, orgSlug: string) {
@@ -397,8 +408,8 @@ export class BillingService {
               ? rawSummaryBillingStatus.trim()
               : null;
           const resolvedBillingStatus = summaryBillingStatus ?? org.billing_status ?? null;
-          const periodStart = s.period?.start ?? defaultStart;
-          const periodEnd = s.period?.end ?? nextMonth;
+          const periodStart = normalizeIsoMillis(s.period?.start, defaultStart);
+          const periodEnd = normalizeIsoMillis(s.period?.end, nextMonth);
           const creditBalanceCents = (s.credits ?? []).reduce((sum, c) => sum + (c.remaining_cents ?? 0), 0);
 
           let breakdown: Record<string, number> = {};
@@ -453,50 +464,67 @@ export class BillingService {
             // Usage endpoint may require higher permissions
           }
 
-          await this.runtime.db.execute(
-            `INSERT INTO billing_snapshots (
-               id, organization_id, account_id, org_slug, period_start, period_end,
-               plan_name, billing_status, billed_by_parent, usage_cents, credit_used_cents,
-               total_due_cents, credit_balance_cents, credits_json, spend_alert_cents,
-               spend_alert_reached, data_source, policy_version, breakdown_json, unavailable_fields, synced_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'official', '2026-12', ?, ?, ?)
-             ON CONFLICT(organization_id, period_start) DO UPDATE SET
-               plan_name = excluded.plan_name,
-               billing_status = COALESCE(excluded.billing_status, billing_snapshots.billing_status),
-               billed_by_parent = excluded.billed_by_parent,
-               usage_cents = excluded.usage_cents,
-               credit_used_cents = excluded.credit_used_cents,
-               total_due_cents = excluded.total_due_cents,
-               credit_balance_cents = excluded.credit_balance_cents,
-               credits_json = excluded.credits_json,
-               spend_alert_cents = excluded.spend_alert_cents,
-               spend_alert_reached = excluded.spend_alert_reached,
-               data_source = 'official',
-               breakdown_json = excluded.breakdown_json,
-               unavailable_fields = excluded.unavailable_fields,
-               synced_at = excluded.synced_at`,
-            [
-              generateId('bil'),
-              org.id,
-              accountId,
-              orgSlug,
-              periodStart,
-              periodEnd,
-              s.plan ?? null,
-              resolvedBillingStatus,
-              s.billed_by_parent ? 1 : 0,
-              s.period?.usage_cents ?? 0,
-              s.period?.credit_used_cents ?? 0,
-              s.period?.total_cents ?? 0,
-              creditBalanceCents,
-              JSON.stringify(s.credits ?? []),
-              s.spend_alert?.amount_cents ?? null,
-              s.spend_alert?.reached ? 1 : 0,
-              JSON.stringify(breakdown),
-              JSON.stringify(unavailableFields),
-              now,
-            ],
-          );
+          const legacySnapshot = !resolvedBillingStatus
+            ? await this.runtime.db.queryOne<{ billing_status: string | null }>(
+                `SELECT billing_status FROM billing_snapshots
+                 WHERE organization_id = ? AND period_start != ? AND datetime(period_start) = datetime(?)
+                 LIMIT 1`,
+                [org.id, periodStart, periodStart],
+              )
+            : null;
+          const finalBillingStatus = resolvedBillingStatus ?? legacySnapshot?.billing_status ?? null;
+
+          await this.runtime.db.batch([
+            {
+              sql: `DELETE FROM billing_snapshots
+                    WHERE organization_id = ? AND period_start != ? AND datetime(period_start) = datetime(?)`,
+              params: [org.id, periodStart, periodStart],
+            },
+            {
+              sql: `INSERT INTO billing_snapshots (
+                 id, organization_id, account_id, org_slug, period_start, period_end,
+                 plan_name, billing_status, billed_by_parent, usage_cents, credit_used_cents,
+                 total_due_cents, credit_balance_cents, credits_json, spend_alert_cents,
+                 spend_alert_reached, data_source, policy_version, breakdown_json, unavailable_fields, synced_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'official', '2026-12', ?, ?, ?)
+               ON CONFLICT(organization_id, period_start) DO UPDATE SET
+                 plan_name = excluded.plan_name,
+                 billing_status = COALESCE(excluded.billing_status, billing_snapshots.billing_status),
+                 billed_by_parent = excluded.billed_by_parent,
+                 usage_cents = excluded.usage_cents,
+                 credit_used_cents = excluded.credit_used_cents,
+                 total_due_cents = excluded.total_due_cents,
+                 credit_balance_cents = excluded.credit_balance_cents,
+                 credits_json = excluded.credits_json,
+                 spend_alert_cents = excluded.spend_alert_cents,
+                 spend_alert_reached = excluded.spend_alert_reached,
+                 data_source = 'official',
+                 breakdown_json = excluded.breakdown_json,
+                 unavailable_fields = excluded.unavailable_fields,
+                 synced_at = excluded.synced_at`,
+              params: [
+                generateId('bil'),
+                org.id,
+                accountId,
+                orgSlug,
+                periodStart,
+                periodEnd,
+                s.plan ?? null,
+                finalBillingStatus,
+                s.billed_by_parent ? 1 : 0,
+                s.period?.usage_cents ?? 0,
+                s.period?.credit_used_cents ?? 0,
+                s.period?.total_cents ?? 0,
+                creditBalanceCents,
+                JSON.stringify(s.credits ?? []),
+                s.spend_alert?.amount_cents ?? null,
+                s.spend_alert?.reached ? 1 : 0,
+                JSON.stringify(breakdown),
+                JSON.stringify(unavailableFields),
+                now,
+              ],
+            },
+          ]);
           this.budget.recordDbWrite(1);
 
           if (usageReady && usageEntryRows.length > 0) {
@@ -509,6 +537,12 @@ export class BillingService {
           );
 
           await this.runtime.cache.delete('overview:summary');
+          await this.evaluateOrganizationBudgets(
+            accountId,
+            orgSlug,
+            periodStart,
+            Number(s.period?.usage_cents ?? 0),
+          ).catch(() => {});
           await this.systemLogs?.info('billing', `Synced billing for organization "${orgSlug}"`, {
             accountId,
             orgSlug,
@@ -563,20 +597,112 @@ export class BillingService {
     );
   }
 
+  private async evaluateOrganizationBudgets(
+    accountId: string,
+    orgSlug: string,
+    periodStart: string,
+    usageCents: number,
+  ): Promise<void> {
+    if (!this.notifications || !Number.isFinite(usageCents) || usageCents <= 0) return;
+
+    const budgets = await this.runtime.db.query<{
+      id: string;
+      name: string;
+      monthly_limit_cents: number;
+      alert_thresholds: string;
+      triggered_thresholds: string;
+      current_period: string | null;
+    }>(
+      `SELECT id, name, monthly_limit_cents, alert_thresholds, triggered_thresholds, current_period
+       FROM budgets
+       WHERE enabled = 1 AND scope_type = 'organization' AND scope_id = ? AND monthly_limit_cents > 0`,
+      [orgSlug],
+    );
+
+    const now = nowIso();
+    for (const budget of budgets) {
+      try {
+        const limitCents = Number(budget.monthly_limit_cents);
+        if (!Number.isFinite(limitCents) || limitCents <= 0) continue;
+        const pct = (usageCents / limitCents) * 100;
+        const parsedThresholds = safeJsonParse<unknown>(budget.alert_thresholds, [60, 70, 80, 90]);
+        const thresholds = (Array.isArray(parsedThresholds) ? parsedThresholds : [60, 70, 80, 90])
+          .map((n) => Number(n))
+          .filter((n) => Number.isFinite(n) && n > 0)
+          .sort((a, b) => a - b);
+        const samePeriod = normalizeIsoMillis(budget.current_period, '') === periodStart;
+        const parsedTriggered = samePeriod ? safeJsonParse<unknown>(budget.triggered_thresholds, []) : [];
+        const alreadyTriggered = new Set(
+          (Array.isArray(parsedTriggered) ? parsedTriggered : [])
+            .map((n) => Number(n))
+            .filter((n) => Number.isFinite(n)),
+        );
+
+        const newlyCrossed = thresholds.filter((th) => pct >= th && !alreadyTriggered.has(th));
+        if (newlyCrossed.length === 0) continue;
+
+        const highest = newlyCrossed[newlyCrossed.length - 1]!;
+        const nextTriggered = Array.from(new Set([...alreadyTriggered, ...newlyCrossed])).sort((a, b) => a - b);
+        const nextTriggeredJson = JSON.stringify(nextTriggered);
+        const claim = await this.runtime.db.execute(
+          `UPDATE budgets
+           SET current_period = ?, triggered_thresholds = ?, updated_at = ?
+           WHERE id = ? AND current_period IS ? AND triggered_thresholds IS ?`,
+          [periodStart, nextTriggeredJson, now, budget.id, budget.current_period, budget.triggered_thresholds],
+        );
+        this.budget.recordDbWrite(1);
+        if (claim.changes !== 1) continue;
+
+        const severity = highest >= 90 ? 'critical' : 'warning';
+        let sent = 0;
+        try {
+          const dispatchRes = await this.notifications.dispatch({
+            eventType: 'billing.budget_threshold',
+            severity,
+            title: `Budget threshold ${highest}% reached for ${orgSlug}`,
+            body: `Budget "${budget.name}" reached ${Math.round(pct)}% ($${(usageCents / 100).toFixed(2)} / $${(limitCents / 100).toFixed(2)}).`,
+            dedupKey: `budget:${budget.id}:${periodStart}:${highest}`,
+            accountId,
+          });
+          sent = dispatchRes.sent;
+        } catch {
+          sent = 0;
+        }
+        if (sent === 0) {
+          await this.runtime.db
+            .execute(
+              `UPDATE budgets
+               SET current_period = ?, triggered_thresholds = ?, updated_at = ?
+               WHERE id = ? AND current_period IS ? AND triggered_thresholds IS ?`,
+              [budget.current_period, budget.triggered_thresholds, nowIso(), budget.id, periodStart, nextTriggeredJson],
+            )
+            .catch(() => {});
+          this.budget.recordDbWrite(1);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await this.systemLogs?.warn('billing', `Failed evaluating budget "${budget.id}" for "${orgSlug}": ${msg}`, {
+          accountId,
+          orgSlug,
+        }).catch(() => {});
+      }
+    }
+  }
+
   private async replaceUsageEntriesIfChanged(
     organizationId: string,
     periodStart: string,
     entries: BillingUsageEntry[],
     syncedAt: string,
   ): Promise<void> {
-    const existing = await this.runtime.db.query<BillingUsageEntry & { dataSource: string }>(
+    const existing = await this.runtime.db.query<BillingUsageEntry & { dataSource: string; periodStart: string }>(
       `SELECT group_type AS groupType, group_key AS groupKey, category, quantity, unit,
-              amount_cents AS amountCents, data_source AS dataSource
+              amount_cents AS amountCents, data_source AS dataSource, period_start AS periodStart
        FROM billing_usage_entries
-       WHERE organization_id = ? AND period_start = ?`,
-      [organizationId, periodStart],
+       WHERE organization_id = ? AND (period_start = ? OR datetime(period_start) = datetime(?))`,
+      [organizationId, periodStart, periodStart],
     );
-    if (existing.length === entries.length) {
+    if (existing.length === entries.length && existing.every((entry) => entry.periodStart === periodStart)) {
       const storedKeys = existing.map((entry) => usageEntryKey(entry, entry.dataSource)).sort();
       const incomingKeys = entries.map((entry) => usageEntryKey(entry, 'official')).sort();
       if (storedKeys.every((key, index) => key === incomingKeys[index])) return;
@@ -584,8 +710,8 @@ export class BillingService {
 
     await this.runtime.db.batch([
       {
-        sql: 'DELETE FROM billing_usage_entries WHERE organization_id = ? AND period_start = ?',
-        params: [organizationId, periodStart],
+        sql: 'DELETE FROM billing_usage_entries WHERE organization_id = ? AND (period_start = ? OR datetime(period_start) = datetime(?))',
+        params: [organizationId, periodStart, periodStart],
       },
       ...entries.map((entry) => ({
         sql: `INSERT INTO billing_usage_entries (
@@ -673,11 +799,13 @@ export class BillingService {
          COALESCE(SUM(CASE WHEN bs.billed_by_parent = 0 AND bs.data_source != 'unavailable' THEN bs.total_due_cents ELSE 0 END), 0) AS due_cents,
          COALESCE(SUM(CASE WHEN bs.billed_by_parent = 0 AND bs.data_source != 'unavailable' THEN bs.credit_balance_cents ELSE 0 END), 0) AS credit_balance_cents
        FROM billing_snapshots bs
-       INNER JOIN (
-         SELECT organization_id, MAX(period_start) AS max_period
-         FROM billing_snapshots
-         GROUP BY organization_id
-       ) latest ON bs.organization_id = latest.organization_id AND bs.period_start = latest.max_period`,
+       WHERE bs.id = (
+         SELECT bs2.id
+         FROM billing_snapshots bs2
+         WHERE bs2.organization_id = bs.organization_id
+         ORDER BY datetime(bs2.period_start) DESC, bs2.synced_at DESC, bs2.id DESC
+         LIMIT 1
+       )`,
     );
     return {
       usageCents: Number(row?.usage_cents ?? 0),
@@ -750,11 +878,13 @@ export class BillingService {
          LEFT JOIN (
            SELECT bs1.*
            FROM billing_snapshots bs1
-           INNER JOIN (
-             SELECT organization_id, MAX(period_start) AS max_period
-             FROM billing_snapshots
-             GROUP BY organization_id
-           ) latest ON bs1.organization_id = latest.organization_id AND bs1.period_start = latest.max_period
+           WHERE bs1.id = (
+             SELECT bs2.id
+             FROM billing_snapshots bs2
+             WHERE bs2.organization_id = bs1.organization_id
+             ORDER BY datetime(bs2.period_start) DESC, bs2.synced_at DESC, bs2.id DESC
+             LIMIT 1
+           )
          ) bs ON bs.organization_id = o.id
          WHERE bs.id IS NOT NULL
             OR EXISTS (SELECT 1 FROM account_organizations ao JOIN accounts a ON a.id = ao.account_id WHERE ao.organization_id = o.id)

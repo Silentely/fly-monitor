@@ -9,7 +9,7 @@ import {
 import { redactSensitiveText } from '@fly-monitor/security';
 import type { AccountService } from './accounts.js';
 import type { AuthService } from './auth.js';
-import { assertNoActiveDeployment } from './deployment-state.js';
+import { assertMachineSettledState, assertNoActiveDeployment, selectEligibleMachines } from './deployment-state.js';
 import type { NotificationService } from './jobs.js';
 import type { SystemLogService } from './system-logs.js';
 import {
@@ -136,6 +136,13 @@ export interface PullLatestParams {
    * and pass skip_launch: true for individual stopped/suspended machines.
    */
   respectStoppedState?: boolean;
+  /**
+   * When true, wait for each updated machine (whose launch is not skipped)
+   * to reach "settled" during multi-machine or single-machine rollouts.
+   */
+  waitForSettled?: boolean;
+  /** Per-machine wait timeout in seconds (clamped to 5..30). */
+  waitTimeoutSec?: number;
   /**
    * Optional already-resolved digest from image_check to avoid duplicate registry calls.
    */
@@ -478,9 +485,9 @@ export class ImageUpdateService {
       [accountId, appName],
     );
 
-    const machines = (await client.listMachines(appName)).data ?? [];
+    const machines = selectEligibleMachines((await client.listMachines(appName)).data ?? []);
     if (machines.length === 0) {
-      throw new AppError('BAD_REQUEST', `App "${appName}" has no existing machines to update.`, 400);
+      throw new AppError('BAD_REQUEST', `App "${appName}" has no active machines to update.`, 400);
     }
 
     const firstMachine = machines[0] as {
@@ -640,8 +647,29 @@ export class ImageUpdateService {
       ? existing.remote_deployment_id.slice('machines:'.length).split(',').filter(Boolean)
       : [];
     const completedMachines = () => [...new Set([...previousMachineIds, ...updatedMachines])];
+    const waitTimeoutSec = Math.max(
+      5,
+      Math.min(30, Math.round(params.waitTimeoutSec ?? (machines.length > 4 ? 10 : 15))),
+    );
+    if (this.runtime.capabilities.runtime === 'cloudflare') {
+      const estimatedCalls = pendingMachines.length * (params.waitForSettled ? 5 : 3);
+      if (estimatedCalls > 34) {
+        const err = new AppError(
+          'BUDGET_EXCEEDED',
+          `Rolling update across ${pendingMachines.length} pending machines exceeds the Cloudflare Worker subrequest budget. Use Docker Standalone or Fly CLI for large rollouts.`,
+          429,
+        );
+        const failedAt = nowIso();
+        await db.execute(
+          `UPDATE deployments SET status = 'failed', error_message = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
+          [err.message, failedAt, failedAt, depId],
+        );
+        throw err;
+      }
+    }
     try {
-      for (const m of pendingMachines) {
+      for (let i = 0; i < pendingMachines.length; i++) {
+        const m = pendingMachines[i]!;
         const mId = String(m.id ?? '');
         const cfg = (m.config ?? {}) as Record<string, unknown>;
         if (!mId) continue;
@@ -650,10 +678,11 @@ export class ImageUpdateService {
           Boolean(params.respectStoppedState) && (mState === 'stopped' || mState === 'suspended');
 
         let nonce: string | undefined;
+        let updatedInstanceId: string | undefined;
         try {
           const lease = await client.acquireLease(appName, mId, 30);
           nonce = lease.data.data?.nonce;
-          await client.updateMachine(
+          const updateRes = await client.updateMachine(
             appName,
             mId,
             {
@@ -663,10 +692,37 @@ export class ImageUpdateService {
             },
             nonce,
           );
+          updatedInstanceId = typeof updateRes.data?.instance_id === 'string' ? updateRes.data.instance_id : undefined;
           updatedMachines.push(mId);
         } finally {
           if (nonce) {
             await client.releaseLease(appName, mId, nonce).catch(() => {});
+          }
+        }
+        if (params.waitForSettled && !skipLaunch) {
+          const waitRes = await client.waitMachine(appName, mId, 'settled', updatedInstanceId, waitTimeoutSec);
+          assertMachineSettledState(mId, waitRes.data, 'started');
+        }
+      }
+
+      // On retry, verify already-updated machines actually settled as started rather than assuming success from digest alone.
+      if (existing && params.waitForSettled) {
+        const pendingSet = new Set(pendingMachines);
+        for (const m of machines) {
+          if (pendingSet.has(m)) continue;
+          const mId = String(m.id ?? '');
+          if (!mId) continue;
+          const mState = String(m.state ?? '').trim().toLowerCase();
+          if (Boolean(params.respectStoppedState) && (mState === 'stopped' || mState === 'suspended')) {
+            continue;
+          }
+          if (mState === 'failed' || mState === 'destroyed' || mState === 'archived') {
+            assertMachineSettledState(mId, { state: mState }, 'started');
+          }
+          if (mState !== 'started') {
+            const instanceId = typeof m.instance_id === 'string' ? m.instance_id : undefined;
+            const waitRes = await client.waitMachine(appName, mId, 'settled', instanceId, waitTimeoutSec);
+            assertMachineSettledState(mId, waitRes.data, 'started');
           }
         }
       }
@@ -691,10 +747,18 @@ export class ImageUpdateService {
     } catch (err) {
       const errMsg = redactSensitiveText(err instanceof Error ? err.message : String(err));
       const failedAt = nowIso();
-      await db.execute(
-        `UPDATE deployments SET status = 'failed', remote_deployment_id = ?, error_message = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
-        [completedMachines().length > 0 ? `machines:${completedMachines().join(',')}` : null, errMsg, failedAt, failedAt, depId],
-      );
+      const done = completedMachines();
+      await db.batch([
+        {
+          sql: `UPDATE deployments SET status = 'failed', remote_deployment_id = ?, error_message = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
+          params: [done.length > 0 ? `machines:${done.join(',')}` : null, errMsg, failedAt, failedAt, depId],
+        },
+        ...done.map((id) => ({
+          sql: `UPDATE machines_snapshot SET image_ref = ?, image_digest = ?, updated_at = ?
+                WHERE account_id = ? AND app_name = ? AND machine_id = ?`,
+          params: [targetImage, resolved.digest, failedAt, accountId, appName, id],
+        })),
+      ]);
       await this.writeAuditSafe({
         actor: params.actor ?? { username: params.triggeredBy },
         action: 'deployment.pull_latest',
@@ -802,9 +866,10 @@ export class ImageUpdateService {
     let failedCount = 0;
     let notificationFailedCount = 0;
 
-    // Cache auth contexts and Fly clients per account during this run
+    // Cache auth contexts, Fly clients, and resolved digests per account during this run
     const authCtxCache = new Map<string, Awaited<ReturnType<AccountService['getAccountAuthContext']>>>();
     const flyClientCache = new Map<string, Awaited<ReturnType<AccountService['createFlyClient']>>['client']>();
+    const runDigestCache = new Map<string, ResolvedImageDigest>();
 
     const isCloudflare = this.runtime.capabilities.runtime === 'cloudflare';
     let remainingSubrequests = WORKER_IMAGE_CHECK_SUBREQUESTS;
@@ -914,23 +979,41 @@ export class ImageUpdateService {
           flyClientCache.set(app.account_id, flyClient);
         }
 
-        const resolved = await resolveLatestImageDigest({
-          image: app.image_update_tag ? `${parsed.repositoryRef}:${app.image_update_tag}` : currentImage,
-          transport: budgetedTransport,
-          proxy: authCtx.proxy,
-          cache: this.runtime.cache,
-          bypassCache: true,
-          flyResolver: {
-            accountId: app.account_id,
-            appName: app.app_name,
-            resolve: (image) => flyClient.resolveImageForApp(app.app_name, image),
-          },
-          flyToken: parsed.registry === 'registry.fly.io' ? authCtx.token : undefined,
-          registryCredentials: parsed.registry === 'docker.io' ? this.runtime.dockerHubCredentials : undefined,
-          onDockerHubFallback: (details) => this.logDockerHubFallback(app.account_id, app.app_name, details),
-          maxResponseBytes: this.runtime.budget.maxResponseBytes,
-          currentDigests: localDigests,
-        });
+        const targetImageRef = app.image_update_tag ? `${parsed.repositoryRef}:${app.image_update_tag}` : currentImage;
+        const proxyKey = authCtx.proxy?.id ?? '';
+        const runCacheKey = parsed.registry === 'registry.fly.io'
+          ? `${app.account_id}\0${app.app_name}\0${proxyKey}\0${targetImageRef}`
+          : `${app.account_id}\0${proxyKey}\0${targetImageRef}`;
+        const cachedInRun = runDigestCache.get(runCacheKey);
+        const canReuseCached = Boolean(
+          cachedInRun &&
+          (!cachedInRun.isMultiArch ||
+            cachedInRun.platformDigests.length > 0 ||
+            (localDigests.length > 0 && localDigests.every((d) => isDigestUpToDate(d, cachedInRun)))),
+        );
+        const resolved = canReuseCached
+          ? cachedInRun!
+          : await resolveLatestImageDigest({
+              image: targetImageRef,
+              transport: budgetedTransport,
+              proxy: authCtx.proxy,
+              cache: this.runtime.cache,
+              bypassCache: true,
+              writeCache: false,
+              flyResolver: {
+                accountId: app.account_id,
+                appName: app.app_name,
+                resolve: (image) => flyClient.resolveImageForApp(app.app_name, image),
+              },
+              flyToken: parsed.registry === 'registry.fly.io' ? authCtx.token : undefined,
+              registryCredentials: parsed.registry === 'docker.io' ? this.runtime.dockerHubCredentials : undefined,
+              onDockerHubFallback: (details) => this.logDockerHubFallback(app.account_id, app.app_name, details),
+              maxResponseBytes: this.runtime.budget.maxResponseBytes,
+              currentDigests: localDigests,
+            });
+        if (!canReuseCached) {
+          runDigestCache.set(runCacheKey, resolved);
+        }
 
         const upToDate =
           localDigests.length > 0 && localDigests.every((d) => isDigestUpToDate(d, resolved));

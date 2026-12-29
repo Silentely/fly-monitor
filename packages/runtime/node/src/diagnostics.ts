@@ -197,9 +197,10 @@ export function createNodeCapabilities(meta: {
       machinesApi: { status: 'supported' },
       deploymentsApi: { status: 'supported' },
       billingRestApi: { status: 'supported' },
-      billingCliAdapter: meta.flyctlVersion
-        ? { status: 'supported' }
-        : { status: 'requires_configuration', reason: 'Install flyctl in container to enable CLI fallback' },
+      billingCliAdapter: {
+        status: 'unsupported',
+        reason: 'Billing uses Fly.io Billing REST API; flyctl CLI fallback is not wired',
+      },
       prometheusMetrics: { status: 'supported' },
       logsHttpPolling: { status: 'supported' },
       logsNatsStreaming: { status: 'requires_configuration', reason: 'Requires WireGuard private network peering' },

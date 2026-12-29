@@ -5,10 +5,18 @@ const SOURCES = [
   {
     name: 'Machines API OpenAPI', url: 'https://docs.fly.io/api/machines/openapi.json',
     operations: {
+      '/v1/tokens/current': ['get'],
       '/v1/apps': ['get', 'post'],
       '/v1/apps/{app_name}/machines': ['get', 'post'],
       '/v1/apps/{app_name}/machines/{machine_id}': ['get', 'post', 'delete'],
+      '/v1/apps/{app_name}/machines/{machine_id}/lease': ['post', 'delete'],
+      '/v1/apps/{app_name}/machines/{machine_id}/wait': ['get'],
       '/v1/apps/{app_name}/volumes': ['get'],
+      '/v1/apps/{app_name}/secrets': ['get'],
+      '/v1/apps/{app_name}/secrets/{secret_name}': ['post', 'delete'],
+      '/v1/apps/{app_name}/ip_assignments': ['get'],
+      '/v1/apps/{app_name}/certificates': ['get'],
+      '/v1/postgres': ['get'],
     },
     fields: { Machine: ['id', 'state', 'config', 'image_ref'] },
   },

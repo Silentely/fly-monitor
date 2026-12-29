@@ -52,6 +52,20 @@ export class AuthService {
     this.bootstrapToken = bootstrapToken;
   }
 
+  async checkSetupRateLimit(source: string | undefined): Promise<void> {
+    const minute = Math.floor(Date.now() / 60_000);
+    const key = `setup:${source ?? 'global'}`;
+    const hit = await this.db.queryOne<{ hits: number }>(
+      `INSERT INTO login_rate_limits (key, minute, hits) VALUES (?, ?, 1)
+       ON CONFLICT(key) DO UPDATE SET hits = CASE WHEN minute = excluded.minute THEN hits + 1 ELSE 1 END,
+         minute = excluded.minute RETURNING hits`,
+      [await sha256Hex(key), minute],
+    );
+    if (Number(hit?.hits ?? 0) > 15) {
+      throw new AppError('RATE_LIMITED', 'Too many requests, please retry later', 429);
+    }
+  }
+
   async checkLoginRateLimit(username: string, source: string | undefined): Promise<void> {
     const minute = Math.floor(Date.now() / 60_000);
     const keys = [`user:${username.trim().toLowerCase()}`];
@@ -230,13 +244,14 @@ export class AuthService {
       user_id: string;
       scopes: string;
       expires_at: string | null;
+      last_used_at: string | null;
       revoked_at: string | null;
       username: string;
       email: string | null;
       role: UserRole;
       is_active: number;
     }>(
-      `SELECT t.id, t.user_id, t.scopes, t.expires_at, t.revoked_at, u.username, u.email, u.role, u.is_active
+      `SELECT t.id, t.user_id, t.scopes, t.expires_at, t.last_used_at, t.revoked_at, u.username, u.email, u.role, u.is_active
        FROM api_tokens t
        JOIN users u ON u.id = t.user_id
        WHERE t.token_hash = ?`,
@@ -245,7 +260,16 @@ export class AuthService {
     if (!row || !row.is_active || row.revoked_at) return null;
     if (row.expires_at && row.expires_at < nowIso()) return null;
 
-    await this.db.execute('UPDATE api_tokens SET last_used_at = ? WHERE id = ?', [nowIso(), row.id]);
+    const nowMs = Date.now();
+    const lastUsedMs = row.last_used_at ? Date.parse(row.last_used_at) : Number.NaN;
+    if (!Number.isFinite(lastUsedMs) || nowMs - lastUsedMs >= 300_000) {
+      const now = new Date(nowMs).toISOString();
+      const threshold = new Date(nowMs - 300_000).toISOString();
+      await this.db.execute(
+        'UPDATE api_tokens SET last_used_at = ? WHERE id = ? AND (last_used_at IS NULL OR last_used_at < ?)',
+        [now, row.id, threshold],
+      );
+    }
     const parsedScopes = safeJsonParse<unknown>(row.scopes, ['read']);
     const scopes = Array.isArray(parsedScopes)
       ? parsedScopes.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)

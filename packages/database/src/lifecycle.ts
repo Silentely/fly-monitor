@@ -8,6 +8,9 @@ export interface RetentionPolicy {
   auditDays: number;
   notificationLogsDays: number;
   systemLogsDays?: number;
+  deploymentsDays?: number;
+  revokedTokensDays?: number;
+  billingUsageDays?: number;
 }
 
 export const DEFAULT_RETENTION_POLICY: RetentionPolicy = {
@@ -16,6 +19,9 @@ export const DEFAULT_RETENTION_POLICY: RetentionPolicy = {
   auditDays: 180,
   notificationLogsDays: 60,
   systemLogsDays: 14,
+  deploymentsDays: 90,
+  revokedTokensDays: 90,
+  billingUsageDays: 180,
 };
 
 export async function runRetentionCleanup(
@@ -38,6 +44,40 @@ export async function runRetentionCleanup(
   const oldSystemLogs = await db
     .execute('DELETE FROM system_logs WHERE created_at < ?', [cutoff(policy.systemLogsDays ?? 14)])
     .catch(() => ({ changes: 0 }));
+  const oldDeployments = await db
+    .execute(
+      `DELETE FROM deployments
+       WHERE id IN (
+         SELECT id FROM deployments
+         WHERE status IN ('succeeded', 'failed', 'cancelled') AND updated_at < ?
+         LIMIT 1000
+       )`,
+      [cutoff(policy.deploymentsDays ?? 90)],
+    )
+    .catch(() => ({ changes: 0 }));
+  const oldRevokedTokens = await db
+    .execute(
+      `DELETE FROM api_tokens
+       WHERE id IN (
+         SELECT id FROM api_tokens
+         WHERE revoked_at IS NOT NULL AND revoked_at < ?
+         LIMIT 1000
+       )`,
+      [cutoff(policy.revokedTokensDays ?? 90)],
+    )
+    .catch(() => ({ changes: 0 }));
+  const oldBillingUsage = await db
+    .execute(
+      `DELETE FROM billing_usage_entries
+       WHERE id IN (
+         SELECT id FROM billing_usage_entries
+         WHERE synced_at < ?
+         LIMIT 1000
+       )`,
+      [cutoff(policy.billingUsageDays ?? 180)],
+    )
+    .catch(() => ({ changes: 0 }));
+  await db.maintenance?.().catch(() => {});
 
   return {
     sessionsDeleted: expiredSessions.changes,
@@ -46,6 +86,9 @@ export async function runRetentionCleanup(
     auditLogsDeleted: oldAudits.changes,
     notificationLogsDeleted: oldNotifs.changes,
     systemLogsDeleted: oldSystemLogs.changes,
+    deploymentsDeleted: oldDeployments.changes,
+    revokedTokensDeleted: oldRevokedTokens.changes,
+    billingUsageDeleted: oldBillingUsage.changes,
   };
 }
 

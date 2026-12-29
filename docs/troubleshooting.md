@@ -47,4 +47,4 @@ Before digging into logs, check the built-in health endpoints:
 
 ### Session Cookie Attributes Behind a Reverse Proxy
 
-Inspect the login response’s `Set-Cookie` header over your public URL. In Docker Standalone, when a reverse proxy terminates TLS and forwards to the app over HTTP, the app sees an HTTP request URL even if the proxy sends `X-Forwarded-Proto: https`. The app then sets `HttpOnly` and `SameSite=Lax` without `Secure`.
+Inspect the login response’s `Set-Cookie` header over your public URL. In Docker Standalone, when a reverse proxy terminates TLS and forwards over HTTP, `TRUST_PROXY` defaults to disabled so untrusted clients cannot spoof `X-Forwarded-For` or `X-Forwarded-Proto` (cookies are issued without `Secure`). Set `TRUST_PROXY=true` if the proxy connects from loopback (`127.0.0.0/8` or `::1/128`), or set `TRUST_PROXY` to comma-separated proxy IPs/CIDRs (for example, `172.18.0.2/32`) so Fly Monitor honors `X-Forwarded-Proto: https` and records real client IPs for rate limiting and audit logs.

@@ -274,11 +274,21 @@ export class AccountService {
       `DELETE FROM jobs WHERE scope_key = ? AND status IN ('pending', 'retry_scheduled')`,
       [`account:${id}`],
     );
-    await this.runtime.db.execute(
-      `DELETE FROM organizations
+    const orphanOrgs = await this.runtime.db.query<{ id: string }>(
+      `SELECT id FROM organizations
        WHERE NOT EXISTS (SELECT 1 FROM account_organizations ao WHERE ao.organization_id = organizations.id)
          AND NOT EXISTS (SELECT 1 FROM billing_snapshots bs WHERE bs.organization_id = organizations.id)`,
     );
+    if (orphanOrgs.length > 0) {
+      await this.runtime.db.execute(
+        `DELETE FROM organizations
+         WHERE NOT EXISTS (SELECT 1 FROM account_organizations ao WHERE ao.organization_id = organizations.id)
+           AND NOT EXISTS (SELECT 1 FROM billing_snapshots bs WHERE bs.organization_id = organizations.id)`,
+      );
+      for (const orphan of orphanOrgs) {
+        await this.runtime.db.execute('DELETE FROM system_settings WHERE key = ?', [`billing_attempt:${orphan.id}`]);
+      }
+    }
     for (const org of orgRows) {
       const stillLinked = await this.runtime.db.queryOne<{ id: string }>(
         `SELECT ao.account_id AS id

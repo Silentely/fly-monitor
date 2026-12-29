@@ -336,14 +336,14 @@ export function App() {
               `v${buildInfo.version}`,
               buildInfo.gitCommit && buildInfo.gitCommit !== 'local' ? buildInfo.gitCommit.slice(0, 7) : null,
               buildInfo.buildTime ? t(locale, 'builtAt', { time: formatBuildTime(buildInfo.buildTime) }) : null,
-              t(locale, 'schemaVersion', { version: String(capabilities?.schemaVersion ?? '0004') }),
+              capabilities?.schemaVersion ? t(locale, 'schemaVersion', { version: String(capabilities.schemaVersion) }) : null,
             ]
               .filter(Boolean)
               .join(' · ')}
             aria-label={[
               `v${buildInfo.version}`,
               buildInfo.gitCommit && buildInfo.gitCommit !== 'local' ? buildInfo.gitCommit.slice(0, 7) : null,
-              t(locale, 'schemaVersion', { version: String(capabilities?.schemaVersion ?? '0004') }),
+              capabilities?.schemaVersion ? t(locale, 'schemaVersion', { version: String(capabilities.schemaVersion) }) : null,
             ]
               .filter(Boolean)
               .join(' · ')}

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Activity, RefreshCw } from 'lucide-react';
-import { apiRequest, formatBytes, getCachedResponse } from '../lib/api';
+import { apiRequest, fetchAllApps, formatBytes, getCachedAppsList, getCachedResponse } from '../lib/api';
 import { t, translateKnownBackendText, type Locale } from '../lib/i18n';
 import { MiniChart } from '../components/MiniChart';
 import { useToast } from '../components/ui';
@@ -32,8 +32,9 @@ function formatSeriesLabel(labels: Record<string, string>, idx: number): string 
 }
 
 export function MonitoringPage({ locale }: { locale: Locale }) {
-  const cachedApps = getCachedResponse<{ items: AppOpt[] }>('/api/v1/apps')?.items ?? [];
+  const cachedApps = getCachedAppsList<AppOpt>();
   const [apps, setApps] = useState<AppOpt[]>(() => cachedApps);
+  const [appsTruncation, setAppsTruncation] = useState<{ loaded: number; total: number } | null>(null);
   const [selected, setSelected] = useState(() => cachedApps[0]?.app_name ?? '');
   const [metric, setMetric] = useState<'cpu' | 'memory' | 'net_rx' | 'net_tx' | 'http_requests'>('cpu');
   const [windowRange, setWindowRange] = useState<'1h' | '24h' | '7d' | '30d'>('1h');
@@ -50,9 +51,10 @@ export function MonitoringPage({ locale }: { locale: Locale }) {
 
   useEffect(() => {
     const controller = new AbortController();
-    void apiRequest<{ items: AppOpt[] }>('/api/v1/apps', { signal: controller.signal })
+    void fetchAllApps<AppOpt>({ signal: controller.signal })
       .then((r) => {
         setApps(r.items);
+        setAppsTruncation(r.truncated ? { loaded: r.items.length, total: r.total } : null);
         if (r.items[0]) setSelected((prev) => prev || r.items[0]!.app_name);
       })
       .catch((err) => {
@@ -139,6 +141,11 @@ export function MonitoringPage({ locale }: { locale: Locale }) {
                 </option>
               ))}
             </select>
+            {appsTruncation && (
+              <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>
+                {t(locale, 'appsListTruncatedNotice', appsTruncation)}
+              </div>
+            )}
           </div>
           <div className="field">
             <label>{t(locale, 'monitoringMetricLabel')}</label>

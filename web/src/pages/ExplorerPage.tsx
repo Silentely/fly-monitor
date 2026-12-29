@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Loader2, Search, Send } from 'lucide-react';
-import { apiRequest, getCachedResponse } from '../lib/api';
+import { apiRequest, fetchAllApps, getCachedAppsList, getCachedResponse } from '../lib/api';
 import { buildPathParamsRecord, extractPathParamNames } from '../lib/explorerParams';
 import { t, translateStatus, type Locale } from '../lib/i18n';
 import { CopyButton, StatusBadge, useConfirm, useToast } from '../components/ui';
@@ -30,12 +30,13 @@ function httpStatusTone(status: number): 'ok' | 'info' | 'warn' | 'err' {
 
 export function ExplorerPage({ locale }: { locale: Locale }) {
   const cachedAccounts = getCachedResponse<{ items: Array<{ id: string; name: string }> }>('/api/v1/accounts')?.items ?? [];
-  const cachedApps = getCachedResponse<{ items: Array<{ app_name: string; org_slug: string }> }>('/api/v1/apps?q=')?.items ?? [];
+  const cachedApps = getCachedAppsList<{ app_name: string; org_slug: string }>();
   const [catalog, setCatalog] = useState<CatalogItem[]>(
     () => getCachedResponse<{ items: CatalogItem[] }>('/api/v1/explorer/catalog')?.items ?? [],
   );
   const [accounts, setAccounts] = useState<Array<{ id: string; name: string }>>(() => cachedAccounts);
   const [apps, setApps] = useState<Array<{ app_name: string; org_slug: string }>>(() => cachedApps);
+  const [appsTruncation, setAppsTruncation] = useState<{ loaded: number; total: number } | null>(null);
   const [endpointFilter, setEndpointFilter] = useState('');
   const [selectedId, setSelectedId] = useState('tokens-current');
   const [accountId, setAccountId] = useState(() => cachedAccounts[0]?.id ?? '');
@@ -58,12 +59,13 @@ export function ExplorerPage({ locale }: { locale: Locale }) {
     void Promise.all([
       apiRequest<{ items: CatalogItem[] }>('/api/v1/explorer/catalog', { signal: controller.signal }),
       apiRequest<{ items: Array<{ id: string; name: string }> }>('/api/v1/accounts', { signal: controller.signal }),
-      apiRequest<{ items: Array<{ app_name: string; org_slug: string }> }>('/api/v1/apps?q=', { signal: controller.signal }).catch(() => ({ items: [] })),
+      fetchAllApps<{ app_name: string; org_slug: string }>({ signal: controller.signal }).catch(() => ({ items: [], total: 0, truncated: false })),
     ])
       .then(([cat, acc, appRes]) => {
         setCatalog(cat.items);
         setAccounts(acc.items);
         setApps(appRes.items ?? []);
+        setAppsTruncation(appRes.truncated ? { loaded: appRes.items.length, total: appRes.total } : null);
         if (acc.items[0]) setAccountId((prev) => prev || acc.items[0]!.id);
       })
       .catch((err) => {
@@ -148,6 +150,7 @@ export function ExplorerPage({ locale }: { locale: Locale }) {
       const res = await apiRequest<typeof result>('/api/v1/explorer/execute', {
         method: 'POST',
         body: { accountId, endpointId: spec.id, pathParams, query, body, allowWrite: !spec.readOnly },
+        invalidate: spec.readOnly ? 'none' : 'all',
         signal: controller.signal,
       });
       setResult(res);
@@ -247,6 +250,11 @@ export function ExplorerPage({ locale }: { locale: Locale }) {
               </div>
             )}
 
+            {appsTruncation && (
+              <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                {t(locale, 'appsListTruncatedNotice', appsTruncation)}
+              </div>
+            )}
             {pathParamNames.length > 0 && (
               <div className="form-grid">
                 {pathParamNames.map((param) => (

@@ -1,12 +1,77 @@
 import type { FlyApiClient } from '@fly-monitor/provider-fly';
 import { redactSensitiveText } from '@fly-monitor/security';
-import { AppError, nowIso, type DatabaseProvider } from '@fly-monitor/shared';
+import { AppError, nowIso, type AccountTransport, type DatabaseProvider } from '@fly-monitor/shared';
 
 export interface LocalSourceDeployment {
   id: string;
   remote_deployment_id: string | null;
   source_ref: string | null;
   started_at: string;
+}
+
+const EXCLUDED_MACHINE_STATES = new Set(['destroyed', 'destroying']);
+const FAILED_SETTLED_STATES = new Set(['failed', 'destroyed', 'archived']);
+
+export function assertMachineSettledState(
+  machineId: string,
+  waitData: Record<string, unknown> | null | undefined,
+  expected: 'started' | 'stopped' | 'any' = 'any',
+): void {
+  const rawState = waitData?.state;
+  const state = typeof rawState === 'string' ? rawState.trim().toLowerCase() : '';
+  if (!state) return;
+  if (FAILED_SETTLED_STATES.has(state)) {
+    throw new AppError('UPSTREAM_ERROR', `Machine "${machineId}" settled in terminal state "${state}"`, 502);
+  }
+  if (expected === 'started' && state !== 'started') {
+    throw new AppError(
+      'UPSTREAM_ERROR',
+      `Machine "${machineId}" settled in unexpected state "${state}" (expected "started")`,
+      502,
+    );
+  }
+  if (expected === 'stopped' && state !== 'stopped') {
+    throw new AppError(
+      'UPSTREAM_ERROR',
+      `Machine "${machineId}" settled in unexpected state "${state}" (expected "stopped")`,
+      502,
+    );
+  }
+}
+
+export function createBudgetedTransport(
+  base: AccountTransport,
+  maxSubrequests: number,
+  onExceed: () => Error = () => new AppError('BUDGET_EXCEEDED', 'Cloudflare Worker subrequest budget exceeded', 429),
+): AccountTransport {
+  let remaining = maxSubrequests;
+  return {
+    supportedProtocols: base.supportedProtocols,
+    testProxy: base.testProxy.bind(base),
+    request: (req) =>
+      base.request({
+        ...req,
+        reserveSubrequests: (count) => {
+          if (count > remaining) throw onExceed();
+          remaining -= count;
+        },
+      }),
+  };
+}
+
+export function selectEligibleMachines<T extends Record<string, unknown>>(machines: T[]): T[] {
+  return machines
+    .filter((m) => {
+      const id = typeof m.id === 'string' ? m.id.trim() : '';
+      if (!id) return false;
+      const state = String(m.state ?? '').trim().toLowerCase();
+      return !EXCLUDED_MACHINE_STATES.has(state);
+    })
+    .sort((a, b) => {
+      const idA = String(a.id ?? '');
+      const idB = String(b.id ?? '');
+      return idA < idB ? -1 : idA > idB ? 1 : 0;
+    });
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {

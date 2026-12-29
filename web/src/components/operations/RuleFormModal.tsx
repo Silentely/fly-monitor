@@ -166,11 +166,6 @@ export function RuleFormModal({
               disabled={isEdit}
             >
               <option value="auto_image_update">{t(locale, 'rule_auto_image_update')}</option>
-              <option value="auto_recover">{t(locale, 'rule_auto_recover')}</option>
-              <option value="schedule_start">{t(locale, 'rule_schedule_start')}</option>
-              <option value="schedule_stop">{t(locale, 'rule_schedule_stop')}</option>
-              <option value="budget_alert">{t(locale, 'rule_budget_alert')}</option>
-              <option value="token_expiry">{t(locale, 'rule_token_expiry')}</option>
             </select>
           </div>
         </div>

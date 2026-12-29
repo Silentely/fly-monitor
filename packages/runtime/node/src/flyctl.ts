@@ -18,14 +18,14 @@ export class NodeFlyctlAdapter implements FlyctlAdapter {
     return this.maxConcurrency > 0 && Boolean(this.cachedVersion);
   }
 
-  async getVersion(): Promise<string | null> {
+  async getVersion(timeoutMs = 5_000): Promise<string | null> {
     if (this.maxConcurrency === 0) {
       this.cachedVersion = null;
       return null;
     }
     if (this.cachedVersion !== undefined) return this.cachedVersion;
     try {
-      const out = await this.runRaw(['version', '--json'], {}, 5_000);
+      const out = await this.runRaw(['version', '--json'], {}, timeoutMs);
       const parsed = JSON.parse(out) as { Version?: string };
       this.cachedVersion = parsed.Version ?? out.trim().slice(0, 64);
       return this.cachedVersion;

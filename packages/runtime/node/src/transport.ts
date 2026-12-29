@@ -17,6 +17,25 @@ const DEFAULT_MAX_BYTES = 8 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const SENSITIVE_REDIRECT_HEADERS = new Set(['authorization', 'cookie', 'proxy-authorization']);
+const DNS_CACHE_TTL_MS = 30_000;
+const DNS_CACHE_MAX_ENTRIES = 64;
+const DNS_CACHEABLE_HOSTS = new Set([
+  'api.machines.dev',
+  'api.fly.io',
+  'fly.io',
+  'registry.fly.io',
+  'api.sprites.dev',
+  'api.telegram.org',
+  'registry-1.docker.io',
+  'auth.docker.io',
+  'hub.docker.com',
+  'docker.io',
+  'index.docker.io',
+  'ghcr.io',
+  'gcr.io',
+  'quay.io',
+  'registry.k8s.io',
+]);
 
 export interface ResolvedAddress {
   address: string;
@@ -201,6 +220,18 @@ export function connectSocks5Tunnel(
       reject(new AppError('UPSTREAM_ERROR', 'SOCKS5 proxy connection aborted by caller', 499));
       return;
     }
+    if (Buffer.byteLength(targetHost, 'utf8') > 255) {
+      reject(new AppError('BAD_REQUEST', 'SOCKS5 target hostname exceeds 255 bytes limit', 400));
+      return;
+    }
+    if (
+      proxy.username &&
+      (Buffer.byteLength(proxy.username, 'utf8') > 255 ||
+        Buffer.byteLength(proxy.password ?? '', 'utf8') > 255)
+    ) {
+      reject(new AppError('BAD_REQUEST', 'SOCKS5 credentials exceed 255 bytes limit', 400));
+      return;
+    }
 
     const socket = net.connect({
       host: resolvedProxy.address,
@@ -220,7 +251,7 @@ export function connectSocks5Tunnel(
       }
     };
 
-    const fail = (msg: string, code: 'UPSTREAM_ERROR' | 'UPSTREAM_TIMEOUT' = 'UPSTREAM_ERROR', status = 502) => {
+    const fail = (msg: string, code: 'UPSTREAM_ERROR' | 'UPSTREAM_TIMEOUT' | 'BAD_REQUEST' = 'UPSTREAM_ERROR', status = 502) => {
       if (settled) return;
       settled = true;
       cleanup();
@@ -358,8 +389,11 @@ export class NodeAccountTransport implements AccountTransport {
   private readonly directHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 16, maxFreeSockets: 4 });
   private readonly directHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 16, maxFreeSockets: 4 });
   private readonly dnsLookup: DnsLookupFn;
+  private readonly hasCustomDnsLookup: boolean;
+  private readonly dnsCache = new Map<string, { addresses: ResolvedAddress[]; expiresAt: number }>();
 
   constructor(opts: NodeAccountTransportOptions = {}) {
+    this.hasCustomDnsLookup = Boolean(opts.dnsLookup);
     this.dnsLookup = opts.dnsLookup ?? ((hostname, options) => dns.promises.lookup(hostname, options));
   }
 
@@ -369,6 +403,16 @@ export class NodeAccountTransport implements AccountTransport {
     if (ipFamily === 4 || ipFamily === 6) {
       assertSafeIpAddress(clean, context);
       return [{ address: clean, family: ipFamily }];
+    }
+
+    const cacheKey = clean.toLowerCase();
+    const canCache = !this.hasCustomDnsLookup && DNS_CACHEABLE_HOSTS.has(cacheKey);
+    if (canCache) {
+      const cached = this.dnsCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        return cached.addresses;
+      }
+      if (cached) this.dnsCache.delete(cacheKey);
     }
 
     let records: Array<{ address: string; family: number }>;
@@ -393,6 +437,14 @@ export class NodeAccountTransport implements AccountTransport {
         address: rec.address,
         family: rec.family === 6 ? 6 : 4,
       });
+    }
+
+    if (canCache) {
+      if (this.dnsCache.size >= DNS_CACHE_MAX_ENTRIES) {
+        const oldestKey = this.dnsCache.keys().next().value;
+        if (oldestKey !== undefined) this.dnsCache.delete(oldestKey);
+      }
+      this.dnsCache.set(cacheKey, { addresses: resolved, expiresAt: Date.now() + DNS_CACHE_TTL_MS });
     }
 
     return resolved;

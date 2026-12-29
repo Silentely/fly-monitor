@@ -62,6 +62,8 @@ export interface ResolveDigestOptions {
   cache?: CacheProvider;
   cacheTtlSec?: number;
   bypassCache?: boolean;
+  /** Whether to store resolved digests back into cache (defaults to true). */
+  writeCache?: boolean;
   flyToken?: string;
   registryCredentials?: RegistryCredentials;
   onDockerHubFallback?: (details: DockerHubFallbackDetails) => Promise<void>;
@@ -309,7 +311,33 @@ function extractPlatformDigests(indexBody: string): string[] {
   }
 }
 
+export function isTrustedAuthRealm(apiHost: string, realmUrl: URL): boolean {
+  if (realmUrl.protocol !== 'https:') return false;
+  const host = realmUrl.hostname.trim().toLowerCase().replace(/\.+$/, '');
+  const realmPort = realmUrl.port || '443';
+  const rawRegistry = apiHost.trim().toLowerCase();
+  const portMatch = /^(.*):(\d+)$/.exec(rawRegistry);
+  const registry = (portMatch ? portMatch[1]! : rawRegistry).replace(/\.+$/, '');
+  const registryPort = portMatch ? portMatch[2]! : '443';
+  if (!host || !registry) return false;
+
+  if (host === registry && realmPort === registryPort) return true;
+  if (registryPort !== '443' || realmPort !== '443') return false;
+
+  if (registry === 'registry-1.docker.io' && host === 'auth.docker.io') return true;
+  const isGcr = registry === 'gcr.io' || /^[a-z0-9-]+\.gcr\.io$/.test(registry);
+  const isArtifactRegistry = /^[a-z0-9-]+-docker\.pkg\.dev$/.test(registry);
+  if ((isGcr || isArtifactRegistry) && host === 'oauth2.googleapis.com') {
+    return true;
+  }
+  if (isGcr && host === 'gcr.io') {
+    return true;
+  }
+  return false;
+}
+
 async function exchangeBearerToken(params: {
+  apiHost: string;
   challenge: { realm: string; service?: string; scope?: string };
   transport: AccountTransport;
   proxy?: ProxyConfig | null;
@@ -329,7 +357,7 @@ async function exchangeBearerToken(params: {
   const headers: Record<string, string> = {
     Accept: 'application/json',
   };
-  if (params.authHeader) {
+  if (params.authHeader && isTrustedAuthRealm(params.apiHost, realmUrl)) {
     headers.Authorization = params.authHeader;
   }
 
@@ -514,7 +542,7 @@ export async function resolveLatestImageDigest(options: ResolveDigestOptions): P
 
   const saveResult = async (manifest: ImageManifest): Promise<ResolvedImageDigest> => {
     const result = { ...manifest, registry: parsed.registry, repository: parsed.repository, tag, checkedAt: nowIso() };
-    if (options.cache) {
+    if (options.cache && options.writeCache !== false) {
       const ttl = Math.max(5, Math.min(300, options.cacheTtlSec ?? DEFAULT_CACHE_TTL_SEC));
       await options.cache.set(cacheKey, result, ttl);
     }
@@ -559,6 +587,7 @@ export async function resolveLatestImageDigest(options: ResolveDigestOptions): P
   // Get an authenticated Docker Hub token before making any anonymous registry request.
   const dockerHubAuth = parsed.registry === 'docker.io' && options.registryCredentials?.username && options.registryCredentials.password
     ? await exchangeBearerToken({
+        apiHost: parsed.apiHost,
         challenge: { realm: 'https://auth.docker.io/token', service: 'registry.docker.io', scope: `repository:${parsed.repository}:pull` },
         transport: options.transport,
         proxy: options.proxy,
@@ -586,6 +615,7 @@ export async function resolveLatestImageDigest(options: ResolveDigestOptions): P
 
     if (challenge) {
       const exchange = await exchangeBearerToken({
+        apiHost: parsed.apiHost,
         challenge,
         transport: options.transport,
         proxy: options.proxy,

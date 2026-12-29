@@ -72,7 +72,7 @@ importers:
         specifier: workspace:*
         version: link:../shared
       hono:
-        specifier: ^4.7.4
+        specifier: ^4.13.26
         version: 4.13.26
 
   packages/database:
@@ -150,7 +150,7 @@ importers:
         specifier: ^5.8.2
         version: 5.9.3
       vite:
-        specifier: ^6.2.0
+        specifier: ^6.4.6
         version: 6.4.6(@types/node@22.20.8)(tsx@4.23.16)
 
 packages:

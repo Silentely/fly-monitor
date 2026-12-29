@@ -20,6 +20,7 @@ export interface DatabaseProvider {
   execRaw(sql: string): Promise<void>;
   healthCheck(): Promise<boolean>;
   getStats(): Promise<{ sizeBytes: number | null; walBytes: number | null }>;
+  maintenance?(): Promise<void>;
   close?(): Promise<void>;
 }
 

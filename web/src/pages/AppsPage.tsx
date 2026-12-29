@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Plus, Search } from 'lucide-react';
-import { apiRequest, formatRelativeTime, getCachedResponse } from '../lib/api';
+import { apiRequest, buildApiUrl, formatRelativeTime, getCachedResponse } from '../lib/api';
 import { t, translateStatus, type Locale } from '../lib/i18n';
 import { getSearchParam, isTestHarnessPath, updateSearchParams } from '../lib/router';
 import { Modal, StatusBadge, TableSkeletonRows, useConfirm, useToast } from '../components/ui';
@@ -23,19 +23,43 @@ function isAbortError(err: unknown): boolean {
 }
 
 export function AppsPage({ locale }: { locale: Locale }) {
+  const initialSearch = getSearchParam('q') ?? '';
+  const initialAccount = getSearchParam('account') ?? 'all';
+  const initialStatus = getSearchParam('status') ?? 'all';
+  const initialListUrl = buildApiUrl('/api/v1/apps', {
+    q: initialSearch,
+    accountId: initialAccount !== 'all' ? initialAccount : undefined,
+    status: initialStatus !== 'all' ? initialStatus : undefined,
+    page: 1,
+    pageSize: 50,
+  });
   const [apps, setApps] = useState<AppRow[]>(
-    () => getCachedResponse<{ items: AppRow[] }>('/api/v1/apps?q=')?.items ?? [],
+    () => getCachedResponse<{ items: AppRow[] }>(initialListUrl)?.items ?? [],
   );
+  const [knownStatuses, setKnownStatuses] = useState<string[]>(() =>
+    Array.from(
+      new Set(
+        (getCachedResponse<{ items: AppRow[] }>(initialListUrl)?.items ?? []).map((a) =>
+          a.status.toLowerCase(),
+        ),
+      ),
+    ),
+  );
+  const [totalApps, setTotalApps] = useState<number>(
+    () => getCachedResponse<{ items: AppRow[]; total?: number }>(initialListUrl)?.total ?? 0,
+  );
+  const [page, setPage] = useState(1);
+  const pageSize = 50;
   const [accounts, setAccounts] = useState<AccountOpt[]>(
     () => getCachedResponse<{ items: AccountOpt[] }>('/api/v1/accounts')?.items ?? [],
   );
   const [initialLoading, setInitialLoading] = useState(
-    () => !getCachedResponse<{ items: AppRow[] }>('/api/v1/apps?q='),
+    () => !getCachedResponse<{ items: AppRow[] }>(initialListUrl),
   );
-  const [searchInput, setSearchInput] = useState(() => getSearchParam('q') ?? '');
-  const [debouncedSearch, setDebouncedSearch] = useState(() => getSearchParam('q') ?? '');
-  const [accountFilter, setAccountFilter] = useState(() => getSearchParam('account') ?? 'all');
-  const [statusFilter, setStatusFilter] = useState(() => getSearchParam('status') ?? 'all');
+  const [searchInput, setSearchInput] = useState(() => initialSearch);
+  const [debouncedSearch, setDebouncedSearch] = useState(() => initialSearch);
+  const [accountFilter, setAccountFilter] = useState(() => initialAccount);
+  const [statusFilter, setStatusFilter] = useState(() => initialStatus);
 
   const [selectedApp, setSelectedApp] = useState<string | null>(null);
   const selection = useRef<{ name: string; accountId: string; controller: AbortController } | null>(null);
@@ -87,6 +111,7 @@ export function AppsPage({ locale }: { locale: Locale }) {
   }, []);
 
   // Debounce search input
+  const prevDebouncedSearchRef = useRef(debouncedSearch);
   useEffect(() => {
     const timer = window.setTimeout(() => {
       setDebouncedSearch(searchInput);
@@ -94,14 +119,50 @@ export function AppsPage({ locale }: { locale: Locale }) {
     return () => window.clearTimeout(timer);
   }, [searchInput]);
 
+  useEffect(() => {
+    if (prevDebouncedSearchRef.current !== debouncedSearch) {
+      prevDebouncedSearchRef.current = debouncedSearch;
+      setPage(1);
+    }
+  }, [debouncedSearch]);
+
+  const appsListUrl = useMemo(
+    () =>
+      buildApiUrl('/api/v1/apps', {
+        q: debouncedSearch,
+        accountId: accountFilter !== 'all' ? accountFilter : undefined,
+        status: statusFilter !== 'all' ? statusFilter : undefined,
+        page,
+        pageSize,
+      }),
+    [debouncedSearch, accountFilter, statusFilter, page],
+  );
+
   const loadApps = useCallback(
     async (signal?: AbortSignal) => {
       try {
-        const res = await apiRequest<{ items: AppRow[] }>(
-          `/api/v1/apps?q=${encodeURIComponent(debouncedSearch)}`,
-          { signal },
-        );
-        setApps(res.items);
+        const res = await apiRequest<{ items: AppRow[]; total?: number }>(appsListUrl, { signal });
+        const items = res.items ?? [];
+        const total = res.total ?? items.length;
+        setApps(items);
+        setTotalApps(total);
+        if (items.length > 0) {
+          setKnownStatuses((prev) => {
+            const next = new Set(prev);
+            let changed = false;
+            for (const item of items) {
+              const s = item.status.toLowerCase();
+              if (!next.has(s)) {
+                next.add(s);
+                changed = true;
+              }
+            }
+            return changed ? Array.from(next) : prev;
+          });
+        }
+        if (page > 1 && items.length === 0) {
+          setPage(total > 0 ? Math.max(1, Math.ceil(total / pageSize)) : 1);
+        }
       } catch (err) {
         if (isAbortError(err)) return;
         toast.error(err instanceof Error ? err.message : String(err));
@@ -109,7 +170,7 @@ export function AppsPage({ locale }: { locale: Locale }) {
         setInitialLoading(false);
       }
     },
-    [debouncedSearch, toast],
+    [appsListUrl, toast],
   );
 
   useEffect(() => {
@@ -746,10 +807,17 @@ export function AppsPage({ locale }: { locale: Locale }) {
     });
   }, [apps, accountFilter, statusFilter]);
 
-  const distinctStatuses = useMemo(
-    () => Array.from(new Set(apps.map((a) => a.status.toLowerCase()))),
-    [apps],
-  );
+  const distinctStatuses = useMemo(() => {
+    const merged = new Set<string>(knownStatuses);
+    for (const a of apps) merged.add(a.status.toLowerCase());
+    if (statusFilter !== 'all') merged.add(statusFilter);
+    if (totalApps > pageSize) {
+      for (const s of ['deployed', 'deploying', 'running', 'stopped', 'suspended', 'unhealthy']) {
+        merged.add(s);
+      }
+    }
+    return Array.from(merged).sort();
+  }, [apps, knownStatuses, statusFilter, totalApps]);
 
   const selectedAccountOrgs = useMemo(
     () => accounts.find((a) => a.id === newAppAccountId)?.organizations ?? [],
@@ -780,7 +848,10 @@ export function AppsPage({ locale }: { locale: Locale }) {
               className="select"
               style={{ width: 'auto', minWidth: 140 }}
               value={accountFilter}
-              onChange={(e) => setAccountFilter(e.target.value)}
+              onChange={(e) => {
+                setAccountFilter(e.target.value);
+                setPage(1);
+              }}
               aria-label={t(locale, 'appsFilterAllAccounts')}
             >
               <option value="all">{t(locale, 'appsFilterAllAccounts')}</option>
@@ -791,12 +862,15 @@ export function AppsPage({ locale }: { locale: Locale }) {
               ))}
             </select>
           )}
-          {distinctStatuses.length > 1 && (
+          {(distinctStatuses.length > 1 || statusFilter !== 'all') && (
             <select
               className="select"
               style={{ width: 'auto', minWidth: 130 }}
               value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
+              onChange={(e) => {
+                setStatusFilter(e.target.value);
+                setPage(1);
+              }}
               aria-label={t(locale, 'appsFilterAllStatuses')}
             >
               <option value="all">{t(locale, 'appsFilterAllStatuses')}</option>
@@ -890,6 +964,45 @@ export function AppsPage({ locale }: { locale: Locale }) {
           </tbody>
         </table>
       </div>
+
+      {totalApps > pageSize && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            marginTop: 12,
+            gap: 10,
+            fontSize: 12,
+            color: 'var(--text-secondary)',
+          }}
+        >
+          <span className="mono">
+            {(page - 1) * pageSize + 1}–{Math.min(page * pageSize, totalApps)} / {totalApps}
+          </span>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={page <= 1}
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+            >
+              ‹
+            </button>
+            <span className="mono">
+              {page} / {Math.max(1, Math.ceil(totalApps / pageSize))}
+            </span>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={page * pageSize >= totalApps}
+              onClick={() => setPage((p) => p + 1)}
+            >
+              ›
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Create App Modal */}
       <Modal

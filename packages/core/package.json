@@ -3,6 +3,7 @@
   "name": "@fly-monitor/core",
   "version": "1.0.0",
   "type": "module",
+  "files": ["dist"],
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -14,7 +15,7 @@
     "@fly-monitor/security": "workspace:*",
     "@fly-monitor/database": "workspace:*",
     "@fly-monitor/provider-fly": "workspace:*",
-    "hono": "^4.7.4"
+    "hono": "^4.13.26"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",

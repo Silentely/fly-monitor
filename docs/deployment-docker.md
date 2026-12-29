@@ -50,13 +50,14 @@ Open the console from localhost or over HTTPS, then enter the separate `BOOTSTRA
 | `DOCKER_HUB_TOKEN` | No | — | Read-only Docker Hub access token. Store it in the deployment environment. |
 | `PORT` | No | `8080` | Internal HTTP server port. |
 | `DATA_DIR` | No | `/data` | SQLite database directory inside container. |
+| `TRUST_PROXY` | No | `false` | Set `true` to trust loopback proxies only (`127.0.0.0/8`, `::1/128`), or comma-separated proxy IPs/CIDRs behind a reverse proxy. |
 | `NODE_OPTIONS` | No | `--max-old-space-size=160` | V8 heap cap for low-RAM containers. |
 
 ---
 
 ## Reverse Proxy Examples
 
-Terminate TLS in front of Fly Monitor for public deployments. The app sets the session cookie’s `Secure` attribute when the request URL it receives uses HTTPS. See [session cookies behind a reverse proxy](./troubleshooting.md#session-cookie-attributes-behind-a-reverse-proxy).
+Terminate TLS in front of Fly Monitor for public deployments. Configure `TRUST_PROXY` (`true` for loopback proxies, or explicit comma-separated proxy IPs/CIDRs) so the app honors `X-Forwarded-Proto: https` and `X-Forwarded-For`. See [session cookies behind a reverse proxy](./troubleshooting.md#session-cookie-attributes-behind-a-reverse-proxy).
 
 ### Caddy
 

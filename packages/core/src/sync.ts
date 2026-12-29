@@ -9,6 +9,7 @@ import {
 } from '@fly-monitor/shared';
 import type { AccountService } from './accounts.js';
 import type { ResourceBudgetManager } from './budget.js';
+import { selectEligibleMachines } from './deployment-state.js';
 import { recoverImageTag, type MachineImageReference } from './registry.js';
 import type { SystemLogService } from './system-logs.js';
 
@@ -141,6 +142,7 @@ export class ResourceSyncEngine {
         }
 
         let apiCalls = 0;
+        let hasSnapshotWrites = false;
         const maxCalls = this.runtime.budget.maxApiRequestsPerTask;
         let next: SyncCursor | null = null;
         orgLoop: for (const org of orgs) {
@@ -257,7 +259,8 @@ export class ResourceSyncEngine {
                       .filter(Boolean),
                   ),
                 );
-                const firstMachine = machines[0] as
+                const eligibleMachines = selectEligibleMachines(machines);
+                const firstMachine = eligibleMachines[0] as
                   | { image_ref?: MachineImageReference; config?: { image?: string } }
                   | undefined;
                 const savedApp = existingApp?.account_id === accountId ? existingApp : null;
@@ -518,6 +521,7 @@ export class ResourceSyncEngine {
               if (writes.length) {
                 await this.runtime.db.batch(writes);
                 this.budget.recordDbWrite(writes.length);
+                hasSnapshotWrites = true;
               }
               result.machinesDeleted += pendingMachinesDeleted;
               result.volumesDeleted += pendingVolumesDeleted;
@@ -564,7 +568,18 @@ export class ResourceSyncEngine {
         ]);
         this.budget.recordDbWrite(2);
 
-        await this.runtime.cache.delete('overview:summary');
+        const accountStateChanged =
+          (completedAt !== null && account.status !== 'active') ||
+          (account.last_error ?? null) !== error;
+        if (
+          result.appsDeleted > 0 ||
+          result.machinesDeleted > 0 ||
+          result.volumesDeleted > 0 ||
+          hasSnapshotWrites ||
+          accountStateChanged
+        ) {
+          await this.runtime.cache.delete('overview:summary');
+        }
         if (result.errors.length > 0) {
           await this.systemLogs?.warn(
             'sync',

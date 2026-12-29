@@ -30,28 +30,79 @@ export function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean {
   return diff === 0;
 }
 
+const MAX_CRYPTO_KEY_CACHE_ENTRIES = 32;
+const derivedAesKeyCache = new Map<string, Promise<CryptoKey>>();
+const importedHmacKeyCache = new Map<string, Promise<CryptoKey>>();
+
+async function secretFingerprint(secret: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', encoder.encode(secret));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function getOrInsertCachedKey(
+  cache: Map<string, Promise<CryptoKey>>,
+  cacheKey: string,
+  create: () => Promise<CryptoKey>,
+): Promise<CryptoKey> {
+  const existing = cache.get(cacheKey);
+  if (existing) return existing;
+
+  if (cache.size >= MAX_CRYPTO_KEY_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+
+  const pending = create().catch((err) => {
+    if (cache.get(cacheKey) === pending) {
+      cache.delete(cacheKey);
+    }
+    throw err;
+  });
+  cache.set(cacheKey, pending);
+  return pending;
+}
+
 async function deriveAesKey(masterKey: string, version: string): Promise<CryptoKey> {
   if (!masterKey || masterKey.length < 16) {
     throw new AppError('INTERNAL_ERROR', 'MASTER_ENCRYPTION_KEY must be at least 16 characters', 500);
   }
-  const baseKey = await crypto.subtle.importKey(
-    'raw',
-    encoder.encode(masterKey),
-    'HKDF',
-    false,
-    ['deriveKey'],
-  );
-  return crypto.subtle.deriveKey(
-    {
-      name: 'HKDF',
-      hash: 'SHA-256',
-      salt: encoder.encode(`fly-monitor-aes-salt:${version}`),
-      info: encoder.encode('fly-monitor-secret-encryption'),
-    },
-    baseKey,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt'],
+  const cacheKey = `${await secretFingerprint(masterKey)}:aes:${version}`;
+  return getOrInsertCachedKey(derivedAesKeyCache, cacheKey, async () => {
+    const baseKey = await crypto.subtle.importKey(
+      'raw',
+      encoder.encode(masterKey),
+      'HKDF',
+      false,
+      ['deriveKey'],
+    );
+    return crypto.subtle.deriveKey(
+      {
+        name: 'HKDF',
+        hash: 'SHA-256',
+        salt: encoder.encode(`fly-monitor-aes-salt:${version}`),
+        info: encoder.encode('fly-monitor-secret-encryption'),
+      },
+      baseKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt'],
+    );
+  });
+}
+
+async function getHmacSigningKey(secret: string): Promise<CryptoKey> {
+  if (!secret || secret.length < 16) {
+    throw new AppError('INTERNAL_ERROR', 'SESSION_SECRET must be at least 16 characters', 500);
+  }
+  const cacheKey = `${await secretFingerprint(secret)}:hmac-sha256`;
+  return getOrInsertCachedKey(importedHmacKeyCache, cacheKey, () =>
+    crypto.subtle.importKey(
+      'raw',
+      encoder.encode(secret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign'],
+    ),
   );
 }
 
@@ -96,6 +147,12 @@ export async function decryptSecret(
 }
 
 const PBKDF2_ITERATIONS = 100_000;
+const MAX_PBKDF2_ITERATIONS = 1_000_000;
+const MIN_PBKDF2_SALT_BYTES = 8;
+const MAX_PBKDF2_SALT_BYTES = 64;
+const MIN_PBKDF2_HASH_BYTES = 16;
+const MAX_PBKDF2_HASH_BYTES = 64;
+const MAX_PBKDF2_B64_LEN = 128;
 
 export async function hashPassword(password: string): Promise<string> {
   const salt = new Uint8Array(16);
@@ -119,35 +176,41 @@ export async function verifyPassword(password: string, storedHash: string): Prom
   const parts = storedHash.split('$');
   if (parts.length !== 4 || parts[0] !== 'pbkdf2_sha256') return false;
   const iterations = Number(parts[1]);
-  if (!Number.isFinite(iterations) || iterations < 10_000) return false;
-  const salt = fromBase64(parts[2]!);
-  const expected = fromBase64(parts[3]!);
-  const keyMaterial = await crypto.subtle.importKey(
-    'raw',
-    encoder.encode(password),
-    'PBKDF2',
-    false,
-    ['deriveBits'],
-  );
-  const bits = await crypto.subtle.deriveBits(
-    { name: 'PBKDF2', hash: 'SHA-256', salt, iterations },
-    keyMaterial,
-    expected.length * 8,
-  );
-  return timingSafeEqual(new Uint8Array(bits), expected);
+  if (!Number.isInteger(iterations) || iterations < 10_000 || iterations > MAX_PBKDF2_ITERATIONS) return false;
+  if (!parts[2] || !parts[3] || parts[2].length > MAX_PBKDF2_B64_LEN || parts[3].length > MAX_PBKDF2_B64_LEN) {
+    return false;
+  }
+  try {
+    const salt = fromBase64(parts[2]);
+    const expected = fromBase64(parts[3]);
+    if (
+      salt.length < MIN_PBKDF2_SALT_BYTES ||
+      salt.length > MAX_PBKDF2_SALT_BYTES ||
+      expected.length < MIN_PBKDF2_HASH_BYTES ||
+      expected.length > MAX_PBKDF2_HASH_BYTES
+    ) {
+      return false;
+    }
+    const keyMaterial = await crypto.subtle.importKey(
+      'raw',
+      encoder.encode(password),
+      'PBKDF2',
+      false,
+      ['deriveBits'],
+    );
+    const bits = await crypto.subtle.deriveBits(
+      { name: 'PBKDF2', hash: 'SHA-256', salt, iterations },
+      keyMaterial,
+      expected.length * 8,
+    );
+    return timingSafeEqual(new Uint8Array(bits), expected);
+  } catch {
+    return false;
+  }
 }
 
 export async function signHmacToken(payload: string, secret: string): Promise<string> {
-  if (!secret || secret.length < 16) {
-    throw new AppError('INTERNAL_ERROR', 'SESSION_SECRET must be at least 16 characters', 500);
-  }
-  const key = await crypto.subtle.importKey(
-    'raw',
-    encoder.encode(secret),
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign'],
-  );
+  const key = await getHmacSigningKey(secret);
   const sig = await crypto.subtle.sign('HMAC', key, encoder.encode(payload));
   return `${payload}.${toBase64(new Uint8Array(sig)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')}`;
 }

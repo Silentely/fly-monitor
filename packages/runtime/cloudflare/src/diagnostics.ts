@@ -35,9 +35,10 @@ export function createCloudflareCapabilities(meta: {
       kvCache: meta.hasKV
         ? { status: 'supported' }
         : { status: 'requires_configuration', reason: 'Optional KV namespace binding not configured' },
-      r2Archive: meta.hasR2
-        ? { status: 'supported' }
-        : { status: 'requires_configuration', reason: 'Optional R2 bucket binding not configured' },
+      r2Archive: {
+        status: 'unsupported',
+        reason: 'Backup export/restore currently uses direct/chunked HTTP API; R2 archival is not wired',
+      },
       persistentJobs: { status: 'supported', reason: 'Cron Triggers + D1 persistent job queue' },
       managedPostgres: { status: 'supported' },
       sprites: { status: 'supported' },

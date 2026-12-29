@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Play, Plus, Bell, Trash2, RefreshCw, Power, Send, Pencil } from 'lucide-react';
-import { apiRequest, formatRelativeTime, getCachedResponse } from '../lib/api';
+import { apiRequest, fetchAllApps, formatRelativeTime, getCachedAppsList, getCachedResponse } from '../lib/api';
 import { t, translateChannelType, translateRuleType, translateStatus, type Locale } from '../lib/i18n';
 import { shortenDigestsInText } from '../components/apps/types';
 import { getSearchParam, updateSearchParams } from '../lib/router';
@@ -34,8 +34,9 @@ export function OperationsPage({ locale }: { locale: Locale }) {
     () => getCachedResponse<{ items: NotificationLogItem[] }>('/api/v1/notifications/logs')?.items ?? [],
   );
   const [apps, setApps] = useState<Array<{ app_name: string; current_image?: string | null }>>(
-    () => getCachedResponse<{ items: Array<{ app_name: string; current_image?: string | null }> }>('/api/v1/apps')?.items ?? [],
+    () => getCachedAppsList<{ app_name: string; current_image?: string | null }>(),
   );
+  const [appsTruncation, setAppsTruncation] = useState<{ loaded: number; total: number } | null>(null);
   const [initialLoading, setInitialLoading] = useState(
     () => !getCachedResponse('/api/v1/automation/rules'),
   );
@@ -64,13 +65,14 @@ export function OperationsPage({ locale }: { locale: Locale }) {
         apiRequest<{ items: Array<Record<string, unknown>> }>('/api/v1/automation/rules', { signal: controller.signal }),
         apiRequest<{ items: Array<Record<string, unknown>> }>('/api/v1/notifications/channels', { signal: controller.signal }),
         apiRequest<{ items: NotificationLogItem[] }>('/api/v1/notifications/logs', { signal: controller.signal }).catch(() => ({ items: [] })),
-        apiRequest<{ items: Array<{ app_name: string; current_image?: string | null }> }>('/api/v1/apps', { signal: controller.signal }).catch(() => ({ items: [] })),
+        fetchAllApps<{ app_name: string; current_image?: string | null }>({ signal: controller.signal }).catch(() => ({ items: [], total: 0, truncated: false })),
       ]);
       setJobs(j.items);
       setRules(r.items);
       setChannels(c.items);
       setNotifyLogs(nl.items ?? []);
       setApps(a.items ?? []);
+      setAppsTruncation(a.truncated ? { loaded: a.items.length, total: a.total } : null);
     } catch (err) {
       if (isAbortError(err)) return;
       toast.error(err instanceof Error ? err.message : String(err));
@@ -340,6 +342,7 @@ export function OperationsPage({ locale }: { locale: Locale }) {
         {
           method: 'POST',
           body: channelId ? { channelId } : {},
+          invalidate: ['/api/v1/notifications'],
         },
       );
       const text = t(locale, 'opsTestNotifyResult', {
@@ -402,6 +405,12 @@ export function OperationsPage({ locale }: { locale: Locale }) {
           )}
         </div>
       </div>
+
+      {appsTruncation && tab === 'rules' && (
+        <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 10 }}>
+          {t(locale, 'appsListTruncatedNotice', appsTruncation)}
+        </div>
+      )}
 
       <div className="tabs">
         <button

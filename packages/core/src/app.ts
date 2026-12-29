@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { compress } from 'hono/compress';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import {
   AppError,
@@ -27,7 +28,15 @@ import {
   type ImageCheckRuleRow,
 } from './image-update.js';
 import { isValidImageTag, parseImageReference, type RegistryCredentials } from './registry.js';
-import { assertNoActiveDeployment, reconcileSourceDeployments, remoteDeploymentFields, type LocalSourceDeployment } from './deployment-state.js';
+import {
+  assertMachineSettledState,
+  assertNoActiveDeployment,
+  createBudgetedTransport,
+  reconcileSourceDeployments,
+  remoteDeploymentFields,
+  selectEligibleMachines,
+  type LocalSourceDeployment,
+} from './deployment-state.js';
 
 const SESSION_COOKIE = 'fm_session';
 
@@ -61,7 +70,60 @@ function projectMachineForExplorer(value: unknown): Record<string, unknown> | nu
   return safe;
 }
 
-type CoreEnv = { Bindings: { clientAddress?: string }; Variables: { user?: AuthUser } };
+type CoreEnv = { Bindings: { clientAddress?: string; isSecure?: boolean }; Variables: { user?: AuthUser } };
+
+function assertSameOriginForCookieMutation(c: {
+  req: { url: string; header(name: string): string | undefined };
+}): void {
+  const secFetchSite = c.req.header('sec-fetch-site')?.trim().toLowerCase();
+  if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+    throw new AppError('FORBIDDEN', 'Cross-origin state-changing request rejected', 403);
+  }
+  let expectedHost = c.req.header('host')?.trim() ?? '';
+  if (!expectedHost) {
+    try {
+      const reqUrl = new URL(c.req.url);
+      if (reqUrl.protocol === 'https:' || reqUrl.protocol === 'http:') {
+        expectedHost = reqUrl.host;
+      }
+    } catch {
+      expectedHost = '';
+    }
+  }
+  const origin = c.req.header('origin');
+  if (origin !== undefined) {
+    let parsedOrigin: URL;
+    try {
+      parsedOrigin = new URL(origin);
+    } catch {
+      throw new AppError('FORBIDDEN', 'Cross-origin state-changing request rejected', 403);
+    }
+    if (
+      !expectedHost ||
+      (parsedOrigin.protocol !== 'https:' && parsedOrigin.protocol !== 'http:') ||
+      parsedOrigin.host !== expectedHost
+    ) {
+      throw new AppError('FORBIDDEN', 'Cross-origin state-changing request rejected', 403);
+    }
+    return;
+  }
+  const referer = c.req.header('referer');
+  if (referer !== undefined) {
+    let parsedReferer: URL;
+    try {
+      parsedReferer = new URL(referer);
+    } catch {
+      throw new AppError('FORBIDDEN', 'Cross-origin state-changing request rejected', 403);
+    }
+    if (
+      !expectedHost ||
+      (parsedReferer.protocol !== 'https:' && parsedReferer.protocol !== 'http:') ||
+      parsedReferer.host !== expectedHost
+    ) {
+      throw new AppError('FORBIDDEN', 'Cross-origin state-changing request rejected', 403);
+    }
+  }
+}
 
 export interface CoreAppBundle {
   app: Hono<CoreEnv>;
@@ -77,6 +139,9 @@ export interface CoreAppBundle {
 
 export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
   const app = new Hono<CoreEnv>();
+  if (runtime.capabilities.runtime === 'docker') {
+    app.use('/api/*', compress());
+  }
   const systemLogs = new SystemLogService(runtime.db);
   const budget = new ResourceBudgetManager(runtime.budget, {
     db: runtime.db,
@@ -86,9 +151,9 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
   const auth = new AuthService(runtime.db, runtime.sessionSecret, runtime.bootstrapToken);
   const accounts = new AccountService(runtime, systemLogs);
   const sync = new ResourceSyncEngine(runtime, accounts, budget, systemLogs);
-  const billing = new BillingService(runtime, accounts, budget, systemLogs);
-  const monitoring = new MonitoringService(runtime, accounts, budget);
   const notifications = new NotificationService(runtime);
+  const billing = new BillingService(runtime, accounts, budget, systemLogs, notifications);
+  const monitoring = new MonitoringService(runtime, accounts, budget);
   const imageUpdate = new ImageUpdateService(runtime, accounts, notifications, auth, systemLogs);
   const jobs = new PersistentJobEngine(runtime, sync, billing, budget, monitoring, imageUpdate, { systemLogs });
 
@@ -102,7 +167,11 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
         await systemLogs.error('api', `${method} ${path} -> ${err.statusCode} ${err.code}: ${safeMessage}`, {
           details: { statusCode: err.statusCode, code: err.code, details: err.details },
         });
-      } else if (err.statusCode >= 400 && err.statusCode !== 401) {
+      } else if (
+        err.statusCode >= 400 &&
+        err.statusCode !== 401 &&
+        !(err.statusCode === 400 && err.code === 'BAD_REQUEST')
+      ) {
         await systemLogs.warn('api', `${method} ${path} -> ${err.statusCode} ${err.code}: ${safeMessage}`, {
           details: { statusCode: err.statusCode, code: err.code },
         });
@@ -191,12 +260,16 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
   });
 
   app.post('/api/v1/auth/setup', async (c) => {
+    if (await auth.isInitialized()) {
+      throw new AppError('CONFLICT', 'Administrator is already initialized', 409);
+    }
+    await auth.checkSetupRateLimit(c.env?.clientAddress);
     const body = await c.req.json<Parameters<AuthService['setupAdmin']>[0]>();
     const { user, cookieToken } = await auth.setupAdmin(body);
     setCookie(c, SESSION_COOKIE, cookieToken, {
       httpOnly: true,
       sameSite: 'Lax',
-      secure: c.req.url.startsWith('https://'),
+      secure: Boolean(c.env?.isSecure) || c.req.url.startsWith('https://'),
       path: '/',
       maxAge: 7 * 86400,
     });
@@ -218,7 +291,7 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     setCookie(c, SESSION_COOKIE, cookieToken, {
       httpOnly: true,
       sameSite: 'Lax',
-      secure: c.req.url.startsWith('https://'),
+      secure: Boolean(c.env?.isSecure) || c.req.url.startsWith('https://'),
       path: '/',
       maxAge: 7 * 86400,
     });
@@ -227,8 +300,11 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
   });
 
   app.post('/api/v1/auth/logout', async (c) => {
+    assertSameOriginForCookieMutation(c);
     const cookieToken = getCookie(c, SESSION_COOKIE);
-    if (cookieToken) await auth.logout(cookieToken);
+    if (cookieToken) {
+      await auth.logout(cookieToken);
+    }
     deleteCookie(c, SESSION_COOKIE, { path: '/' });
     return c.json({ ok: true });
   });
@@ -290,20 +366,9 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
 
     const isSafeMethod = ['GET', 'HEAD', 'OPTIONS'].includes(c.req.method);
 
-    // Basic CSRF origin check for cookie-authenticated mutations
+    // Strict CSRF origin check for cookie-authenticated mutations
     if (user.authType === 'session' && !isSafeMethod) {
-      const origin = c.req.header('origin');
-      const host = c.req.header('host');
-      if (origin && host) {
-        try {
-          const originHost = new URL(origin).host;
-          if (originHost !== host) {
-            throw new AppError('FORBIDDEN', 'Cross-origin state-changing request rejected', 403);
-          }
-        } catch (e) {
-          if (e instanceof AppError) throw e;
-        }
-      }
+      assertSameOriginForCookieMutation(c);
     }
 
     // Enforce API token scope boundaries globally before dispatching to routes
@@ -445,41 +510,44 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     }
 
     const since24h = new Date(Date.now() - 86_400_000).toISOString();
-    // Consolidate 10 separate D1 queries into 3 parallel queries (KPI summary + billing totals + recent alerts)
-    const [kpiRow, billingTotals, recentAlerts] = await Promise.all([
-      runtime.db.queryOne<{
-        acc_total: number;
-        acc_active: number;
-        acc_error: number;
-        app_total: number;
-        app_running: number;
-        mch_total: number;
-        mch_started: number;
-        mch_stopped: number;
-        mch_suspended: number;
-        mch_unhealthy: number;
-        vol_total: number;
-        vol_gb: number;
-        job_pending: number;
-        job_running: number;
-        job_failed24h: number;
-      }>(
+    // Single-pass conditional aggregation per table instead of 15 repeated scalar subqueries
+    const [accStats, appStats, mchStats, volStats, jobStats, billingTotals, recentAlerts] = await Promise.all([
+      runtime.db.queryOne<{ total: number; active: number; error: number }>(
         `SELECT
-           (SELECT COUNT(*) FROM accounts) AS acc_total,
-           (SELECT COUNT(*) FROM accounts WHERE enabled = 1 AND status = 'active') AS acc_active,
-           (SELECT COUNT(*) FROM accounts WHERE status IN ('error', 'unauthorized')) AS acc_error,
-           (SELECT COUNT(*) FROM apps_snapshot) AS app_total,
-           (SELECT COUNT(*) FROM apps_snapshot WHERE running_machine_count > 0) AS app_running,
-           (SELECT COUNT(*) FROM machines_snapshot WHERE EXISTS (SELECT 1 FROM apps_snapshot a WHERE a.id = machines_snapshot.app_snapshot_id)) AS mch_total,
-           (SELECT COUNT(*) FROM machines_snapshot WHERE state = 'started' AND EXISTS (SELECT 1 FROM apps_snapshot a WHERE a.id = machines_snapshot.app_snapshot_id)) AS mch_started,
-           (SELECT COUNT(*) FROM machines_snapshot WHERE state = 'stopped' AND EXISTS (SELECT 1 FROM apps_snapshot a WHERE a.id = machines_snapshot.app_snapshot_id)) AS mch_stopped,
-           (SELECT COUNT(*) FROM machines_snapshot WHERE state = 'suspended' AND EXISTS (SELECT 1 FROM apps_snapshot a WHERE a.id = machines_snapshot.app_snapshot_id)) AS mch_suspended,
-           (SELECT COUNT(*) FROM machines_snapshot WHERE (state = 'failed' OR (state = 'started' AND health_status = 'critical')) AND EXISTS (SELECT 1 FROM apps_snapshot a WHERE a.id = machines_snapshot.app_snapshot_id)) AS mch_unhealthy,
-           (SELECT COUNT(*) FROM volumes_snapshot WHERE EXISTS (SELECT 1 FROM apps_snapshot a WHERE a.app_name = volumes_snapshot.app_name)) AS vol_total,
-           (SELECT COALESCE(SUM(size_gb), 0) FROM volumes_snapshot WHERE EXISTS (SELECT 1 FROM apps_snapshot a WHERE a.app_name = volumes_snapshot.app_name)) AS vol_gb,
-           (SELECT COUNT(*) FROM jobs WHERE status IN ('pending', 'retry_scheduled', 'waiting')) AS job_pending,
-           (SELECT COUNT(*) FROM jobs WHERE status = 'running') AS job_running,
-           (SELECT COUNT(*) FROM jobs WHERE status = 'failed' AND updated_at >= ?) AS job_failed24h`,
+           COUNT(*) AS total,
+           COALESCE(SUM(CASE WHEN enabled = 1 AND status = 'active' THEN 1 ELSE 0 END), 0) AS active,
+           COALESCE(SUM(CASE WHEN status IN ('error', 'unauthorized') THEN 1 ELSE 0 END), 0) AS error
+         FROM accounts`,
+      ),
+      runtime.db.queryOne<{ total: number; running: number }>(
+        `SELECT
+           COUNT(*) AS total,
+           COALESCE(SUM(CASE WHEN running_machine_count > 0 THEN 1 ELSE 0 END), 0) AS running
+         FROM apps_snapshot`,
+      ),
+      runtime.db.queryOne<{ total: number; started: number; stopped: number; suspended: number; unhealthy: number }>(
+        `SELECT
+           COUNT(*) AS total,
+           COALESCE(SUM(CASE WHEN state = 'started' THEN 1 ELSE 0 END), 0) AS started,
+           COALESCE(SUM(CASE WHEN state = 'stopped' THEN 1 ELSE 0 END), 0) AS stopped,
+           COALESCE(SUM(CASE WHEN state = 'suspended' THEN 1 ELSE 0 END), 0) AS suspended,
+           COALESCE(SUM(CASE WHEN state = 'failed' OR (state = 'started' AND health_status = 'critical') THEN 1 ELSE 0 END), 0) AS unhealthy
+         FROM machines_snapshot
+         WHERE EXISTS (SELECT 1 FROM apps_snapshot a WHERE a.id = machines_snapshot.app_snapshot_id)`,
+      ),
+      runtime.db.queryOne<{ total: number; total_gb: number }>(
+        `SELECT
+           COUNT(*) AS total,
+           COALESCE(SUM(size_gb), 0) AS total_gb
+         FROM volumes_snapshot
+         WHERE EXISTS (SELECT 1 FROM apps_snapshot a WHERE a.app_name = volumes_snapshot.app_name)`,
+      ),
+      runtime.db.queryOne<{ pending: number; running: number; failed24h: number }>(
+        `SELECT
+           COALESCE(SUM(CASE WHEN status IN ('pending', 'retry_scheduled', 'waiting') THEN 1 ELSE 0 END), 0) AS pending,
+           COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0) AS running,
+           COALESCE(SUM(CASE WHEN status = 'failed' AND updated_at >= ? THEN 1 ELSE 0 END), 0) AS failed24h
+         FROM jobs`,
         [since24h],
       ),
       billing.getBillingTotals(),
@@ -490,30 +558,30 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
 
     const summary = {
       accounts: {
-        total: Number(kpiRow?.acc_total ?? 0),
-        active: Number(kpiRow?.acc_active ?? 0),
-        error: Number(kpiRow?.acc_error ?? 0),
+        total: Number(accStats?.total ?? 0),
+        active: Number(accStats?.active ?? 0),
+        error: Number(accStats?.error ?? 0),
       },
       apps: {
-        total: Number(kpiRow?.app_total ?? 0),
-        running: Number(kpiRow?.app_running ?? 0),
+        total: Number(appStats?.total ?? 0),
+        running: Number(appStats?.running ?? 0),
       },
       machines: {
-        total: Number(kpiRow?.mch_total ?? 0),
-        started: Number(kpiRow?.mch_started ?? 0),
-        stopped: Number(kpiRow?.mch_stopped ?? 0),
-        suspended: Number(kpiRow?.mch_suspended ?? 0),
-        unhealthy: Number(kpiRow?.mch_unhealthy ?? 0),
+        total: Number(mchStats?.total ?? 0),
+        started: Number(mchStats?.started ?? 0),
+        stopped: Number(mchStats?.stopped ?? 0),
+        suspended: Number(mchStats?.suspended ?? 0),
+        unhealthy: Number(mchStats?.unhealthy ?? 0),
       },
       volumes: {
-        total: Number(kpiRow?.vol_total ?? 0),
-        totalGb: Number(kpiRow?.vol_gb ?? 0),
+        total: Number(volStats?.total ?? 0),
+        totalGb: Number(volStats?.total_gb ?? 0),
       },
       billing: billingTotals,
       jobs: {
-        pending: Number(kpiRow?.job_pending ?? 0),
-        running: Number(kpiRow?.job_running ?? 0),
-        failed24h: Number(kpiRow?.job_failed24h ?? 0),
+        pending: Number(jobStats?.pending ?? 0),
+        running: Number(jobStats?.running ?? 0),
+        failed24h: Number(jobStats?.failed24h ?? 0),
       },
       recentAlerts,
       runtime: runtime.capabilities.runtime,
@@ -611,6 +679,7 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
 
   app.get('/api/v1/apps', async (c) => {
     const accountId = c.req.query('accountId');
+    const statusFilter = c.req.query('status')?.trim().toLowerCase();
     const q = c.req.query('q')?.trim().toLowerCase();
     const page = Math.max(1, Number(c.req.query('page') ?? 1));
     const pageSize = Math.min(100, Math.max(1, Number(c.req.query('pageSize') ?? 50)));
@@ -621,6 +690,10 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
     if (accountId) {
       where.push('account_id = ?');
       params.push(accountId);
+    }
+    if (statusFilter && statusFilter !== 'all') {
+      where.push('LOWER(status) = ?');
+      params.push(statusFilter);
     }
     if (q) {
       where.push('(LOWER(app_name) LIKE ? OR LOWER(org_slug) LIKE ?)');
@@ -1091,12 +1164,27 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
       image?: string;
       config?: string;
       replace?: boolean;
+      waitForSettled?: boolean;
+      waitTimeoutSec?: number;
       idempotencyKey?: string;
       registryCredentials?: RegistryCredentials;
       useCache?: boolean;
     }>();
 
     const accountId = await resolveAppAccountId(appName, body.accountId);
+    const deployTransport =
+      runtime.capabilities.runtime === 'cloudflare'
+        ? createBudgetedTransport(
+            runtime.transport,
+            42,
+            () =>
+              new AppError(
+                'BUDGET_EXCEEDED',
+                'Rolling update exceeded the Cloudflare Worker subrequest budget. Use Docker Standalone or Fly CLI for large rollouts.',
+                429,
+              ),
+          )
+        : runtime.transport;
 
     const isPullLatest =
       body.deployType === 'pull_latest' || (body.deployType === 'image' && !body.image?.trim());
@@ -1109,9 +1197,12 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
         triggeredBy: user.username,
         actor: user,
         replace: body.replace,
+        waitForSettled: body.waitForSettled,
+        waitTimeoutSec: body.waitTimeoutSec,
         idempotencyKey: body.idempotencyKey,
         registryCredentials: body.registryCredentials,
         useCache: body.useCache,
+        transport: deployTransport,
         signal: c.req.raw.signal,
         respectStoppedState: false,
       });
@@ -1159,7 +1250,7 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
       if (replay) return replay;
     }
 
-    const { client } = await accounts.createFlyClient(accountId);
+    const { client } = await accounts.createFlyClient(accountId, deployTransport);
     await assertNoActiveDeployment(runtime.db, client, accountId, appName, body.replace);
     const prevApp = await runtime.db.queryOne<{ current_image: string | null; current_digest: string | null }>(
       'SELECT current_image, current_digest FROM apps_snapshot WHERE account_id = ? AND app_name = ? LIMIT 1',
@@ -1194,16 +1285,34 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
         explicitDigest = null;
       }
 
-      const machines = (await client.listMachines(appName)).data ?? [];
+      const machines = selectEligibleMachines((await client.listMachines(appName)).data ?? []);
       if (machines.length === 0) {
-        throw new AppError('BAD_REQUEST', `App "${appName}" has no existing machines to roll out image "${targetImage}".`, 400);
+        throw new AppError('BAD_REQUEST', `App "${appName}" has no active machines to roll out image "${targetImage}".`, 400);
       }
+      if (runtime.capabilities.runtime === 'cloudflare') {
+        const estimatedCalls = 5 + machines.length * (body.waitForSettled ? 5 : 3);
+        if (estimatedCalls > 42) {
+          throw new AppError(
+            'BUDGET_EXCEEDED',
+            `Rolling update across ${machines.length} machines exceeds the Cloudflare Worker subrequest budget. Use Docker Standalone or Fly CLI for large rollouts.`,
+            429,
+          );
+        }
+      }
+
+      const waitTimeoutSec = Math.max(
+        5,
+        Math.min(30, Math.round(body.waitTimeoutSec ?? (machines.length > 4 ? 10 : 15))),
+      );
 
       const insertRes = await runtime.db.execute(
         `INSERT INTO deployments (
            id, account_id, app_name, remote_deployment_id, deploy_type, status, source_ref,
            image_ref, image_digest, previous_image_ref, previous_image_digest, triggered_by, idempotency_key, started_at, updated_at
-         ) VALUES (?, ?, ?, NULL, ?, 'running', NULL, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) SELECT ?, ?, ?, NULL, ?, 'running', NULL, ?, ?, ?, ?, ?, ?, ?, ?
+           WHERE (? = 1 OR NOT EXISTS (
+             SELECT 1 FROM deployments WHERE account_id = ? AND app_name = ? AND status IN ('pending', 'running')
+           ))
          ON CONFLICT(idempotency_key) DO NOTHING`,
         [
           depId,
@@ -1218,25 +1327,34 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
           idempotencyKey,
           now,
           now,
+          body.replace ? 1 : 0,
+          accountId,
+          appName,
         ],
       );
-      if (idempotencyKey && insertRes.changes === 0) {
-        const replay = await resolveIdempotentReplay(idempotencyKey);
-        if (replay) return replay;
-        throw new AppError('CONFLICT', 'A deployment with this idempotency key already exists', 409);
+      if (insertRes.changes === 0) {
+        if (idempotencyKey) {
+          const replay = await resolveIdempotentReplay(idempotencyKey);
+          if (replay) return replay;
+        }
+        throw new AppError('CONFLICT', `Another deployment is already in progress for ${appName}`, 409);
       }
 
       const updatedMachines: string[] = [];
+      const resolvedMachineDigests = new Map<string, string | null>();
+      let appResolvedDigest: string | null = explicitDigest;
       try {
-        for (const m of machines) {
+        for (let i = 0; i < machines.length; i++) {
+          const m = machines[i]!;
           const mId = String(m.id ?? '');
           const cfg = (m.config ?? {}) as Record<string, unknown>;
           if (!mId) continue;
           let nonce: string | undefined;
+          let updatedInstanceId: string | undefined;
           try {
             const lease = await client.acquireLease(appName, mId, 30);
             nonce = lease.data.data?.nonce;
-            await client.updateMachine(
+            const updateRes = await client.updateMachine(
               appName,
               mId,
               {
@@ -1245,32 +1363,58 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
               },
               nonce,
             );
+            updatedInstanceId = typeof updateRes.data?.instance_id === 'string' ? updateRes.data.instance_id : undefined;
+            const updatedImgRef = updateRes.data?.image_ref as { digest?: unknown } | undefined;
+            const machineDigest =
+              typeof updatedImgRef?.digest === 'string' && updatedImgRef.digest.trim().length > 0
+                ? updatedImgRef.digest.trim()
+                : explicitDigest;
+            resolvedMachineDigests.set(mId, machineDigest);
+            if (machineDigest && !appResolvedDigest) {
+              appResolvedDigest = machineDigest;
+            }
             updatedMachines.push(mId);
           } finally {
             if (nonce) {
               await client.releaseLease(appName, mId, nonce).catch(() => {});
             }
           }
+          if (body.waitForSettled) {
+            const waitRes = await client.waitMachine(appName, mId, 'settled', updatedInstanceId, waitTimeoutSec);
+            assertMachineSettledState(mId, waitRes.data, 'any');
+          }
         }
 
         const finishedAt = nowIso();
         await runtime.db.batch([
           {
-            sql: `UPDATE deployments SET status = 'succeeded', remote_deployment_id = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
-            params: [`machines:${updatedMachines.join(',')}`, finishedAt, finishedAt, depId],
+            sql: `UPDATE deployments SET status = 'succeeded', remote_deployment_id = ?, image_digest = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
+            params: [`machines:${updatedMachines.join(',')}`, appResolvedDigest, finishedAt, finishedAt, depId],
           },
           {
-            sql: 'UPDATE apps_snapshot SET current_image = ?, current_digest = COALESCE(?, current_digest), updated_at = ? WHERE account_id = ? AND app_name = ?',
-            params: [targetImage, explicitDigest, finishedAt, accountId, appName],
+            sql: 'UPDATE apps_snapshot SET current_image = ?, current_digest = ?, updated_at = ? WHERE account_id = ? AND app_name = ?',
+            params: [targetImage, appResolvedDigest, finishedAt, accountId, appName],
           },
+          ...updatedMachines.map((id) => ({
+            sql: `UPDATE machines_snapshot SET image_ref = ?, image_digest = ?, updated_at = ?
+                  WHERE account_id = ? AND app_name = ? AND machine_id = ?`,
+            params: [targetImage, resolvedMachineDigests.get(id) ?? null, finishedAt, accountId, appName, id],
+          })),
         ]);
       } catch (err) {
         const errMsg = redactSensitiveText(err instanceof Error ? err.message : String(err));
         const failedAt = nowIso();
-        await runtime.db.execute(
-          `UPDATE deployments SET status = 'failed', remote_deployment_id = ?, error_message = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
-          [updatedMachines.length > 0 ? `machines:${updatedMachines.join(',')}` : null, errMsg, failedAt, failedAt, depId],
-        ).catch(() => {});
+        await runtime.db.batch([
+          {
+            sql: `UPDATE deployments SET status = 'failed', remote_deployment_id = ?, error_message = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
+            params: [updatedMachines.length > 0 ? `machines:${updatedMachines.join(',')}` : null, errMsg, failedAt, failedAt, depId],
+          },
+          ...updatedMachines.map((id) => ({
+            sql: `UPDATE machines_snapshot SET image_ref = ?, image_digest = ?, updated_at = ?
+                  WHERE account_id = ? AND app_name = ? AND machine_id = ?`,
+            params: [targetImage, resolvedMachineDigests.get(id) ?? null, failedAt, accountId, appName, id],
+          })),
+        ]).catch(() => {});
         await auth.writeAudit({
           actor: user,
           action: `deployment.${body.deployType}`,
@@ -1442,6 +1586,30 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
       alertThresholds?: number[];
       protectionMode?: 'notify_only' | 'pause_auto_deploy' | 'stop_app';
     }>();
+    const protectionMode = body.protectionMode ?? 'notify_only';
+    if (protectionMode !== 'notify_only') {
+      throw new AppError(
+        'UNSUPPORTED_CAPABILITY',
+        'Only "notify_only" budget protection mode is currently supported.',
+        422,
+      );
+    }
+    let alertThresholds = [60, 70, 80, 90];
+    if (body.alertThresholds !== undefined) {
+      if (
+        !Array.isArray(body.alertThresholds) ||
+        body.alertThresholds.length === 0 ||
+        body.alertThresholds.length > 20 ||
+        !body.alertThresholds.every((v) => typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= 1000)
+      ) {
+        throw new AppError(
+          'BAD_REQUEST',
+          'alertThresholds must be an array of 1 to 20 positive numbers (<= 1000).',
+          400,
+        );
+      }
+      alertThresholds = Array.from(new Set(body.alertThresholds)).sort((a, b) => a - b);
+    }
     const id = generateId('bdg');
     await runtime.db.execute(
       `INSERT INTO budgets (id, scope_type, scope_id, name, monthly_limit_cents, monthly_traffic_gb, alert_thresholds, protection_mode, enabled)
@@ -1453,8 +1621,8 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
         body.name.trim(),
         body.monthlyLimitCents ?? null,
         body.monthlyTrafficGb ?? null,
-        JSON.stringify(body.alertThresholds ?? [60, 70, 80, 90]),
-        body.protectionMode ?? 'notify_only',
+        JSON.stringify(alertThresholds),
+        protectionMode,
       ],
     );
     await auth.writeAudit({ actor: user, action: 'budget.create', resourceType: 'budget', resourceId: id });
@@ -1610,26 +1778,11 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
       return c.json({ id }, 201);
     }
 
-    await runtime.db.execute(
-      `INSERT INTO automation_rules (id, name, rule_type, enabled, scope_type, scope_id, cron_expr, timezone, condition_json, action_json, cooldown_sec, dry_run)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        id,
-        body.name.trim(),
-        body.ruleType,
-        enabledInt,
-        body.scopeType ?? 'app',
-        body.scopeId ?? null,
-        body.cronExpr ?? '*/15 * * * *',
-        body.timezone ?? 'UTC',
-        JSON.stringify(body.condition ?? {}),
-        JSON.stringify(body.action ?? {}),
-        Math.max(60, body.cooldownSec ?? 300),
-        body.dryRun ? 1 : 0,
-      ],
+    throw new AppError(
+      'UNSUPPORTED_CAPABILITY',
+      `Automation rule type "${String(body.ruleType)}" is not supported yet; only "auto_image_update" rules are active.`,
+      422,
     );
-    await auth.writeAudit({ actor: user, action: 'automation.create', resourceType: 'automation_rule', resourceId: id });
-    return c.json({ id }, 201);
   });
 
   app.patch('/api/v1/automation/rules/:id', async (c) => {
@@ -1805,6 +1958,7 @@ export function createCoreApp(runtime: RuntimeContext): CoreAppBundle {
       },
       channelIds: body.channelId ? [body.channelId] : undefined,
       cooldownOverrideSec: 0,
+      bypassQuietHours: true,
     });
     return c.json(res);
   });

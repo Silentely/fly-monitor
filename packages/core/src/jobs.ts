@@ -130,6 +130,16 @@ export class NotificationService {
   }) {
     if (!input.name?.trim()) throw new AppError('BAD_REQUEST', 'Channel name is required', 400);
     const normalizedConfig: Record<string, unknown> = { ...input.config };
+    if (input.channelType === 'email') {
+      throw new AppError(
+        'UNSUPPORTED_CAPABILITY',
+        'Email notification channels are not configured in this runtime.',
+        422,
+      );
+    }
+    if (!['telegram', 'discord', 'webhook', 'wecom', 'in_app'].includes(input.channelType)) {
+      throw new AppError('UNSUPPORTED_CAPABILITY', `Unsupported notification channel type: ${input.channelType}`, 422);
+    }
     if (input.channelType === 'webhook' || input.channelType === 'discord' || input.channelType === 'wecom') {
       const url = String(normalizedConfig.webhookUrl ?? normalizedConfig.url ?? '').trim();
       if (!url) {
@@ -150,6 +160,28 @@ export class NotificationService {
       normalizedConfig.chatId = chatId;
     }
 
+    let normalizedQuietHours: { start: string; end: string; tz: string } | null = null;
+    if (input.quietHours) {
+      const start = String(input.quietHours.start ?? '').trim();
+      const end = String(input.quietHours.end ?? '').trim();
+      const tz = input.quietHours.tz?.trim() || 'UTC';
+      const startMin = parseHhMmMinutes(start);
+      const endMin = parseHhMmMinutes(end);
+      if (startMin === null || endMin === null || startMin === endMin) {
+        throw new AppError(
+          'BAD_REQUEST',
+          'quietHours start and end must use HH:MM (24h) format and must not be identical.',
+          400,
+        );
+      }
+      try {
+        new Intl.DateTimeFormat('en-GB', { timeZone: tz });
+      } catch {
+        throw new AppError('BAD_REQUEST', `Invalid quietHours timezone: "${tz}"`, 400);
+      }
+      normalizedQuietHours = { start, end, tz };
+    }
+
     const id = generateId('ntf');
     const configEnc = await encryptSecret(JSON.stringify(normalizedConfig), this.runtime.masterEncryptionKey, 'v1');
     await this.runtime.db.execute(
@@ -163,13 +195,13 @@ export class NotificationService {
         input.accountId || null,
         JSON.stringify(input.eventTypes ?? ['*']),
         Math.max(0, input.cooldownSec ?? 300),
-        input.quietHours ? JSON.stringify(input.quietHours) : null,
+        normalizedQuietHours ? JSON.stringify(normalizedQuietHours) : null,
       ],
     );
     return { id, name: input.name.trim(), channelType: input.channelType };
   }
 
-  async dispatch({ telegram, ...event }: {
+  async dispatch({ telegram, bypassQuietHours, ...event }: {
     eventType: string;
     severity: NotificationSeverity;
     title: string;
@@ -180,6 +212,7 @@ export class NotificationService {
     channelIds?: string[];
     preferTelegram?: boolean;
     cooldownOverrideSec?: number;
+    bypassQuietHours?: boolean;
   }): Promise<{
     sent: number;
     suppressed: number;
@@ -193,6 +226,7 @@ export class NotificationService {
       account_id: string | null;
       event_types: string;
       cooldown_sec: number;
+      quiet_hours_json: string | null;
     }>('SELECT * FROM notification_channels WHERE enabled = 1');
 
     const requestedIds =
@@ -241,6 +275,22 @@ export class NotificationService {
     }
 
     for (const ch of channels) {
+      if (
+        !bypassQuietHours &&
+        event.severity !== 'critical' &&
+        event.severity !== 'recovery' &&
+        ch.quiet_hours_json
+      ) {
+        const quietHours = safeJsonParse<{ start?: string; end?: string; tz?: string } | null>(
+          ch.quiet_hours_json,
+          null,
+        );
+        if (isInQuietHours(quietHours)) {
+          suppressed++;
+          continue;
+        }
+      }
+
       const effectiveCooldown =
         event.cooldownOverrideSec !== undefined
           ? Math.max(0, event.cooldownOverrideSec)
@@ -359,8 +409,54 @@ export class NotificationService {
         timeoutMs: 10_000,
       });
       if (res.status >= 400) throw new Error(`Webhook error (${res.status})`);
+      return;
     }
+
+    throw new AppError('UNSUPPORTED_CAPABILITY', `Unsupported notification channel type: ${type}`, 422);
   }
+}
+
+function parseHhMmMinutes(value: unknown): number | null {
+  if (typeof value !== 'string') return null;
+  const match = /^(\d{2}):(\d{2})$/.exec(value.trim());
+  if (!match) return null;
+  const hh = Number(match[1]);
+  const mm = Number(match[2]);
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return null;
+  return hh * 60 + mm;
+}
+
+export function isInQuietHours(
+  quietHours: { start?: string; end?: string; tz?: string } | null | undefined,
+  now: Date = new Date(),
+): boolean {
+  if (!quietHours) return false;
+  const startMin = parseHhMmMinutes(quietHours.start);
+  const endMin = parseHhMmMinutes(quietHours.end);
+  if (startMin === null || endMin === null || startMin === endMin) return false;
+
+  const tz = quietHours.tz?.trim() || 'UTC';
+  let currentMin: number;
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: tz,
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(now);
+    const hour = Number(parts.find((p) => p.type === 'hour')?.value);
+    const minute = Number(parts.find((p) => p.type === 'minute')?.value);
+    if (!Number.isInteger(hour) || !Number.isInteger(minute)) return false;
+    currentMin = hour * 60 + minute;
+  } catch {
+    return false;
+  }
+
+  if (startMin < endMin) {
+    return currentMin >= startMin && currentMin < endMin;
+  }
+  // Overnight quiet window (e.g. 23:00 -> 07:00)
+  return currentMin >= startMin || currentMin < endMin;
 }
 
 function payloadAccountId(payloadJson: string): string | null {
@@ -554,6 +650,10 @@ export class PersistentJobEngine {
       `SELECT id, job_type, scope_key, payload_json, attempts, max_attempts
        FROM jobs
        WHERE status IN ('pending', 'retry_scheduled') AND run_after <= ?
+         AND NOT EXISTS (
+           SELECT 1 FROM jobs AS active
+           WHERE active.scope_key = NULLIF(jobs.scope_key, '') AND active.status = 'running'
+         )
        ORDER BY priority - MAX(0, (unixepoch('now') - unixepoch(run_after)) / 15), created_at ASC
        LIMIT ?`,
       [now, maxJobs],

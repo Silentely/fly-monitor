@@ -105,6 +105,26 @@ export function setCachedResponse<T>(path: string, data: T): void {
   notifyCacheKey(path);
 }
 
+export function buildApiUrl(
+  basePath: string,
+  params?: Record<string, string | number | boolean | null | undefined>,
+): string {
+  if (!params) return basePath;
+  const entries = Object.entries(params)
+    .filter(([, value]) => value !== undefined && value !== null && value !== '')
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  if (entries.length === 0) return basePath;
+  const qs = new URLSearchParams();
+  for (const [key, value] of entries) {
+    qs.set(key, String(value));
+  }
+  return `${basePath}?${qs.toString()}`;
+}
+
+function matchesCachePrefix(key: string, prefix: string): boolean {
+  return key === prefix || key.startsWith(`${prefix}?`) || key.startsWith(`${prefix}/`);
+}
+
 export function clearApiCache(prefix?: string): void {
   cacheEpoch += 1;
   if (!prefix) {
@@ -114,10 +134,10 @@ export function clearApiCache(prefix?: string): void {
     return;
   }
   for (const key of responseCache.keys()) {
-    if (key.startsWith(prefix)) responseCache.delete(key);
+    if (matchesCachePrefix(key, prefix)) responseCache.delete(key);
   }
   for (const key of inFlightGets.keys()) {
-    if (key.startsWith(prefix)) inFlightGets.delete(key);
+    if (matchesCachePrefix(key, prefix)) inFlightGets.delete(key);
   }
   notifyAllCacheListeners(prefix);
 }
@@ -125,7 +145,13 @@ export function clearApiCache(prefix?: string): void {
 async function performFetch<T>(
   path: string,
   method: string,
-  options?: { body?: unknown; signal?: AbortSignal; skipCache?: boolean; expectedEpoch?: number },
+  options?: {
+    body?: unknown;
+    signal?: AbortSignal;
+    skipCache?: boolean;
+    expectedEpoch?: number;
+    invalidate?: string[] | 'all' | 'none';
+  },
 ): Promise<T> {
   const isGet = method === 'GET';
   const res = await fetch(path, {
@@ -157,7 +183,14 @@ async function performFetch<T>(
       setCachedResponse(path, json);
     }
   } else if (!isGet) {
-    clearApiCache();
+    const mode = options?.invalidate ?? 'all';
+    if (mode === 'all') {
+      clearApiCache();
+    } else if (Array.isArray(mode)) {
+      for (const prefix of mode) {
+        clearApiCache(prefix);
+      }
+    }
   }
 
   return json as T;
@@ -165,7 +198,13 @@ async function performFetch<T>(
 
 export async function apiRequest<T = unknown>(
   path: string,
-  options?: { method?: string; body?: unknown; signal?: AbortSignal; skipCache?: boolean },
+  options?: {
+    method?: string;
+    body?: unknown;
+    signal?: AbortSignal;
+    skipCache?: boolean;
+    invalidate?: string[] | 'all' | 'none';
+  },
 ): Promise<T> {
   const method = (options?.method ?? 'GET').toUpperCase();
   const isGet = method === 'GET';
@@ -306,4 +345,60 @@ export function formatRelativeTime(iso: string | null | undefined, locale: Local
   if (diffSec < 3600) return t(locale, 'relMinutesAgo', { n: Math.floor(diffSec / 60) });
   if (diffSec < 86400) return t(locale, 'relHoursAgo', { n: Math.floor(diffSec / 3600) });
   return t(locale, 'relDaysAgo', { n: Math.floor(diffSec / 86400) });
+}
+
+export const APPS_LIST_PAGE_SIZE = 100;
+export const APPS_LIST_FIRST_PAGE_URL = buildApiUrl('/api/v1/apps', { pageSize: APPS_LIST_PAGE_SIZE });
+
+export function getCachedAppsList<T>(): T[] {
+  return getCachedResponse<{ items: T[] }>(APPS_LIST_FIRST_PAGE_URL)?.items ?? [];
+}
+
+export async function fetchAllApps<T extends { id?: string; app_name?: string; account_id?: string }>(
+  options?: { signal?: AbortSignal; maxPages?: number },
+): Promise<{ items: T[]; total: number; truncated: boolean }> {
+  const maxPages = Math.max(1, options?.maxPages ?? 20);
+  const first = await apiRequest<{ items?: T[]; total?: number }>(APPS_LIST_FIRST_PAGE_URL, {
+    signal: options?.signal,
+  });
+  const firstItems = first.items ?? [];
+  const total = typeof first.total === 'number' ? first.total : firstItems.length;
+  if (total <= firstItems.length) {
+    return { items: firstItems, total, truncated: false };
+  }
+
+  const totalPages = Math.ceil(total / APPS_LIST_PAGE_SIZE);
+  const limitPages = Math.min(totalPages, maxPages);
+  const merged = [...firstItems];
+  for (let p = 2; p <= limitPages; p += 4) {
+    const batch: number[] = [];
+    for (let k = p; k < p + 4 && k <= limitPages; k++) {
+      batch.push(k);
+    }
+    const results = await Promise.all(
+      batch.map((page) =>
+        apiRequest<{ items?: T[] }>(
+          buildApiUrl('/api/v1/apps', { page, pageSize: APPS_LIST_PAGE_SIZE }),
+          { signal: options?.signal },
+        ),
+      ),
+    );
+    for (const r of results) {
+      merged.push(...(r.items ?? []));
+    }
+  }
+
+  const seen = new Set<string>();
+  const deduped: T[] = [];
+  for (const item of merged) {
+    const key = item.id ?? `${item.account_id ?? ''}:${item.app_name ?? ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(item);
+  }
+  return {
+    items: deduped,
+    total,
+    truncated: totalPages > limitPages || deduped.length < total,
+  };
 }

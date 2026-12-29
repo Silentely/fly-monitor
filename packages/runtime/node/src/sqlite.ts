@@ -1,12 +1,16 @@
-import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import { DatabaseSync, type SQLInputValue, type StatementSync } from 'node:sqlite';
 import { statSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { BatchStatement, DatabaseProvider } from '@fly-monitor/shared';
+
+const MAX_STATEMENT_CACHE = 64;
+const DDL_SQL_RE = /^\s*(?:ALTER|CREATE|DROP|PRAGMA|VACUUM)\b/i;
 
 export class NodeSqliteProvider implements DatabaseProvider {
   readonly dialect = 'sqlite' as const;
   private readonly db: DatabaseSync;
   private readonly filePath: string;
+  private readonly stmtCache = new Map<string, StatementSync>();
 
   constructor(filePath: string) {
     this.filePath = filePath;
@@ -34,29 +38,54 @@ export class NodeSqliteProvider implements DatabaseProvider {
     });
   }
 
-  async query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]> {
+  private getStatement(sql: string): StatementSync {
+    const cached = this.stmtCache.get(sql);
+    if (cached) {
+      this.stmtCache.delete(sql);
+      this.stmtCache.set(sql, cached);
+      return cached;
+    }
+    if (this.stmtCache.size >= MAX_STATEMENT_CACHE) {
+      const oldestKey = this.stmtCache.keys().next().value;
+      if (oldestKey !== undefined) this.stmtCache.delete(oldestKey);
+    }
     const stmt = this.db.prepare(sql);
+    this.stmtCache.set(sql, stmt);
+    return stmt;
+  }
+
+  async query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]> {
+    const stmt = this.getStatement(sql);
     return stmt.all(...this.toParams(params)) as T[];
   }
 
   async queryOne<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T | null> {
-    const stmt = this.db.prepare(sql);
+    const stmt = this.getStatement(sql);
     const row = stmt.get(...this.toParams(params));
     return (row as T | undefined) ?? null;
   }
 
   async execute(sql: string, params?: unknown[]): Promise<{ changes: number }> {
-    const stmt = this.db.prepare(sql);
+    if (DDL_SQL_RE.test(sql)) {
+      this.stmtCache.clear();
+      const res = this.db.prepare(sql).run(...this.toParams(params));
+      return { changes: Number(res.changes ?? 0) };
+    }
+    const stmt = this.getStatement(sql);
     const res = stmt.run(...this.toParams(params));
     return { changes: Number(res.changes ?? 0) };
   }
 
   async batch(statements: BatchStatement[]): Promise<void> {
     if (statements.length === 0) return;
+    const hasDdl = statements.some((s) => DDL_SQL_RE.test(s.sql));
+    if (hasDdl) {
+      this.stmtCache.clear();
+    }
     this.db.exec('BEGIN IMMEDIATE');
     try {
       for (const s of statements) {
-        const stmt = this.db.prepare(s.sql);
+        const stmt = hasDdl ? this.db.prepare(s.sql) : this.getStatement(s.sql);
         stmt.run(...this.toParams(s.params));
       }
       this.db.exec('COMMIT');
@@ -67,6 +96,7 @@ export class NodeSqliteProvider implements DatabaseProvider {
   }
 
   async execRaw(sql: string): Promise<void> {
+    this.stmtCache.clear();
     this.db.exec(sql);
   }
 
@@ -96,6 +126,14 @@ export class NodeSqliteProvider implements DatabaseProvider {
     };
   }
 
+  async maintenance(): Promise<void> {
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;');
+    } catch {
+      // Ignore transient busy during periodic maintenance
+    }
+  }
+
   checkpoint(): void {
     try {
       this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
@@ -105,6 +143,7 @@ export class NodeSqliteProvider implements DatabaseProvider {
   }
 
   async close(): Promise<void> {
+    this.stmtCache.clear();
     this.checkpoint();
     this.db.close();
   }

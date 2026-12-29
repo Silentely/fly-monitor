@@ -21,9 +21,27 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm run build && pnpm run typecheck && pnpm test
+      - name: Stage verified standalone build outputs
+        run: |
+          mkdir -p "$RUNNER_TEMP/verified-assets/app/apps/standalone" "$RUNNER_TEMP/verified-assets/app/web"
+          cp package.json pnpm-workspace.yaml pnpm-lock.yaml "$RUNNER_TEMP/verified-assets/app/"
+          tar --exclude=node_modules -cf - packages migrations | tar -xf - -C "$RUNNER_TEMP/verified-assets/app"
+          cp -a apps/standalone/package.json apps/standalone/dist "$RUNNER_TEMP/verified-assets/app/apps/standalone/"
+          cp -a web/dist "$RUNNER_TEMP/verified-assets/app/web/"
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
-      - run: docker build -t fly-monitor:release-test .
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: fly-monitor:release-test
+          build-contexts: verified-assets=${{ runner.temp }}/verified-assets
+          build-args: |
+            BUILT_ASSETS=verified-assets
+            GIT_COMMIT=${{ github.sha }}
+            BUILD_TIME=${{ github.event.head_commit.timestamp }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
       - run: bash scripts/smoke-runtime.sh docker fly-monitor:release-test
       - uses: docker/login-action@v3
         with:
@@ -43,7 +61,9 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
+          build-contexts: verified-assets=${{ runner.temp }}/verified-assets
           build-args: |
+            BUILT_ASSETS=verified-assets
             GIT_COMMIT=${{ github.sha }}
             BUILD_TIME=${{ github.event.head_commit.timestamp }}
           tags: ${{ steps.meta.outputs.tags }}

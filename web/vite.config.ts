@@ -59,6 +59,9 @@ export default defineConfig({
           if (/[\\/]node_modules[\\/]lucide-react[\\/]/.test(id)) {
             return 'icons';
           }
+          if (/[\\/]src[\\/]lib[\\/]i18n\.ts$/.test(id)) {
+            return 'i18n';
+          }
           return undefined;
         },
       },

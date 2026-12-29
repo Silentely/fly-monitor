@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Search, ArrowRight, RefreshCw, Sun, Moon, Languages, Play } from 'lucide-react';
-import { apiRequest, getCachedResponse } from '../../lib/api';
+import { apiRequest, fetchAllApps, getCachedAppsList, getCachedResponse } from '../../lib/api';
 import { t, type Locale } from '../../lib/i18n';
 import type { Theme } from '../../lib/theme';
 import { acquireBodyScrollLock, trapFocusOnTab } from './overlayUtils';
@@ -45,8 +45,9 @@ export function CommandPalette({
   const [query, setQuery] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
   const [apps, setApps] = useState<Array<{ app_name: string; account_id: string; org_slug: string }>>(
-    () => getCachedResponse<{ items: Array<{ app_name: string; account_id: string; org_slug: string }> }>('/api/v1/apps?q=')?.items ?? [],
+    () => getCachedAppsList<{ app_name: string; account_id: string; org_slug: string }>(),
   );
+  const [appsTruncation, setAppsTruncation] = useState<{ loaded: number; total: number } | null>(null);
   const [accounts, setAccounts] = useState<Array<{ id: string; name: string; status: string }>>(
     () => getCachedResponse<{ items: Array<{ id: string; name: string; status: string }> }>('/api/v1/accounts')?.items ?? [],
   );
@@ -81,7 +82,12 @@ export function CommandPalette({
 
     const controller = new AbortController();
     void Promise.all([
-      apiRequest<{ items: typeof apps }>('/api/v1/apps?q=', { signal: controller.signal }).then((r) => setApps(r.items ?? [])).catch(() => {}),
+      fetchAllApps<{ app_name: string; account_id: string; org_slug: string }>({ signal: controller.signal })
+        .then((r) => {
+          setApps(r.items ?? []);
+          setAppsTruncation(r.truncated ? { loaded: r.items.length, total: r.total } : null);
+        })
+        .catch(() => {}),
       apiRequest<{ items: typeof accounts }>('/api/v1/accounts', { signal: controller.signal }).then((r) => setAccounts(r.items ?? [])).catch(() => {}),
     ]);
 
@@ -229,6 +235,11 @@ export function CommandPalette({
           <span className="cmdk-kbd">Esc</span>
         </div>
         <div className="cmdk-list" role="listbox">
+          {appsTruncation && (
+            <div style={{ fontSize: 11, color: 'var(--text-muted)', padding: '6px 12px' }}>
+              {t(locale, 'appsListTruncatedNotice', appsTruncation)}
+            </div>
+          )}
           {filtered.length === 0 ? (
             <div className="empty-state" style={{ padding: '24px 12px' }}>
               {t(locale, 'cmdkEmpty')}

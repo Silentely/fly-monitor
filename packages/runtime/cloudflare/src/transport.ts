@@ -17,6 +17,7 @@ const TRUSTED_FIRST_PARTY_HOSTS = new Set([
   'api.machines.dev',
   'api.fly.io',
   'fly.io',
+  'registry.fly.io',
   'api.sprites.dev',
   'api.telegram.org',
 ]);

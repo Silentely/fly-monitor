@@ -21,7 +21,22 @@ RUN pnpm install --frozen-lockfile && pnpm run build
 
 FROM ${BUILT_ASSETS} AS assets
 
-# Production runtime image (lean, non-root, zero devDependencies/build tools)
+# Collect only runtime package manifests and built dist outputs (exclude src/, tsconfig, cloudflare runtime)
+FROM node:22-alpine AS prod-assets
+WORKDIR /stage
+COPY --from=assets /app/package.json /app/pnpm-workspace.yaml /app/pnpm-lock.yaml ./
+COPY --from=assets /app/apps/standalone/package.json ./apps/standalone/package.json
+COPY --from=assets /app/apps/standalone/dist ./apps/standalone/dist
+COPY --from=assets /app/web/dist ./web/dist
+COPY --from=assets /app/migrations ./migrations
+COPY --from=assets /app/packages ./tmp-packages
+RUN for pkg in core database security shared providers/fly runtime/node; do \
+      mkdir -p "/stage/packages/$pkg" && \
+      cp "/stage/tmp-packages/$pkg/package.json" "/stage/packages/$pkg/package.json" && \
+      cp -a "/stage/tmp-packages/$pkg/dist" "/stage/packages/$pkg/dist"; \
+    done && rm -rf /stage/tmp-packages
+
+# Production runtime image (lean, non-root, zero devDependencies/build tools/source files)
 FROM node:22-alpine AS runner
 WORKDIR /app
 
@@ -41,12 +56,7 @@ ENV NODE_ENV=production \
 
 RUN addgroup -S flymon && adduser -S flymon -G flymon && mkdir -p /data && chown -R flymon:flymon /data
 
-COPY --from=assets /app/package.json /app/pnpm-workspace.yaml /app/pnpm-lock.yaml ./
-COPY --from=assets /app/packages ./packages
-COPY --from=assets /app/apps/standalone/package.json ./apps/standalone/package.json
-COPY --from=assets /app/apps/standalone/dist ./apps/standalone/dist
-COPY --from=assets /app/web/dist ./web/dist
-COPY --from=assets /app/migrations ./migrations
+COPY --from=prod-assets /stage/ ./
 
 RUN corepack enable && corepack prepare pnpm@10.34.7 --activate \
     && pnpm install --prod --frozen-lockfile --filter @fly-monitor/standalone... \

@@ -29,6 +29,7 @@ export interface WorkerEnv {
 }
 
 const WORKER_BOOT_TIME = new Date().toISOString();
+const SHARED_TRANSPORT = new CloudflareAccountTransport();
 
 function createRuntimeFromEnv(env: WorkerEnv): RuntimeContext {
   const masterEncryptionKey = requireRuntimeSecret('MASTER_ENCRYPTION_KEY', env.MASTER_ENCRYPTION_KEY);
@@ -38,7 +39,7 @@ function createRuntimeFromEnv(env: WorkerEnv): RuntimeContext {
   const db = new CloudflareD1Provider(env.DB);
   const cache = env.CACHE ? new CloudflareKVCacheProvider(env.CACHE) : new NoopCacheProvider();
   const objectStorage = new CloudflareR2Provider(env.BACKUPS);
-  const transport = new CloudflareAccountTransport();
+  const transport = SHARED_TRANSPORT;
   const budget = CLOUDFLARE_DEFAULT_BUDGET;
   const capabilities = createCloudflareCapabilities({
     version: env.APP_VERSION?.trim() || '1.0.0',

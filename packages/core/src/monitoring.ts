@@ -15,6 +15,15 @@ const WINDOW_CONFIG: Record<MetricWindow, { durationSec: number; stepSec: number
 const MAX_SERIES = 20;
 const MAX_APPS_PER_METRICS_SYNC = 50;
 const APP_AGGREGATE_MACHINE_KEY = '*';
+const PROM_APP_NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/i;
+
+function validatePromAppName(appName: string): string {
+  const trimmed = appName.trim();
+  if (!PROM_APP_NAME_RE.test(trimmed)) {
+    throw new AppError('BAD_REQUEST', 'Invalid appName for metrics query', 400);
+  }
+  return trimmed;
+}
 
 export interface MetricsSyncResult {
   accountId: string;
@@ -50,9 +59,11 @@ export class MonitoringService {
     const endSec = Math.floor(Date.now() / 1000);
     const startSec = endSec - cfg.durationSec;
 
-    const appFilter = `app="${input.appName.replace(/"/g, '')}"`;
+    const safeAppName = validatePromAppName(input.appName);
+    const appFilter = `app="${safeAppName}"`;
+    // fly_instance_cpu is measured in centiseconds (0.01s ticks), so rate / active_cores yields 0-100% directly.
     const promqlMap: Record<typeof input.metric, string> = {
-      cpu: `avg by (region) (rate(fly_instance_cpu{${appFilter},mode!="idle"}[5m])) * 100`,
+      cpu: `avg by (region) (sum by (instance, region) (rate(fly_instance_cpu{${appFilter},mode!="idle"}[5m])) / on (instance, region) clamp_min(count by (instance, region) (fly_instance_cpu{${appFilter},mode="idle"}), 1))`,
       memory: `avg by (region) (fly_instance_memory_mem_total{${appFilter}} - fly_instance_memory_mem_available{${appFilter}}) / 1048576`,
       net_rx: `sum by (region) (rate(fly_instance_net_recv_bytes{${appFilter}}[5m]))`,
       net_tx: `sum by (region) (rate(fly_instance_net_sent_bytes{${appFilter}}[5m]))`,
@@ -64,7 +75,7 @@ export class MonitoringService {
       throw new AppError('BAD_REQUEST', `Unsupported metric "${String(input.metric)}"`, 400);
     }
 
-    const cacheKey = `prom:${input.orgSlug}:${input.appName}:${input.metric}:${input.window}`;
+    const cacheKey = `prom:${JSON.stringify([input.orgSlug, safeAppName, input.metric, input.window])}`;
     const cached = await this.runtime.cache.get<Record<string, unknown>>(cacheKey);
     if (cached) return { ...cached, cached: true };
 
@@ -125,12 +136,13 @@ export class MonitoringService {
       const errors: string[] = [];
 
       const querySpec: Array<{
-        key: 'cpuAvg' | 'cpuMax' | 'memAvg' | 'netRx' | 'netTx' | 'httpReq' | 'httpErr';
+        key: 'cpuAvg' | 'cpuMax' | 'memAvg' | 'memMax' | 'netRx' | 'netTx' | 'httpReq' | 'httpErr';
         promql: string;
       }> = [
-        { key: 'cpuAvg', promql: `avg by (app) (rate(fly_instance_cpu{mode!="idle"}[${range}])) * 100` },
-        { key: 'cpuMax', promql: `max by (app) (rate(fly_instance_cpu{mode!="idle"}[5m])) * 100` },
+        { key: 'cpuAvg', promql: `avg by (app) (sum by (app, instance) (rate(fly_instance_cpu{mode!="idle"}[${range}])) / on (app, instance) clamp_min(count by (app, instance) (fly_instance_cpu{mode="idle"}), 1))` },
+        { key: 'cpuMax', promql: `max by (app) (sum by (app, instance) (rate(fly_instance_cpu{mode!="idle"}[5m])) / on (app, instance) clamp_min(count by (app, instance) (fly_instance_cpu{mode="idle"}), 1))` },
         { key: 'memAvg', promql: `avg by (app) (fly_instance_memory_mem_total - fly_instance_memory_mem_available) / 1048576` },
+        { key: 'memMax', promql: `max by (app) (fly_instance_memory_mem_total - fly_instance_memory_mem_available) / 1048576` },
         { key: 'netRx', promql: `sum by (app) (increase(fly_instance_net_recv_bytes[${range}]))` },
         { key: 'netTx', promql: `sum by (app) (increase(fly_instance_net_sent_bytes[${range}]))` },
         { key: 'httpReq', promql: `sum by (app) (increase(fly_edge_http_responses_count[${range}]))` },
@@ -141,6 +153,7 @@ export class MonitoringService {
         cpuAvg: number | null;
         cpuMax: number | null;
         memAvg: number | null;
+        memMax: number | null;
         netRx: number;
         netTx: number;
         httpReq: number;
@@ -156,6 +169,7 @@ export class MonitoringService {
           cpuAvg: null,
           cpuMax: null,
           memAvg: null,
+          memMax: null,
           netRx: 0,
           netTx: 0,
           httpReq: 0,
@@ -196,6 +210,7 @@ export class MonitoringService {
             if (key === 'cpuAvg') bucket.cpuAvg = Number(Math.max(0, rawVal).toFixed(2));
             else if (key === 'cpuMax') bucket.cpuMax = Number(Math.max(0, rawVal).toFixed(2));
             else if (key === 'memAvg') bucket.memAvg = Number(Math.max(0, rawVal).toFixed(2));
+            else if (key === 'memMax') bucket.memMax = Number(Math.max(0, rawVal).toFixed(2));
             else if (key === 'netRx') bucket.netRx = Math.max(0, Math.round(rawVal));
             else if (key === 'netTx') bucket.netTx = Math.max(0, Math.round(rawVal));
             else if (key === 'httpReq') bucket.httpReq = Math.max(0, Math.round(rawVal));
@@ -237,7 +252,7 @@ export class MonitoringService {
           b.cpuAvg,
           b.cpuMax,
           b.memAvg,
-          b.memAvg,
+          b.memMax ?? b.memAvg,
           b.netRx,
           b.netTx,
           b.httpReq,
