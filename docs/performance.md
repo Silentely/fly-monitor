@@ -29,6 +29,20 @@ These sizes are from the recorded build on the measurement date above.
 
 A subsequent build with Vite 6.4.6 produced a main JavaScript chunk of 359.96 kB raw and 101.88 kB gzipped.
 
+Following the motion and interaction system integration (`motion`, `@number-flow/react`, `@dnd-kit/*`, `bezier-easing`), a Vite 6.4.6 build (`pnpm run build:web`, 2026-12-30) produced the following core assets (`dnd` and `number-flow` are loaded lazily with pages that use them rather than preloaded on the Auth screen):
+
+| Asset | Raw Size | Gzipped Size |
+|---|---:|---:|
+| `index.html` | 0.87 kB | 0.43 kB |
+| `index-*.css` | 27.37 kB | 5.84 kB |
+| `index-*.js` | 49.01 kB | 15.69 kB |
+| `number-flow-*.js` (lazy) | 17.88 kB | 5.97 kB |
+| `icons-*.js` | 24.04 kB | 5.26 kB |
+| `dnd-*.js` (lazy) | 49.57 kB | 16.39 kB |
+| `i18n-*.js` | 66.03 kB | 22.18 kB |
+| `motion-*.js` | 166.93 kB | 58.86 kB |
+| `react-*.js` | 223.22 kB | 69.24 kB |
+
 ## 3. Cloudflare Native & Remaining Unverified Items
 
 - **Verified**: TypeScript compilation (`apps/worker`), Web Standard Hono & Web Crypto compatibility, strict `PROXY_UNSUPPORTED` guard, D1 SQL schema compatibility, `wrangler.jsonc` Static Assets + D1 + Cron Triggers config.

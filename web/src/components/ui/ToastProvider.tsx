@@ -1,6 +1,8 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { AnimatePresence, motion } from 'motion/react';
 import { AlertCircle, AlertTriangle, CheckCircle2, Info, X } from 'lucide-react';
+import { CURVES, SPRING_LAYOUT } from '../../lib/motion';
 
 export type ToastVariant = 'success' | 'info' | 'warn' | 'error';
 
@@ -136,33 +138,39 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     <ToastContext.Provider value={api}>
       {children}
       {typeof document !== 'undefined' &&
-        items.length > 0 &&
         createPortal(
           <div className="toast-viewport" aria-live="polite" aria-relevant="additions removals">
-            {items.map((item) => (
-              <div
-                key={item.id}
-                className={`toast-item toast-${item.variant}`}
-                role={item.variant === 'error' ? 'alert' : 'status'}
-                onMouseEnter={() => pauseTimer(item.id)}
-                onMouseLeave={() => scheduleDismiss(item.id, Math.min(item.durationMs, 2500))}
-              >
-                <ToastIcon variant={item.variant} />
-                <div className="toast-content">
-                  {item.title && <div style={{ fontWeight: 600, marginBottom: 2 }}>{item.title}</div>}
-                  <div style={{ color: 'var(--text-primary)' }}>{item.message}</div>
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-icon"
-                  style={{ margin: '-4px -4px -4px 0', minWidth: 24, minHeight: 24, padding: 3 }}
-                  onClick={() => dismiss(item.id)}
-                  aria-label="Close notification"
+            <AnimatePresence mode="popLayout" initial={false}>
+              {items.map((item) => (
+                <motion.div
+                  key={item.id}
+                  layout
+                  className={`toast-item glass-overlay toast-${item.variant}`}
+                  role={item.variant === 'error' ? 'alert' : 'status'}
+                  initial={{ opacity: 0, y: 12, scale: 0.96 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, x: 24, scale: 0.96, transition: { duration: 0.14, ease: CURVES.exitFast } }}
+                  transition={{ layout: SPRING_LAYOUT, duration: 0.2, ease: CURVES.outQuart }}
+                  onMouseEnter={() => pauseTimer(item.id)}
+                  onMouseLeave={() => scheduleDismiss(item.id, Math.min(item.durationMs, 2500))}
                 >
-                  <X size={13} />
-                </button>
-              </div>
-            ))}
+                  <ToastIcon variant={item.variant} />
+                  <div className="toast-content">
+                    {item.title && <div style={{ fontWeight: 600, marginBottom: 2 }}>{item.title}</div>}
+                    <div style={{ color: 'var(--text-primary)' }}>{item.message}</div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-icon"
+                    style={{ margin: '-4px -4px -4px 0', minWidth: 24, minHeight: 24, padding: 3 }}
+                    onClick={() => dismiss(item.id)}
+                    aria-label="Close notification"
+                  >
+                    <X size={13} />
+                  </button>
+                </motion.div>
+              ))}
+            </AnimatePresence>
           </div>,
           document.body,
         )}

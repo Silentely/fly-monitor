@@ -8,3 +8,8 @@ export { Skeleton, TableSkeletonRows, KpiSkeleton, DrawerSkeleton } from './Skel
 export { StatusBadge } from './StatusBadge';
 export { ErrorBoundary } from './ErrorBoundary';
 export { CommandPalette, type CommandNavItem } from './CommandPalette';
+export { SpringSwitch, type SpringSwitchProps } from './SpringSwitch';
+export { StatefulButton, ThemeToggleIcon, type StatefulButtonProps, type StatefulButtonState } from './StatefulButton';
+export { AnimatedProgressBar } from './AnimatedProgressBar';
+export { RevealText } from './RevealText';
+export { AmbientGridBackground } from './AmbientGridBackground';

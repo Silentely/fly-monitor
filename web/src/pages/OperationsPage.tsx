@@ -1,10 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Play, Plus, Bell, Trash2, RefreshCw, Power, Send, Pencil } from 'lucide-react';
+import { LayoutGroup, motion } from 'motion/react';
+import { Play, Plus, Bell, Trash2, RefreshCw, Send, Pencil } from 'lucide-react';
 import { apiRequest, fetchAllApps, formatRelativeTime, getCachedAppsList, getCachedResponse } from '../lib/api';
 import { t, translateChannelType, translateRuleType, translateStatus, type Locale } from '../lib/i18n';
+import { SPRING_INDICATOR } from '../lib/motion';
 import { shortenDigestsInText } from '../components/apps/types';
 import { getSearchParam, updateSearchParams } from '../lib/router';
-import { StatusBadge, TableSkeletonRows, useConfirm, useToast } from '../components/ui';
+import {
+  SpringSwitch,
+  StatefulButton,
+  StatusBadge,
+  TableSkeletonRows,
+  useConfirm,
+  useToast,
+} from '../components/ui';
 import { AddChannelModal, QuickTelegramModal } from '../components/operations/ChannelModals';
 import { RuleFormModal, type RuleFormValues } from '../components/operations/RuleFormModal';
 import {
@@ -378,14 +387,15 @@ export function OperationsPage({ locale }: { locale: Locale }) {
           >
             <Bell size={14} /> {t(locale, 'opsTestNotifyBtn')}
           </button>
-          <button
-            type="button"
+          <StatefulButton
             className="btn"
             onClick={() => void runBatch()}
-            disabled={busyKey === 'run-batch'}
+            loading={busyKey === 'run-batch'}
+            idleIcon={<Play size={14} />}
+            loadingIcon={<Play size={14} className="icon-spin" />}
           >
-            <Play size={14} className={busyKey === 'run-batch' ? 'icon-spin' : ''} /> {t(locale, 'opsRunBatchBtn')}
-          </button>
+            {t(locale, 'opsRunBatchBtn')}
+          </StatefulButton>
           {tab === 'rules' && (
             <button
               type="button"
@@ -412,32 +422,58 @@ export function OperationsPage({ locale }: { locale: Locale }) {
         </div>
       )}
 
-      <div className="tabs">
-        <button
-          type="button"
-          className={`tab-btn ${tab === 'jobs' ? 'active' : ''}`}
-          aria-pressed={tab === 'jobs'}
-          onClick={() => switchTab('jobs')}
-        >
-          {t(locale, 'opsTabJobs', { count: jobs.length })}
-        </button>
-        <button
-          type="button"
-          className={`tab-btn ${tab === 'rules' ? 'active' : ''}`}
-          aria-pressed={tab === 'rules'}
-          onClick={() => switchTab('rules')}
-        >
-          {t(locale, 'opsTabRules', { count: rules.length })}
-        </button>
-        <button
-          type="button"
-          className={`tab-btn ${tab === 'notifications' ? 'active' : ''}`}
-          aria-pressed={tab === 'notifications'}
-          onClick={() => switchTab('notifications')}
-        >
-          {t(locale, 'opsTabChannels', { count: channels.length })}
-        </button>
-      </div>
+      <LayoutGroup id="ops-tabs">
+        <div className="tabs">
+          <button
+            type="button"
+            className={`tab-btn ${tab === 'jobs' ? 'active' : ''}`}
+            aria-pressed={tab === 'jobs'}
+            onClick={() => switchTab('jobs')}
+          >
+            <span>{t(locale, 'opsTabJobs', { count: jobs.length })}</span>
+            {tab === 'jobs' && (
+              <motion.span
+                layoutId="ops-tab-indicator"
+                className="tab-active-indicator"
+                transition={SPRING_INDICATOR}
+                aria-hidden="true"
+              />
+            )}
+          </button>
+          <button
+            type="button"
+            className={`tab-btn ${tab === 'rules' ? 'active' : ''}`}
+            aria-pressed={tab === 'rules'}
+            onClick={() => switchTab('rules')}
+          >
+            <span>{t(locale, 'opsTabRules', { count: rules.length })}</span>
+            {tab === 'rules' && (
+              <motion.span
+                layoutId="ops-tab-indicator"
+                className="tab-active-indicator"
+                transition={SPRING_INDICATOR}
+                aria-hidden="true"
+              />
+            )}
+          </button>
+          <button
+            type="button"
+            className={`tab-btn ${tab === 'notifications' ? 'active' : ''}`}
+            aria-pressed={tab === 'notifications'}
+            onClick={() => switchTab('notifications')}
+          >
+            <span>{t(locale, 'opsTabChannels', { count: channels.length })}</span>
+            {tab === 'notifications' && (
+              <motion.span
+                layoutId="ops-tab-indicator"
+                className="tab-active-indicator"
+                transition={SPRING_INDICATOR}
+                aria-hidden="true"
+              />
+            )}
+          </button>
+        </div>
+      </LayoutGroup>
 
       {tab === 'jobs' && (
         <div className="table-wrap">
@@ -583,16 +619,15 @@ export function OperationsPage({ locale }: { locale: Locale }) {
                           )}
                         </td>
                         <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                          <div style={{ display: 'inline-flex', gap: 6 }}>
-                            <button
-                              type="button"
-                              className="btn btn-sm"
+                          <div style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
+                            <SpringSwitch
+                              size="sm"
+                              checked={enabled}
                               disabled={busyKey === `toggle:${id}`}
-                              onClick={() => void toggleRuleEnabled(id, enabled)}
+                              onChange={() => void toggleRuleEnabled(id, enabled)}
+                              ariaLabel={t(locale, 'opsRuleToggleAria', { name: String(r.name) })}
                               title={enabled ? t(locale, 'opsImgDisableBtn') : t(locale, 'opsImgEnableBtn')}
-                            >
-                              <Power size={12} /> {enabled ? t(locale, 'opsImgDisableBtn') : t(locale, 'opsImgEnableBtn')}
-                            </button>
+                            />
                             <button
                               type="button"
                               className="btn btn-sm"

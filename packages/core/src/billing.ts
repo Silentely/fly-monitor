@@ -788,13 +788,19 @@ export class BillingService {
     return { synced, failed, total: results.length, results };
   }
 
-  async getBillingTotals(): Promise<{ usageCents: number; dueCents: number; creditBalanceCents: number }> {
+  async getBillingTotals(): Promise<{
+    usageCents: number | null;
+    dueCents: number | null;
+    creditBalanceCents: number | null;
+  }> {
     const row = await this.runtime.db.queryOne<{
+      available_count: number;
       usage_cents: number;
       due_cents: number;
       credit_balance_cents: number;
     }>(
       `SELECT
+         COALESCE(SUM(CASE WHEN bs.billed_by_parent = 0 AND bs.data_source != 'unavailable' THEN 1 ELSE 0 END), 0) AS available_count,
          COALESCE(SUM(CASE WHEN bs.billed_by_parent = 0 AND bs.data_source != 'unavailable' THEN bs.usage_cents ELSE 0 END), 0) AS usage_cents,
          COALESCE(SUM(CASE WHEN bs.billed_by_parent = 0 AND bs.data_source != 'unavailable' THEN bs.total_due_cents ELSE 0 END), 0) AS due_cents,
          COALESCE(SUM(CASE WHEN bs.billed_by_parent = 0 AND bs.data_source != 'unavailable' THEN bs.credit_balance_cents ELSE 0 END), 0) AS credit_balance_cents
@@ -807,6 +813,14 @@ export class BillingService {
          LIMIT 1
        )`,
     );
+    const availableCount = Number(row?.available_count ?? 0);
+    if (availableCount === 0) {
+      return {
+        usageCents: null,
+        dueCents: null,
+        creditBalanceCents: null,
+      };
+    }
     return {
       usageCents: Number(row?.usage_cents ?? 0),
       dueCents: Number(row?.due_cents ?? 0),
@@ -926,6 +940,7 @@ export class BillingService {
       accountsByOrg.set(link.organization_id, list);
     }
 
+    let availableOrgCount = 0;
     let totalUsageCents = 0;
     let totalDueCents = 0;
     let totalCreditBalanceCents = 0;
@@ -937,6 +952,7 @@ export class BillingService {
       const periodEnd = r.period_end ?? nextMonth;
 
       if (hasSnapshot && !r.billed_by_parent && dataSource !== 'unavailable') {
+        availableOrgCount += 1;
         totalUsageCents += r.usage_cents;
         totalDueCents += r.total_due_cents;
         totalCreditBalanceCents += r.credit_balance_cents;
@@ -987,11 +1003,18 @@ export class BillingService {
 
     return {
       policyVersion: '2026-12',
-      totals: {
-        usageCents: totalUsageCents,
-        dueCents: totalDueCents,
-        creditBalanceCents: totalCreditBalanceCents,
-      },
+      totals:
+        availableOrgCount === 0
+          ? {
+              usageCents: null,
+              dueCents: null,
+              creditBalanceCents: null,
+            }
+          : {
+              usageCents: totalUsageCents,
+              dueCents: totalDueCents,
+              creditBalanceCents: totalCreditBalanceCents,
+            },
       organizations,
       unlinkedAccounts: unlinkedAccounts.map((a) => ({
         id: a.id,

@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { AnimatePresence, LayoutGroup, motion } from 'motion/react';
 import { Search, ArrowRight, RefreshCw, Sun, Moon, Languages, Play } from 'lucide-react';
 import { apiRequest, fetchAllApps, getCachedAppsList, getCachedResponse } from '../../lib/api';
 import { t, type Locale } from '../../lib/i18n';
+import { CURVES, DURATIONS, SPRING_INDICATOR } from '../../lib/motion';
 import type { Theme } from '../../lib/theme';
 import { acquireBodyScrollLock, trapFocusOnTab } from './overlayUtils';
 
@@ -53,8 +55,38 @@ export function CommandPalette({
   );
   const inputRef = useRef<HTMLInputElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const unlockRef = useRef<(() => void) | null>(null);
+  const prevActiveRef = useRef<HTMLElement | null>(null);
+  const exitingRef = useRef(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+
+  const finalizeExit = () => {
+    const unlock = unlockRef.current;
+    unlockRef.current = null;
+    if (unlock) unlock();
+    const prev = prevActiveRef.current;
+    prevActiveRef.current = null;
+    exitingRef.current = false;
+    if (
+      prev &&
+      typeof prev.focus === 'function' &&
+      (document.activeElement === document.body ||
+        document.activeElement === null ||
+        panelRef.current?.contains(document.activeElement))
+    ) {
+      prev.focus();
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      const unlock = unlockRef.current;
+      unlockRef.current = null;
+      if (unlock) unlock();
+      prevActiveRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) {
@@ -62,8 +94,17 @@ export function CommandPalette({
       setActiveIdx(0);
       return;
     }
-    const prevActive = document.activeElement as HTMLElement | null;
-    const unlock = acquireBodyScrollLock();
+    exitingRef.current = false;
+    if (!unlockRef.current) {
+      prevActiveRef.current = document.activeElement as HTMLElement | null;
+      unlockRef.current = acquireBodyScrollLock();
+    }
+    const panel = panelRef.current;
+    if (panel) {
+      (panel as HTMLElement & { inert: boolean }).inert = false;
+      panel.setAttribute('aria-modal', 'true');
+      panel.setAttribute('data-state', 'open');
+    }
     const raf = window.requestAnimationFrame(() => inputRef.current?.focus());
 
     const onDocKeyDown = (e: KeyboardEvent) => {
@@ -78,6 +119,7 @@ export function CommandPalette({
       }
       trapFocusOnTab(e, panelRef.current);
     };
+
     document.addEventListener('keydown', onDocKeyDown, true);
 
     const controller = new AbortController();
@@ -95,9 +137,12 @@ export function CommandPalette({
       controller.abort();
       window.cancelAnimationFrame(raf);
       document.removeEventListener('keydown', onDocKeyDown, true);
-      unlock();
-      if (prevActive && typeof prevActive.focus === 'function') {
-        prevActive.focus();
+      exitingRef.current = true;
+      const curPanel = panelRef.current;
+      if (curPanel) {
+        (curPanel as HTMLElement & { inert: boolean }).inert = true;
+        curPanel.removeAttribute('aria-modal');
+        curPanel.setAttribute('data-state', 'closing');
       }
     };
   }, [open]);
@@ -176,7 +221,7 @@ export function CommandPalette({
     setActiveIdx(0);
   }, [query]);
 
-  if (!open || typeof document === 'undefined') return null;
+  if (typeof document === 'undefined') return null;
 
   const groupLabels: Record<PaletteEntry['group'], string> = {
     nav: t(locale, 'cmdkGroupPages'),
@@ -194,84 +239,114 @@ export function CommandPalette({
   };
 
   return createPortal(
-    <div
-      className="cmdk-backdrop"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+    <AnimatePresence
+      onExitComplete={() => {
+        if (!open && exitingRef.current) finalizeExit();
       }}
     >
-      <div
-        ref={panelRef}
-        className="cmdk-panel"
-        role="dialog"
-        aria-modal="true"
-        aria-label={t(locale, 'cmdkTitle')}
-        tabIndex={-1}
-        onKeyDown={(e) => {
-          if (e.key === 'Escape') {
-            e.preventDefault();
-            onClose();
-          } else if (e.key === 'ArrowDown') {
-            e.preventDefault();
-            setActiveIdx((i) => (filtered.length > 0 ? (i + 1) % filtered.length : 0));
-          } else if (e.key === 'ArrowUp') {
-            e.preventDefault();
-            setActiveIdx((i) => (filtered.length > 0 ? (i - 1 + filtered.length) % filtered.length : 0));
-          } else if (e.key === 'Enter') {
-            e.preventDefault();
-            execute(filtered[activeIdx]);
-          }
-        }}
-      >
-        <div className="cmdk-input-wrap">
-          <Search size={16} color="var(--text-muted)" />
-          <input
-            ref={inputRef}
-            className="cmdk-input"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder={t(locale, 'cmdkPlaceholder')}
-          />
-          <span className="cmdk-kbd">Esc</span>
-        </div>
-        <div className="cmdk-list" role="listbox">
-          {appsTruncation && (
-            <div style={{ fontSize: 11, color: 'var(--text-muted)', padding: '6px 12px' }}>
-              {t(locale, 'appsListTruncatedNotice', appsTruncation)}
+      {open && (
+        <motion.div
+          key="cmdk-backdrop"
+          className="cmdk-backdrop"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0, pointerEvents: 'none' }}
+          transition={{ duration: 0.14, ease: CURVES.outQuart }}
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) onClose();
+          }}
+        >
+          <motion.div
+            key="cmdk-panel"
+            ref={panelRef}
+            className="cmdk-panel glass-overlay"
+            role="dialog"
+            aria-modal="true"
+            data-state="open"
+            aria-label={t(locale, 'cmdkTitle')}
+            tabIndex={-1}
+            initial={{ opacity: 0, scale: 0.975, y: -8 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.98, y: -6, transition: { duration: DURATIONS.fast, ease: CURVES.exitFast } }}
+            transition={{ duration: DURATIONS.base, ease: CURVES.outExpo }}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                onClose();
+              } else if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setActiveIdx((i) => (filtered.length > 0 ? (i + 1) % filtered.length : 0));
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setActiveIdx((i) => (filtered.length > 0 ? (i - 1 + filtered.length) % filtered.length : 0));
+              } else if (e.key === 'Enter') {
+                e.preventDefault();
+                execute(filtered[activeIdx]);
+              }
+            }}
+          >
+            <div className="cmdk-input-wrap">
+              <Search size={16} color="var(--text-muted)" />
+              <input
+                ref={inputRef}
+                className="cmdk-input"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder={t(locale, 'cmdkPlaceholder')}
+              />
+              <span className="cmdk-kbd">Esc</span>
             </div>
-          )}
-          {filtered.length === 0 ? (
-            <div className="empty-state" style={{ padding: '24px 12px' }}>
-              {t(locale, 'cmdkEmpty')}
-            </div>
-          ) : (
-            filtered.map((entry, idx) => {
-              const showHeader = entry.group !== lastGroup;
-              lastGroup = entry.group;
-              return (
-                <React.Fragment key={entry.id}>
-                  {showHeader && <div className="cmdk-group">{groupLabels[entry.group]}</div>}
-                  <button
-                    type="button"
-                    role="option"
-                    aria-selected={idx === activeIdx}
-                    className={`cmdk-item ${idx === activeIdx ? 'active' : ''}`}
-                    onMouseEnter={() => setActiveIdx(idx)}
-                    onClick={() => execute(entry)}
-                  >
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
-                      {entry.icon}
-                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{entry.label}</span>
-                    </span>
-                    {entry.meta && <span className="cmdk-item-meta mono">{entry.meta}</span>}
-                  </button>
-                </React.Fragment>
-              );
-            })
-          )}
-        </div>
-      </div>
-    </div>,
+            <LayoutGroup id="cmdk-list">
+              <div className="cmdk-list" role="listbox">
+                {appsTruncation && (
+                  <div style={{ fontSize: 11, color: 'var(--text-muted)', padding: '6px 12px' }}>
+                    {t(locale, 'appsListTruncatedNotice', appsTruncation)}
+                  </div>
+                )}
+                {filtered.length === 0 ? (
+                  <div className="empty-state" style={{ padding: '24px 12px' }}>
+                    {t(locale, 'cmdkEmpty')}
+                  </div>
+                ) : (
+                  filtered.map((entry, idx) => {
+                    const showHeader = entry.group !== lastGroup;
+                    lastGroup = entry.group;
+                    const isActive = idx === activeIdx;
+                    return (
+                      <React.Fragment key={entry.id}>
+                        {showHeader && <div className="cmdk-group">{groupLabels[entry.group]}</div>}
+                        <button
+                          type="button"
+                          role="option"
+                          aria-selected={isActive}
+                          className={`cmdk-item ${isActive ? 'active' : ''}`}
+                          onMouseEnter={() => setActiveIdx(idx)}
+                          onClick={() => execute(entry)}
+                        >
+                          {isActive && (
+                            <motion.span
+                              layoutId="cmdk-active-pill"
+                              className="cmdk-active-pill"
+                              transition={SPRING_INDICATOR}
+                              aria-hidden="true"
+                            />
+                          )}
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
+                            {entry.icon}
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{entry.label}</span>
+                          </span>
+                          {entry.meta && <span className="cmdk-item-meta mono">{entry.meta}</span>}
+                        </button>
+                      </React.Fragment>
+                    );
+                  })
+                )}
+              </div>
+            </LayoutGroup>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>,
     document.body,
   );
 }

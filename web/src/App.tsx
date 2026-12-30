@@ -1,4 +1,5 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { AnimatePresence, LayoutGroup, motion } from 'motion/react';
 import {
   LayoutDashboard,
   Users,
@@ -10,8 +11,6 @@ import {
   Compass,
   ScrollText,
   Settings,
-  Sun,
-  Moon,
   Languages,
   Github,
   LogOut,
@@ -29,6 +28,7 @@ import {
 import { formatBuildTime, resolveDisplayBuildInfo } from './lib/buildInfo';
 import { GITHUB_REPO_URL } from './lib/constants';
 import { getInitialLocale, persistLocale, t, type Locale } from './lib/i18n';
+import { CURVES, DURATIONS, SPRING_INDICATOR } from './lib/motion';
 import { navigateTo, useRouteState, type TabKey } from './lib/router';
 import { applyTheme, getInitialTheme, persistTheme, type Theme } from './lib/theme';
 import {
@@ -36,6 +36,7 @@ import {
   ErrorBoundary,
   KpiSkeleton,
   StatusBadge,
+  ThemeToggleIcon,
   useToast,
   type CommandNavItem,
 } from './components/ui';
@@ -267,13 +268,20 @@ export function App() {
 
   return (
     <div className="app-shell">
-      {mobileOpen && (
-        <div
-          className="sidebar-backdrop"
-          aria-hidden="true"
-          onClick={() => setMobileOpen(false)}
-        />
-      )}
+      <AnimatePresence>
+        {mobileOpen && (
+          <motion.div
+            key="sidebar-backdrop"
+            className="sidebar-backdrop"
+            aria-hidden="true"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: DURATIONS.base, ease: CURVES.outQuart }}
+            onClick={() => setMobileOpen(false)}
+          />
+        )}
+      </AnimatePresence>
 
       <aside id="main-sidebar" className={`sidebar ${mobileOpen ? 'open' : ''}`}>
         <div className="brand">
@@ -291,35 +299,53 @@ export function App() {
           </button>
         </div>
 
-        <nav aria-label={t(locale, 'navInfra')}>
-          <div className="nav-section">{t(locale, 'navInfra')}</div>
-          {infraNav.map((item) => (
-            <button
-              key={item.key}
-              type="button"
-              className={`nav-btn ${tab === item.key ? 'active' : ''}`}
-              aria-current={tab === item.key ? 'page' : undefined}
-              onClick={() => navigate(item.key)}
-            >
-              {item.icon}
-              <span>{item.label}</span>
-            </button>
-          ))}
+        <LayoutGroup id="sidebar-nav">
+          <nav aria-label={t(locale, 'navInfra')}>
+            <div className="nav-section">{t(locale, 'navInfra')}</div>
+            {infraNav.map((item) => (
+              <button
+                key={item.key}
+                type="button"
+                className={`nav-btn ${tab === item.key ? 'active' : ''}`}
+                aria-current={tab === item.key ? 'page' : undefined}
+                onClick={() => navigate(item.key)}
+              >
+                {tab === item.key && (
+                  <motion.span
+                    layoutId="sidebar-active-pill"
+                    className="nav-active-pill"
+                    transition={SPRING_INDICATOR}
+                    aria-hidden="true"
+                  />
+                )}
+                {item.icon}
+                <span>{item.label}</span>
+              </button>
+            ))}
 
-          <div className="nav-section">{t(locale, 'navOps')}</div>
-          {opsNav.map((item) => (
-            <button
-              key={item.key}
-              type="button"
-              className={`nav-btn ${tab === item.key ? 'active' : ''}`}
-              aria-current={tab === item.key ? 'page' : undefined}
-              onClick={() => navigate(item.key)}
-            >
-              {item.icon}
-              <span>{item.label}</span>
-            </button>
-          ))}
-        </nav>
+            <div className="nav-section">{t(locale, 'navOps')}</div>
+            {opsNav.map((item) => (
+              <button
+                key={item.key}
+                type="button"
+                className={`nav-btn ${tab === item.key ? 'active' : ''}`}
+                aria-current={tab === item.key ? 'page' : undefined}
+                onClick={() => navigate(item.key)}
+              >
+                {tab === item.key && (
+                  <motion.span
+                    layoutId="sidebar-active-pill"
+                    className="nav-active-pill"
+                    transition={SPRING_INDICATOR}
+                    aria-hidden="true"
+                  />
+                )}
+                {item.icon}
+                <span>{item.label}</span>
+              </button>
+            ))}
+          </nav>
+        </LayoutGroup>
 
         <div
           style={{
@@ -355,7 +381,7 @@ export function App() {
       </aside>
 
       <div className="main-area">
-        <header className="topbar">
+        <header className="topbar glass-chrome">
           <div className="topbar-left">
             <button
               type="button"
@@ -373,17 +399,24 @@ export function App() {
           </div>
 
           <div className="topbar-right">
-            {runningJobsCount > 0 && (
-              <button
-                type="button"
-                className="btn btn-sm topbar-jobs-pill"
-                style={{ borderColor: 'rgba(56, 189, 248, 0.35)' }}
-                onClick={() => navigate('operations', { tab: 'jobs' })}
-              >
-                <span className="status-dot status-dot-pulse" style={{ color: 'var(--status-info)' }} />
-                <span>{t(locale, 'topbarRunningJobs', { count: runningJobsCount })}</span>
-              </button>
-            )}
+            <AnimatePresence initial={false}>
+              {runningJobsCount > 0 && (
+                <motion.button
+                  key="running-jobs-pill"
+                  type="button"
+                  className="btn btn-sm topbar-jobs-pill"
+                  style={{ borderColor: 'rgba(56, 189, 248, 0.35)' }}
+                  initial={{ opacity: 0, scale: 0.92, x: 6 }}
+                  animate={{ opacity: 1, scale: 1, x: 0 }}
+                  exit={{ opacity: 0, scale: 0.92, x: 6 }}
+                  transition={{ duration: DURATIONS.base, ease: CURVES.outQuart }}
+                  onClick={() => navigate('operations', { tab: 'jobs' })}
+                >
+                  <span className="status-dot status-dot-pulse" style={{ color: 'var(--status-info)' }} />
+                  <span>{t(locale, 'topbarRunningJobs', { count: runningJobsCount })}</span>
+                </motion.button>
+              )}
+            </AnimatePresence>
             <button
               type="button"
               className="cmdk-trigger"
@@ -421,7 +454,7 @@ export function App() {
               title={theme === 'dark' ? t(locale, 'switchToLight') : t(locale, 'switchToDark')}
               aria-label={t(locale, 'toggleTheme')}
             >
-              {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
+              <ThemeToggleIcon theme={theme} size={14} />
             </button>
             <span className="topbar-username" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{authState.username}</span>
             <button
@@ -439,18 +472,25 @@ export function App() {
 
         <main className="content">
           <ErrorBoundary key={tab} locale={locale} onBackHome={() => navigate('overview')}>
-            <Suspense fallback={<PageSuspenseFallback />}>
-              {tab === 'overview' && <OverviewPage locale={locale} onNavigate={navigate} />}
-              {tab === 'accounts' && <AccountsPage locale={locale} />}
-              {tab === 'apps' && <AppsPage locale={locale} />}
-              {tab === 'billing' && <BillingPage locale={locale} />}
-              {tab === 'monitoring' && <MonitoringPage locale={locale} />}
-              {tab === 'operations' && <OperationsPage locale={locale} />}
-              {tab === 'proxies' && <ProxiesPage locale={locale} runtime={authState.runtime} />}
-              {tab === 'explorer' && <ExplorerPage locale={locale} />}
-              {tab === 'system_logs' && <SystemLogsPage locale={locale} />}
-              {tab === 'diagnostics' && <DiagnosticsPage locale={locale} capabilities={capabilities} />}
-            </Suspense>
+            <motion.div
+              key={tab}
+              initial={{ opacity: 0, y: 5 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: DURATIONS.base, ease: CURVES.outQuart }}
+            >
+              <Suspense fallback={<PageSuspenseFallback />}>
+                {tab === 'overview' && <OverviewPage locale={locale} onNavigate={navigate} />}
+                {tab === 'accounts' && <AccountsPage locale={locale} />}
+                {tab === 'apps' && <AppsPage locale={locale} />}
+                {tab === 'billing' && <BillingPage locale={locale} />}
+                {tab === 'monitoring' && <MonitoringPage locale={locale} />}
+                {tab === 'operations' && <OperationsPage locale={locale} />}
+                {tab === 'proxies' && <ProxiesPage locale={locale} runtime={authState.runtime} />}
+                {tab === 'explorer' && <ExplorerPage locale={locale} />}
+                {tab === 'system_logs' && <SystemLogsPage locale={locale} />}
+                {tab === 'diagnostics' && <DiagnosticsPage locale={locale} capabilities={capabilities} />}
+              </Suspense>
+            </motion.div>
           </ErrorBoundary>
         </main>
       </div>

@@ -1,10 +1,20 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Download, RefreshCw, Trash2, Search, ChevronDown, ChevronRight } from 'lucide-react';
+import { AnimatePresence, LayoutGroup, motion } from 'motion/react';
+import { Download, RefreshCw, Trash2, Search, ChevronRight } from 'lucide-react';
 import { apiRequest, formatRelativeTime, getCachedResponse } from '../lib/api';
 import { useVisibilityPolling } from '../lib/useVisibilityPolling';
 import { t, type Locale } from '../lib/i18n';
+import { CURVES, DURATIONS, SPRING_INDICATOR } from '../lib/motion';
 import { getSearchParam, updateSearchParams } from '../lib/router';
-import { CopyButton, StatusBadge, TableSkeletonRows, useConfirm, useToast } from '../components/ui';
+import {
+  CopyButton,
+  SpringSwitch,
+  StatusBadge,
+  TableSkeletonRows,
+  useConfirm,
+  useToast,
+} from '../components/ui';
+import { MetricNumber } from '../components/ui/MetricNumber';
 
 interface SystemLogItem {
   id: string;
@@ -186,19 +196,12 @@ export function SystemLogsPage({ locale }: { locale: Locale }) {
       <div className="page-header">
         <h1 className="page-title">{t(locale, 'logsTitle')}</h1>
         <div className="page-actions">
-          <label
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 6,
-              fontSize: 12,
-              color: 'var(--text-secondary)',
-              cursor: 'pointer',
-            }}
-          >
-            <input type="checkbox" checked={autoRefresh} onChange={(e) => setAutoRefresh(e.target.checked)} />
-            {t(locale, 'logsAutoRefresh')}
-          </label>
+          <SpringSwitch
+            size="sm"
+            checked={autoRefresh}
+            onChange={setAutoRefresh}
+            label={t(locale, 'logsAutoRefresh')}
+          />
           <button type="button" className="btn" onClick={() => void load()} disabled={loading}>
             <RefreshCw size={14} className={loading ? 'icon-spin' : ''} /> {t(locale, 'refresh')}
           </button>
@@ -213,29 +216,41 @@ export function SystemLogsPage({ locale }: { locale: Locale }) {
 
       <form className="card" style={{ marginBottom: 16, padding: '12px 14px' }} onSubmit={handleSearchSubmit}>
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
-          <div className="segmented-filters" role="group" aria-label={t(locale, 'logsColLevel')}>
-            {(
-              [
-                { key: 'all', label: t(locale, 'logsLevelAll'), count: counts.error + counts.warn + counts.info + counts.debug, dotColor: undefined },
-                { key: 'error', label: t(locale, 'logsLevelError'), count: counts.error, dotColor: counts.error > 0 ? 'var(--status-err)' : undefined },
-                { key: 'warn', label: t(locale, 'logsLevelWarn'), count: counts.warn, dotColor: counts.warn > 0 ? 'var(--status-warn)' : undefined },
-                { key: 'info', label: t(locale, 'logsLevelInfo'), count: counts.info, dotColor: undefined },
-                { key: 'debug', label: t(locale, 'logsLevelDebug'), count: counts.debug, dotColor: undefined },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.key}
-                type="button"
-                className={`segmented-btn ${level === opt.key ? 'active' : ''}`}
-                aria-pressed={level === opt.key}
-                onClick={() => applyLevel(opt.key)}
-              >
-                {opt.dotColor && <span className="status-dot" style={{ color: opt.dotColor }} aria-hidden="true" />}
-                <span>{opt.label}</span>
-                <span className="segmented-count mono">{opt.count}</span>
-              </button>
-            ))}
-          </div>
+          <LayoutGroup id="log-level-filter">
+            <div className="segmented-filters" role="group" aria-label={t(locale, 'logsColLevel')}>
+              {(
+                [
+                  { key: 'all', label: t(locale, 'logsLevelAll'), count: counts.error + counts.warn + counts.info + counts.debug, dotColor: undefined },
+                  { key: 'error', label: t(locale, 'logsLevelError'), count: counts.error, dotColor: counts.error > 0 ? 'var(--status-err)' : undefined },
+                  { key: 'warn', label: t(locale, 'logsLevelWarn'), count: counts.warn, dotColor: counts.warn > 0 ? 'var(--status-warn)' : undefined },
+                  { key: 'info', label: t(locale, 'logsLevelInfo'), count: counts.info, dotColor: undefined },
+                  { key: 'debug', label: t(locale, 'logsLevelDebug'), count: counts.debug, dotColor: undefined },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  className={`segmented-btn ${level === opt.key ? 'active' : ''}`}
+                  aria-pressed={level === opt.key}
+                  onClick={() => applyLevel(opt.key)}
+                >
+                  {level === opt.key && (
+                    <motion.span
+                      layoutId="log-level-pill"
+                      className="segmented-active-pill"
+                      transition={SPRING_INDICATOR}
+                      aria-hidden="true"
+                    />
+                  )}
+                  {opt.dotColor && <span className="status-dot" style={{ color: opt.dotColor }} aria-hidden="true" />}
+                  <span>{opt.label}</span>
+                  <span className="segmented-count mono">
+                    <MetricNumber value={opt.count} />
+                  </span>
+                </button>
+              ))}
+            </div>
+          </LayoutGroup>
 
           <select
             className="select"
@@ -311,7 +326,15 @@ export function SystemLogsPage({ locale }: { locale: Locale }) {
                       onClick={() => hasDetails && toggleExpand(log.id)}
                     >
                       <td style={{ color: 'var(--text-muted)' }}>
-                        {hasDetails ? isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} /> : null}
+                        {hasDetails ? (
+                          <motion.span
+                            animate={{ rotate: isExpanded ? 90 : 0 }}
+                            transition={{ duration: 0.16, ease: CURVES.outQuart }}
+                            style={{ display: 'inline-flex', alignItems: 'center' }}
+                          >
+                            <ChevronRight size={14} />
+                          </motion.span>
+                        ) : null}
                       </td>
                       <td style={{ whiteSpace: 'nowrap', fontSize: 12 }} title={log.createdAt}>
                         <div>{formatRelativeTime(log.createdAt, locale)}</div>
@@ -332,43 +355,55 @@ export function SystemLogsPage({ locale }: { locale: Locale }) {
                       </td>
                       <td style={{ fontSize: 13, wordBreak: 'break-word' }}>{log.message}</td>
                     </tr>
-                    {isExpanded && hasDetails && (
-                      <tr>
-                        <td colSpan={6} style={{ background: 'var(--bg-elevated)', padding: '10px 14px' }}>
-                          <div
-                            style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'space-between',
-                              marginBottom: 6,
-                            }}
-                          >
-                            <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-muted)' }}>
-                              {t(locale, 'logsDetailsLabel')}
-                            </span>
-                            <CopyButton
-                              value={detailsText}
-                              label={t(locale, 'copy')}
-                              copiedLabel={t(locale, 'copied')}
-                              toastMessage={t(locale, 'copyDone')}
-                            />
-                          </div>
-                          <pre
-                            className="mono"
-                            style={{
-                              margin: 0,
-                              fontSize: 12,
-                              whiteSpace: 'pre-wrap',
-                              wordBreak: 'break-all',
-                              maxHeight: 260,
-                              overflow: 'auto',
-                            }}
-                          >
-                            {detailsText}
-                          </pre>
-                        </td>
-                      </tr>
-                    )}
+                    <AnimatePresence initial={false}>
+                      {isExpanded && hasDetails && (
+                        <tr>
+                          <td colSpan={6} style={{ background: 'var(--bg-elevated)', padding: 0 }}>
+                            <motion.div
+                              initial={{ opacity: 0, height: 0 }}
+                              animate={{ opacity: 1, height: 'auto' }}
+                              exit={{ opacity: 0, height: 0 }}
+                              transition={{ duration: DURATIONS.enter, ease: CURVES.outQuart }}
+                              style={{ overflow: 'hidden' }}
+                            >
+                              <div style={{ padding: '10px 14px' }}>
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'space-between',
+                                    marginBottom: 6,
+                                  }}
+                                >
+                                  <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-muted)' }}>
+                                    {t(locale, 'logsDetailsLabel')}
+                                  </span>
+                                  <CopyButton
+                                    value={detailsText}
+                                    label={t(locale, 'copy')}
+                                    copiedLabel={t(locale, 'copied')}
+                                    toastMessage={t(locale, 'copyDone')}
+                                  />
+                                </div>
+                                <pre
+                                  className="mono"
+                                  style={{
+                                    margin: 0,
+                                    fontSize: 12,
+                                    whiteSpace: 'pre-wrap',
+                                    wordBreak: 'break-all',
+                                    maxHeight: 260,
+                                    overflow: 'auto',
+                                  }}
+                                >
+                                  {detailsText}
+                                </pre>
+                              </div>
+                            </motion.div>
+                          </td>
+                        </tr>
+                      )}
+                    </AnimatePresence>
                   </React.Fragment>
                 );
               })

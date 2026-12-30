@@ -2,11 +2,20 @@ import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { RefreshCw, Plus, ExternalLink, Trash2 } from 'lucide-react';
 import { apiRequest, formatRelativeTime, formatUsd, getCachedResponse } from '../lib/api';
 import { t, translateProtectionMode, translateStatus, type Locale } from '../lib/i18n';
-import { Modal, StatusBadge, TableSkeletonRows, useConfirm, useToast } from '../components/ui';
+import {
+  AnimatedProgressBar,
+  Modal,
+  StatefulButton,
+  StatusBadge,
+  TableSkeletonRows,
+  useConfirm,
+  useToast,
+} from '../components/ui';
+import { MetricNumber, NumberFlowGroup, UsdNumber } from '../components/ui/MetricNumber';
 
 interface BillingOverview {
   policyVersion: string;
-  totals: { usageCents: number; dueCents: number; creditBalanceCents: number };
+  totals: { usageCents: number | null; dueCents: number | null; creditBalanceCents: number | null };
   organizations: Array<{
     id: string;
     organizationId?: string;
@@ -234,31 +243,43 @@ export function BillingPage({ locale }: { locale: Locale }) {
           )}
         </div>
         <div className="page-actions">
-          <button type="button" className="btn" onClick={() => void syncAll()} disabled={busyKey === 'sync:all'}>
-            <RefreshCw size={14} className={busyKey === 'sync:all' ? 'icon-spin' : ''} /> {t(locale, 'billingSyncAllBtn')}
-          </button>
+          <StatefulButton
+            className="btn"
+            onClick={() => void syncAll()}
+            loading={busyKey === 'sync:all'}
+            idleIcon={<RefreshCw size={14} />}
+            loadingIcon={<RefreshCw size={14} className="icon-spin" />}
+          >
+            {t(locale, 'billingSyncAllBtn')}
+          </StatefulButton>
           <button type="button" className="btn btn-primary" onClick={openBudgetModal}>
             <Plus size={14} /> {t(locale, 'billingAddBudgetBtn')}
           </button>
         </div>
       </div>
 
-      <div className="kpi-grid">
-        <div className="card">
-          <div className="kpi-label">{t(locale, 'billingTotalUsage')}</div>
-          <div className="kpi-value mono">{formatUsd(data?.totals.usageCents)}</div>
-        </div>
-        <div className="card">
-          <div className="kpi-label">{t(locale, 'billingCurrentDue')}</div>
-          <div className="kpi-value mono">{formatUsd(data?.totals.dueCents)}</div>
-        </div>
-        <div className="card">
-          <div className="kpi-label">{t(locale, 'billingAvailableCredits')}</div>
-          <div className="kpi-value mono" style={{ color: 'var(--status-ok)' }}>
-            {formatUsd(data?.totals.creditBalanceCents)}
+      <NumberFlowGroup>
+        <div className="kpi-grid">
+          <div className="card">
+            <div className="kpi-label">{t(locale, 'billingTotalUsage')}</div>
+            <div className="kpi-value">
+              <UsdNumber cents={data?.totals.usageCents} />
+            </div>
+          </div>
+          <div className="card">
+            <div className="kpi-label">{t(locale, 'billingCurrentDue')}</div>
+            <div className="kpi-value">
+              <UsdNumber cents={data?.totals.dueCents} />
+            </div>
+          </div>
+          <div className="card">
+            <div className="kpi-label">{t(locale, 'billingAvailableCredits')}</div>
+            <div className="kpi-value" style={{ color: 'var(--status-ok)' }}>
+              <UsdNumber cents={data?.totals.creditBalanceCents} />
+            </div>
           </div>
         </div>
-      </div>
+      </NumberFlowGroup>
 
       <div className="table-wrap" style={{ marginBottom: 18 }}>
         <table>
@@ -517,18 +538,22 @@ export function BillingPage({ locale }: { locale: Locale }) {
                       <td style={{ minWidth: 160 }}>
                         {limitCents > 0 ? (
                           <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                            <div className="progress-bar">
-                              <div
-                                className={`progress-fill ${barTone}`}
-                                style={{ width: `${Math.min(100, pct)}%` }}
-                              />
-                            </div>
-                            <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                              {t(locale, 'billingBudgetUsedPct', {
-                                used: formatUsd(usedCents),
-                                limit: formatUsd(limitCents),
-                                pct,
-                              })}
+                            <AnimatedProgressBar value={pct} tone={barTone} ariaLabel={b.name} />
+                            <div
+                              className="mono"
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: 8,
+                                fontSize: 11,
+                                color: 'var(--text-muted)',
+                              }}
+                            >
+                              <span>
+                                {formatUsd(usedCents)} / {formatUsd(limitCents)}
+                              </span>
+                              <MetricNumber value={pct} suffix="%" style={{ fontWeight: 600 }} />
                             </div>
                           </div>
                         ) : (

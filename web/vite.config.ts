@@ -59,6 +59,15 @@ export default defineConfig({
           if (/[\\/]node_modules[\\/]lucide-react[\\/]/.test(id)) {
             return 'icons';
           }
+          if (/[\\/]node_modules[\\/](motion|motion-dom|motion-utils|framer-motion)[\\/]/.test(id)) {
+            return 'motion';
+          }
+          if (/[\\/]node_modules[\\/]@dnd-kit[\\/]/.test(id)) {
+            return 'dnd';
+          }
+          if (/[\\/]node_modules[\\/](@number-flow|number-flow)[\\/]/.test(id)) {
+            return 'number-flow';
+          }
           if (/[\\/]src[\\/]lib[\\/]i18n\.ts$/.test(id)) {
             return 'i18n';
           }

@@ -3,7 +3,7 @@ import { Activity, RefreshCw } from 'lucide-react';
 import { apiRequest, fetchAllApps, formatBytes, getCachedAppsList, getCachedResponse } from '../lib/api';
 import { t, translateKnownBackendText, type Locale } from '../lib/i18n';
 import { MiniChart } from '../components/MiniChart';
-import { useToast } from '../components/ui';
+import { StatefulButton, useToast } from '../components/ui';
 
 interface AppOpt {
   app_name: string;
@@ -171,9 +171,16 @@ export function MonitoringPage({ locale }: { locale: Locale }) {
             </select>
           </div>
           <div>
-            <button type="button" className="btn btn-primary" onClick={() => void runQuery()} disabled={!selected || querying}>
-              <RefreshCw size={14} className={querying ? 'icon-spin' : ''} /> {t(locale, 'monitoringQueryBtn')}
-            </button>
+            <StatefulButton
+              className="btn btn-primary"
+              onClick={() => void runQuery()}
+              disabled={!selected}
+              loading={querying}
+              idleIcon={<RefreshCw size={14} />}
+              loadingIcon={<RefreshCw size={14} className="icon-spin" />}
+            >
+              {t(locale, 'monitoringQueryBtn')}
+            </StatefulButton>
           </div>
         </div>
 

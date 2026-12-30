@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { RefreshCw, Search } from 'lucide-react';
 import { t, type Locale } from '../../lib/i18n';
 import { useVisibilityPolling } from '../../lib/useVisibilityPolling';
-import { CopyButton } from '../ui';
+import { CopyButton, SpringSwitch } from '../ui';
 import type { LogEntry } from './types';
 
 export function AppLogsTab({
@@ -70,10 +70,12 @@ export function AppLogsTab({
               {t(locale, 'appsLogsLoadMoreBtn')}
             </button>
           )}
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: 'var(--text-secondary)', cursor: 'pointer' }}>
-            <input type="checkbox" checked={autoPoll} onChange={(e) => setAutoPoll(e.target.checked)} />
-            <span>{t(locale, 'appsLogsAutoPoll')}</span>
-          </label>
+          <SpringSwitch
+            size="sm"
+            checked={autoPoll}
+            onChange={setAutoPoll}
+            label={t(locale, 'appsLogsAutoPoll')}
+          />
         </div>
 
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>

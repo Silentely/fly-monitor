@@ -58,3 +58,29 @@ Compact 2-group left rail navigation (collapsible on mobile `< 900px`):
 - Full keyboard navigation and visible focus rings (`2px solid var(--accent)`).
 - Zero heavy chart dependencies: custom lightweight SVG area/sparkline charts.
 - Bounded log buffer rendering and automatic cleanup on unmount.
+
+## 6. Motion & Easing System
+
+All motion uses a single source of truth defined in `web/src/lib/motion.ts` (`bezier-easing`) and mirrored as CSS custom properties in `web/src/styles/theme.css`.
+
+### Easing Curves & Springs
+
+| Token | Curve / Physics | Primary Usage |
+|---|---|---|
+| `--ease-out-expo` | `cubic-bezier(0.16, 1, 0.3, 1)` | Modal/Drawer/CommandPalette enter, progress fill, MiniChart SVG draw |
+| `--ease-out-quart` | `cubic-bezier(0.22, 1, 0.36, 1)` | Dropdown/Toast enter, dnd-kit card reflow, NumberFlow transform, RevealText, route transition |
+| `--ease-in-out-cubic` | `cubic-bezier(0.65, 0, 0.35, 1)` | Reversible transitions and subtle progress shimmer |
+| `--ease-snappy` | `cubic-bezier(0.2, 0.8, 0.2, 1)` | Buttons, CopyButton icon swap, hover border/background states |
+| `--ease-exit-fast` | `cubic-bezier(0.4, 0, 1, 1)` | Fast exits for all overlays (100–160ms, always shorter than enter) |
+| `SPRING_INDICATOR` | `stiffness: 460, damping: 34, mass: 0.8` | Shared `layoutId` pills & tab underlines |
+| `SPRING_SWITCH` | `stiffness: 420, damping: 30, mass: 0.75` | SpringSwitch pressed stretch & glide |
+| `SPRING_PRESS` | `stiffness: 550, damping: 30, restSpeed: 10` | StatefulButton & CopyButton press recoil (`scale: 0.97`) |
+| `SPRING_LAYOUT` | `stiffness: 380, damping: 32, mass: 0.85` | Toast queue reflow |
+
+### Restraint & Liquid Glass Scope
+
+- **Surfaces vs. Chrome**: Data tables, KPI cards, and forms remain opaque for maximum scan speed and contrast (`>= 4.5:1`). Translucent frosted glass (`.glass-chrome`, `.glass-overlay`, `.glass-auth-card`) with subtle 1px specular top highlights is reserved strictly for sticky top chrome, Command Palette, Toasts, and the Auth card.
+- **Ambient Backdrop**: Low-speed animated dot grid (`AmbientGridBackground`) appears strictly on the Auth screen and pauses automatically under `prefers-reduced-motion`.
+- **Direct Manipulation**: Overview KPI cards support drag-to-reorder via `@dnd-kit/sortable` with `localStorage` persistence and an explicit reset control when reordered.
+- **Reduced Motion**: Global `<MotionConfig reducedMotion="user">`, `useReducedMotion()` guards in `CircularProgressRing`, `AnimatedProgressBar`, and `OverviewPage` (`DragOverlay` / `useSortable`), NumberFlow `respectMotionPreference`, `prefersReducedMotion()` guards in `MiniChart` and `RevealText`, and CSS `@media (prefers-reduced-motion: reduce)` ensure instant settlement when requested. Subtle non-spatial opacity crossfades may complete quickly.
+- **Unavailable Financial Metrics**: `UsdNumber` and `MetricNumber` render `—` for `null`/`undefined`/non-finite values, never `$0.00`.

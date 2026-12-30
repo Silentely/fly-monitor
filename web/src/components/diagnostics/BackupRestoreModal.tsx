@@ -8,7 +8,8 @@ import {
   type BackupRestoreProgress,
 } from '../../lib/backup';
 import { t, type Locale } from '../../lib/i18n';
-import { Modal, useToast } from '../ui';
+import { AnimatedProgressBar, Modal, useToast } from '../ui';
+import { MetricNumber } from '../ui/MetricNumber';
 
 export function BackupRestoreModal({
   open,
@@ -169,10 +170,13 @@ export function BackupRestoreModal({
 
         {restoring && progress && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{stageLabel}</div>
-            <div className="progress-bar">
-              <div className="progress-fill" style={{ width: `${progressPct}%` }} />
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 12, color: 'var(--text-secondary)' }}>
+              <span>{stageLabel}</span>
+              <span className="mono" style={{ fontWeight: 600 }}>
+                <MetricNumber value={progressPct} suffix="%" />
+              </span>
             </div>
+            <AnimatedProgressBar value={progressPct} active ariaLabel={stageLabel} />
           </div>
         )}
 

@@ -1,9 +1,9 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { Loader2, Search, Send } from 'lucide-react';
+import { Search, Send } from 'lucide-react';
 import { apiRequest, fetchAllApps, getCachedAppsList, getCachedResponse } from '../lib/api';
 import { buildPathParamsRecord, extractPathParamNames } from '../lib/explorerParams';
 import { t, translateStatus, type Locale } from '../lib/i18n';
-import { CopyButton, StatusBadge, useConfirm, useToast } from '../components/ui';
+import { CopyButton, StatefulButton, StatusBadge, useConfirm, useToast } from '../components/ui';
 
 interface CatalogItem {
   id: string;
@@ -300,15 +300,15 @@ export function ExplorerPage({ locale }: { locale: Locale }) {
               </div>
             )}
 
-            <button
-              type="button"
+            <StatefulButton
               className="btn btn-primary"
               onClick={() => void execute()}
-              disabled={!accountId || !spec || executing}
+              disabled={!accountId || !spec}
+              loading={executing}
+              idleIcon={<Send size={14} />}
             >
-              {executing ? <Loader2 size={14} className="icon-spin" /> : <Send size={14} />}
               {executing ? t(locale, 'submitting') : t(locale, 'explorerExecuteBtn')}
-            </button>
+            </StatefulButton>
             <p style={{ fontSize: 12, color: 'var(--text-secondary)', margin: 0 }}>
               {t(locale, 'explorerSubtitle')}
             </p>

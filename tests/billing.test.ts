@@ -444,4 +444,94 @@ describe('Billing usage sync', () => {
       await db.close();
     }
   });
+
+  it('returns null billing totals when no official/cached snapshot is available, and numeric 0 for real zero spend', async () => {
+    const db = new NodeSqliteProvider(':memory:');
+    let statusCode = 403;
+    let payload: Record<string, unknown> = { error: 'forbidden' };
+    try {
+      await runMigrations(db);
+      const runtime: RuntimeContext = {
+        db,
+        transport: {
+          supportedProtocols: ['direct'],
+          async request(req) {
+            if (new URL(req.url).pathname.endsWith('/usage')) {
+              return { status: 200, statusText: 'OK', headers: {}, bodyText: JSON.stringify({ usage: [] }), latencyMs: 1 };
+            }
+            return {
+              status: statusCode,
+              statusText: statusCode === 200 ? 'OK' : 'Forbidden',
+              headers: {},
+              bodyText: JSON.stringify(payload),
+              latencyMs: 1,
+            };
+          },
+          async testProxy() {
+            return { ok: true, latencyMs: 1 };
+          },
+        },
+        cache: new BoundedMemoryCache(10, 4096),
+        capabilities: createNodeCapabilities({ version: 'test', gitCommit: 'test', buildTime: 'now', flyctlVersion: null }),
+        budget: DOCKER_DEFAULT_BUDGET,
+        masterEncryptionKey: 'test-billing-master-key-32-chars!',
+        sessionSecret: 'test-billing-session-key-32-chars!',
+        async getDiagnostics() {
+          throw new Error('Diagnostics are unused by billing sync');
+        },
+      };
+
+      const accounts = new AccountService(runtime);
+      const billing = new BillingService(runtime, accounts, new ResourceBudgetManager(runtime.budget));
+
+      // 1. No accounts / snapshots yet -> null (never $0.00)
+      expect(await billing.getBillingTotals()).toEqual({
+        usageCents: null,
+        dueCents: null,
+        creditBalanceCents: null,
+      });
+      expect((await billing.getBillingOverview()).totals).toEqual({
+        usageCents: null,
+        dueCents: null,
+        creditBalanceCents: null,
+      });
+
+      // 2. All orgs unavailable -> still null
+      const { id } = await accounts.createAccount({ name: 'Unavail', token: 'tok-unavail', orgSlug: 'unavail-org' });
+      await billing.syncOrganizationBilling(id, 'unavail-org');
+      expect(await billing.getBillingTotals()).toEqual({
+        usageCents: null,
+        dueCents: null,
+        creditBalanceCents: null,
+      });
+      expect((await billing.getBillingOverview()).totals).toEqual({
+        usageCents: null,
+        dueCents: null,
+        creditBalanceCents: null,
+      });
+
+      // 3. Partial availability with genuine official $0.00 -> numeric 0
+      statusCode = 200;
+      payload = {
+        plan: 'Free',
+        billed_by_parent: false,
+        period: { start: '2026-12-01T00:00:00.000Z', end: '2027-01-01T00:00:00.000Z', usage_cents: 0, credit_used_cents: 0, total_cents: 0 },
+        credits: [],
+      };
+      const { id: zeroId } = await accounts.createAccount({ name: 'Zero', token: 'tok-zero', orgSlug: 'zero-org' });
+      await billing.syncOrganizationBilling(zeroId, 'zero-org');
+      expect(await billing.getBillingTotals()).toEqual({
+        usageCents: 0,
+        dueCents: 0,
+        creditBalanceCents: 0,
+      });
+      expect((await billing.getBillingOverview()).totals).toEqual({
+        usageCents: 0,
+        dueCents: 0,
+        creditBalanceCents: 0,
+      });
+    } finally {
+      await db.close();
+    }
+  });
 });

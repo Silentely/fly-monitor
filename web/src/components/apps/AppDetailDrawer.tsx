@@ -1,6 +1,8 @@
 import React from 'react';
+import { LayoutGroup, motion } from 'motion/react';
 import { ExternalLink, Globe, RefreshCw, Rocket, Terminal, Trash2 } from 'lucide-react';
 import { t, translateStatus, type Locale } from '../../lib/i18n';
+import { CURVES, DURATIONS, SPRING_INDICATOR } from '../../lib/motion';
 import { Drawer, DrawerSkeleton } from '../ui';
 import { AppDeployTab } from './AppDeployTab';
 import { AppLogsTab } from './AppLogsTab';
@@ -135,57 +137,58 @@ export function AppDetailDrawer({
         <DrawerSkeleton />
       ) : (
         <div>
-          <div className="tabs">
-            <button
-              type="button"
-              className={`tab-btn ${subTab === 'machines' ? 'active' : ''}`}
-              aria-pressed={subTab === 'machines'}
-              onClick={() => onChangeSubTab('machines')}
-            >
-              {t(locale, 'appsTabMachines', { count: detail.machines.length })}
-            </button>
-            <button
-              type="button"
-              className={`tab-btn ${subTab === 'volumes' ? 'active' : ''}`}
-              aria-pressed={subTab === 'volumes'}
-              onClick={() => onChangeSubTab('volumes')}
-            >
-              {t(locale, 'appsTabVolumes', { count: detail.volumes.length })}
-            </button>
-            <button
-              type="button"
-              className={`tab-btn ${subTab === 'networking' ? 'active' : ''}`}
-              aria-pressed={subTab === 'networking'}
-              onClick={() => onChangeSubTab('networking')}
-            >
-              <Globe size={12} /> {t(locale, 'appsTabNetworking')}
-            </button>
-            <button
-              type="button"
-              className={`tab-btn ${subTab === 'secrets' ? 'active' : ''}`}
-              aria-pressed={subTab === 'secrets'}
-              onClick={() => onChangeSubTab('secrets')}
-            >
-              {t(locale, 'appsTabSecrets')}
-            </button>
-            <button
-              type="button"
-              className={`tab-btn ${subTab === 'logs' ? 'active' : ''}`}
-              aria-pressed={subTab === 'logs'}
-              onClick={() => onChangeSubTab('logs')}
-            >
-              <Terminal size={12} /> {t(locale, 'appsTabLogs')}
-            </button>
-            <button
-              type="button"
-              className={`tab-btn ${subTab === 'deploy' ? 'active' : ''}`}
-              aria-pressed={subTab === 'deploy'}
-              onClick={() => onChangeSubTab('deploy')}
-            >
-              <Rocket size={12} /> {t(locale, 'appsTabDeployments', { count: detail.deployments.length })}
-            </button>
-          </div>
+          <LayoutGroup id="app-detail-tabs">
+            <div className="tabs">
+              {(
+                [
+                  {
+                    key: 'machines' as const,
+                    label: t(locale, 'appsTabMachines', { count: detail.machines.length }),
+                    icon: null,
+                  },
+                  {
+                    key: 'volumes' as const,
+                    label: t(locale, 'appsTabVolumes', { count: detail.volumes.length }),
+                    icon: null,
+                  },
+                  { key: 'networking' as const, label: t(locale, 'appsTabNetworking'), icon: <Globe size={12} /> },
+                  { key: 'secrets' as const, label: t(locale, 'appsTabSecrets'), icon: null },
+                  { key: 'logs' as const, label: t(locale, 'appsTabLogs'), icon: <Terminal size={12} /> },
+                  {
+                    key: 'deploy' as const,
+                    label: t(locale, 'appsTabDeployments', { count: detail.deployments.length }),
+                    icon: <Rocket size={12} />,
+                  },
+                ] as const
+              ).map((tabItem) => (
+                <button
+                  key={tabItem.key}
+                  type="button"
+                  className={`tab-btn ${subTab === tabItem.key ? 'active' : ''}`}
+                  aria-pressed={subTab === tabItem.key}
+                  onClick={() => onChangeSubTab(tabItem.key)}
+                >
+                  {tabItem.icon}
+                  <span>{tabItem.label}</span>
+                  {subTab === tabItem.key && (
+                    <motion.span
+                      layoutId="app-detail-tab-indicator"
+                      className="tab-active-indicator"
+                      transition={SPRING_INDICATOR}
+                      aria-hidden="true"
+                    />
+                  )}
+                </button>
+              ))}
+            </div>
+          </LayoutGroup>
 
+          <motion.div
+            key={subTab}
+            initial={{ opacity: 0, y: 4 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: DURATIONS.fast, ease: CURVES.outQuart }}
+          >
           {subTab === 'machines' && (
             <MachinesTab
               locale={locale}
@@ -287,6 +290,7 @@ export function AppDetailDrawer({
               onRemoteDeployAction={onRemoteDeployAction}
             />
           )}
+          </motion.div>
         </div>
       )}
     </Drawer>

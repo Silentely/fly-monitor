@@ -4,6 +4,8 @@ import { apiRequest, formatBytes, formatRelativeTime, getCachedResponse } from '
 import { formatBuildTime, resolveDisplayBuildInfo } from '../lib/buildInfo';
 import { t, translateCapabilityFeature, translateKnownBackendText, translateStatus, type Locale } from '../lib/i18n';
 import { StatusBadge, useConfirm, useToast } from '../components/ui';
+import { CircularProgressRing } from '../components/ui/CircularProgressRing';
+import { MetricNumber } from '../components/ui/MetricNumber';
 import { BackupRestoreModal } from '../components/diagnostics/BackupRestoreModal';
 import { IssueTokenModal, TokenRevealModal } from '../components/diagnostics/TokenModals';
 
@@ -161,6 +163,8 @@ export function DiagnosticsPage({ locale, capabilities }: { locale: Locale; capa
   const features = (capabilities?.features ?? {}) as Record<string, { status: string; reason?: string }>;
   const buildInfo = resolveDisplayBuildInfo(capabilities);
   const activeTokensCount = tokens.filter((tok) => !tok.revoked_at).length;
+  const cacheTotal = diag ? diag.cache.hits + diag.cache.misses : 0;
+  const cacheHitRatePct = cacheTotal > 0 && diag ? (diag.cache.hits / cacheTotal) * 100 : 0;
 
   return (
     <div>
@@ -208,13 +212,34 @@ export function DiagnosticsPage({ locale, capabilities }: { locale: Locale; capa
           </div>
         </div>
         <div className="card">
-          <div className="kpi-label">{t(locale, 'diagCache', { provider: diag?.cache.provider ?? '—' })}</div>
-          <div className="kpi-value mono">{diag ? `${diag.cache.hits} / ${diag.cache.hits + diag.cache.misses}` : '—'}</div>
-          <div className="kpi-meta">
-            {t(locale, 'diagCacheMeta', {
-              entries: diag?.cache.entries ?? t(locale, 'notAvailable'),
-              bytes: formatBytes(diag?.cache.bytes, locale),
-            })}
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+            <div style={{ minWidth: 0 }}>
+              <div className="kpi-label">{t(locale, 'diagCache', { provider: diag?.cache.provider ?? '—' })}</div>
+              <div className="kpi-value mono">
+                {diag ? (
+                  <>
+                    <MetricNumber value={diag.cache.hits} /> / <MetricNumber value={cacheTotal} />
+                  </>
+                ) : (
+                  '—'
+                )}
+              </div>
+              <div className="kpi-meta">
+                {t(locale, 'diagCacheMeta', {
+                  entries: diag?.cache.entries ?? t(locale, 'notAvailable'),
+                  bytes: formatBytes(diag?.cache.bytes, locale),
+                })}
+              </div>
+            </div>
+            {diag && cacheTotal > 0 && (
+              <CircularProgressRing
+                value={cacheHitRatePct}
+                size={48}
+                strokeWidth={5}
+                tone="ok"
+                ariaLabel={t(locale, 'diagCacheHitRate')}
+              />
+            )}
           </div>
         </div>
         <div className="card">
@@ -322,7 +347,13 @@ export function DiagnosticsPage({ locale, capabilities }: { locale: Locale; capa
                   title={t(locale, 'diagActiveTokensPrefix', { count: activeTokensCount }).replace(/[·\s]+$/, '')}
                   aria-label={t(locale, 'diagActiveTokensPrefix', { count: activeTokensCount }).replace(/[·\s]+$/, '')}
                 >
-                  {tokens.length > activeTokensCount ? `${activeTokensCount}/${tokens.length}` : activeTokensCount}
+                  {tokens.length > activeTokensCount ? (
+                    <>
+                      <MetricNumber value={activeTokensCount} />/<MetricNumber value={tokens.length} />
+                    </>
+                  ) : (
+                    <MetricNumber value={activeTokensCount} />
+                  )}
                 </span>
               </div>
               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>

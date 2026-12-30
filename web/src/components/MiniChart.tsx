@@ -1,5 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { t, type Locale } from '../lib/i18n';
+import { DURATIONS, EASING_FN, prefersReducedMotion } from '../lib/motion';
+
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
 export interface ChartPoint {
   t: number;
@@ -31,10 +34,9 @@ export function MiniChart({
   locale?: Locale;
 }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-
-  if (!points || points.length < 2) {
-    return <div className="empty-state">{t(locale, 'chartEmpty')}</div>;
-  }
+  const clipId = useId();
+  const clipRectRef = useRef<SVGRectElement | null>(null);
+  const hasPoints = Boolean(points && points.length >= 2);
 
   const width = 680;
   const padLeft = 10;
@@ -43,6 +45,43 @@ export function MiniChart({
   const padBottom = 22;
   const plotW = width - padLeft - padRight;
   const plotH = height - padTop - padBottom;
+  const fullClipWidth = plotW + 6;
+
+  const seriesSignature = useMemo(() => {
+    if (!points || points.length === 0) return '';
+    const first = points[0]!;
+    const last = points[points.length - 1]!;
+    return `${points.length}:${first.t}:${first.v}:${last.t}:${last.v}`;
+  }, [points]);
+
+  useIsomorphicLayoutEffect(() => {
+    const rect = clipRectRef.current;
+    if (!hasPoints || !rect) return;
+    if (prefersReducedMotion()) {
+      rect.setAttribute('width', String(fullClipWidth));
+      return;
+    }
+    let rafId = 0;
+    const start = performance.now();
+    rect.setAttribute('width', '0');
+    const tick = (now: number) => {
+      const elapsed = now - start;
+      const raw = Math.min(1, Math.max(0, elapsed / DURATIONS.chart));
+      const eased = EASING_FN.outExpo(raw);
+      rect.setAttribute('width', String(Math.max(0, plotW * eased + 6)));
+      if (raw < 1) {
+        rafId = window.requestAnimationFrame(tick);
+      }
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [hasPoints, seriesSignature, plotW, fullClipWidth]);
+
+  if (!hasPoints) {
+    return <div className="empty-state">{t(locale, 'chartEmpty')}</div>;
+  }
 
   const vals = points.map((p) => p.v);
   const min = Math.min(...vals);
@@ -109,6 +148,18 @@ export function MiniChart({
         onMouseMove={handlePointerMove}
         onMouseLeave={() => setHoverIdx(null)}
       >
+        <defs>
+          <clipPath id={clipId}>
+            <rect
+              ref={clipRectRef}
+              x={padLeft - 2}
+              y={0}
+              width={prefersReducedMotion() ? fullClipWidth : 0}
+              height={height}
+            />
+          </clipPath>
+        </defs>
+
         {/* Reference horizontal gridlines */}
         {[padTop, padTop + plotH / 2, baseY].map((y, idx) => (
           <line
@@ -134,8 +185,10 @@ export function MiniChart({
           {midVal.toFixed(1)}
         </text>
 
-        <path d={areaPath} fill={color} fillOpacity="0.14" />
-        <path d={linePath} fill="none" stroke={color} strokeWidth="2" vectorEffect="non-scaling-stroke" />
+        <g clipPath={`url(#${clipId})`}>
+          <path d={areaPath} fill={color} fillOpacity="0.14" />
+          <path d={linePath} fill="none" stroke={color} strokeWidth="2" vectorEffect="non-scaling-stroke" />
+        </g>
 
         {/* X axis timestamp hints */}
         <text x={padLeft} y={height - 4} fill="var(--text-muted)" fontSize="10" fontFamily="JetBrains Mono, monospace">
@@ -181,6 +234,7 @@ export function MiniChart({
               fill="var(--bg-surface)"
               stroke={color}
               strokeWidth="2.5"
+              style={{ transition: 'cx 70ms var(--ease-snappy), cy 70ms var(--ease-snappy)' }}
             />
           </>
         )}

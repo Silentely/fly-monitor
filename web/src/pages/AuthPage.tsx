@@ -1,9 +1,12 @@
 import React, { useId, useState } from 'react';
-import { Eye, EyeOff, Github, Languages, Loader2, Moon, ShieldCheck, Sun } from 'lucide-react';
+import { motion } from 'motion/react';
+import { Eye, EyeOff, Github, Languages, ShieldCheck } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { GITHUB_REPO_URL } from '../lib/constants';
 import { t, type Locale } from '../lib/i18n';
+import { CURVES, DURATIONS } from '../lib/motion';
 import type { Theme } from '../lib/theme';
+import { AmbientGridBackground, RevealText, StatefulButton, ThemeToggleIcon } from '../components/ui';
 
 export function AuthPage({
   initialized,
@@ -57,7 +60,13 @@ export function AuthPage({
 
   return (
     <div className="auth-screen">
-      <div className="auth-card">
+      <AmbientGridBackground />
+      <motion.div
+        className="auth-card glass-auth-card"
+        initial={{ opacity: 0, y: 10, scale: 0.99 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        transition={{ duration: DURATIONS.slow, ease: CURVES.outExpo }}
+      >
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 18 }}>
           <img className="brand-mark" src="/fly-monitor.png" alt="" width="28" height="28" />
           <div style={{ flex: 1, minWidth: 0 }}>
@@ -94,15 +103,17 @@ export function AuthPage({
                 title={theme === 'dark' ? t(locale, 'switchToLight') : t(locale, 'switchToDark')}
                 aria-label={t(locale, 'toggleTheme')}
               >
-                {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
+                <ThemeToggleIcon theme={theme} size={14} />
               </button>
             )}
           </div>
         </div>
 
-        <h1 style={{ fontSize: 18, margin: initialized ? '0 0 18px' : '0 0 6px' }}>
-          {initialized ? t(locale, 'loginTitle') : t(locale, 'setupTitle')}
-        </h1>
+        <RevealText
+          as="h1"
+          text={initialized ? t(locale, 'loginTitle') : t(locale, 'setupTitle')}
+          style={{ fontSize: 18, margin: initialized ? '0 0 18px' : '0 0 6px' }}
+        />
         {!initialized && (
           <p style={{ fontSize: 13, color: 'var(--text-secondary)', margin: '0 0 18px' }}>
             {t(locale, 'setupDesc')}
@@ -187,12 +198,18 @@ export function AuthPage({
               </button>
             </div>
           </div>
-          <button className="btn btn-primary" type="submit" disabled={submitting} style={{ marginTop: 6 }}>
-            {submitting ? <Loader2 size={15} className="icon-spin" /> : <ShieldCheck size={15} />}
+          <StatefulButton
+            className="btn btn-primary"
+            type="submit"
+            loading={submitting}
+            idleIcon={<ShieldCheck size={15} />}
+            iconSize={15}
+            style={{ marginTop: 6 }}
+          >
             {submitting ? t(locale, 'submitting') : initialized ? t(locale, 'loginBtn') : t(locale, 'setupBtn')}
-          </button>
+          </StatefulButton>
         </form>
-      </div>
+      </motion.div>
     </div>
   );
 }

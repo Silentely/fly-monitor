@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { Plus, RefreshCw, CheckCircle, Trash2, Shield, Pencil, Eye, EyeOff } from 'lucide-react';
 import { apiRequest, formatRelativeTime, getCachedResponse } from '../lib/api';
 import { t, translateStatus, translateTokenType, type Locale } from '../lib/i18n';
-import { Modal, StatusBadge, TableSkeletonRows, useConfirm, useToast } from '../components/ui';
+import { Modal, SpringSwitch, StatusBadge, TableSkeletonRows, useConfirm, useToast } from '../components/ui';
 
 interface AccountItem {
   id: string;
@@ -619,10 +619,11 @@ export function AccountsPage({ locale }: { locale: Locale }) {
             />
           </div>
 
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' }}>
-            <input type="checkbox" checked={editEnabled} onChange={(e) => setEditEnabled(e.target.checked)} />
-            <span>{t(locale, 'accountsEnabledLabel')}</span>
-          </label>
+          <SpringSwitch
+            checked={editEnabled}
+            onChange={setEditEnabled}
+            label={t(locale, 'accountsEnabledLabel')}
+          />
         </form>
       </Modal>
     </div>
